@@ -698,6 +698,72 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
             vec!["Decompile to Java with `jadx -d <sandbox>/src <target>`.".to_owned()],
         );
     }
+    if bytes.starts_with(b"GDPC") || ext == "pck" {
+        return (
+            "Godot Engine Package (.pck)".to_owned(),
+            vec![
+                "Extract scenes, resources & GDScript cleanly into sandbox with `gdre_tools --headless --recover=<target>`.".to_owned(),
+                "Verify rebuilt scenes with `godot --headless`.".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(b"UnityFS") || bytes.starts_with(b"UnityWeb") || bytes.starts_with(b"UnityRaw") {
+        return (
+            "Unity AssetBundle (UnityFS)".to_owned(),
+            vec![
+                "Extract assets/prefabs/shaders into sandbox with `AssetRipper`.".to_owned(),
+                "Check companion `GameAssembly.dll` + `global-metadata.dat` (IL2CPP) or `Managed/Assembly-CSharp.dll` (Mono).".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(&[0xaf, 0x1b, 0xb1, 0xfa]) {
+        return (
+            "Unity IL2CPP Global Metadata (global-metadata.dat)".to_owned(),
+            vec![
+                "Pair with `GameAssembly.dll` or `libil2cpp.so` and run `Il2CppDumper` to recover C# type layouts and method RVAs.".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(b"BLENDER") || ext == "blend" {
+        return (
+            "Blender 3D Scene (.blend)".to_owned(),
+            vec![
+                "Inspect objects/materials/rigs headlessly: `blender --background <target> --python-expr \"import bpy; print([o.name for o in bpy.data.objects])\"`.".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(b"glTF") || ext == "glb" {
+        return (
+            "glTF 2.0 Binary 3D Asset (.glb)".to_owned(),
+            vec![
+                "Inspect embedded JSON chunk via `re_strings` or open/convert in `blender --background`.".to_owned(),
+            ],
+        );
+    }
+    if bytes.len() >= 3 && matches!(&bytes[..3], b"FWS" | b"CWS" | b"ZWS") {
+        return (
+            "Adobe Flash / ActionScript Archive (.swf)".to_owned(),
+            vec![
+                "Extract ActionScript & sprites with JPEXS (`ffdec`) or test runtime in `ruffle`.".to_owned(),
+            ],
+        );
+    }
+    if ext == "ipa" && bytes.starts_with(b"PK\x03\x04") {
+        return (
+            "iOS Application Archive (.ipa)".to_owned(),
+            vec![
+                "Inspect Mach-O binary, Info.plist, and ObjC/Swift metadata with `ipsw` or extract to sandbox.".to_owned(),
+            ],
+        );
+    }
+    if ext == "aab" && bytes.starts_with(b"PK\x03\x04") {
+        return (
+            "Android App Bundle (.aab)".to_owned(),
+            vec![
+                "Unpack base/split APKs with `bundletool` or inspect DEX/manifest via `jadx`.".to_owned(),
+            ],
+        );
+    }
     if bytes.starts_with(b"PK\x03\x04") {
         if ext == "apk" {
             return (

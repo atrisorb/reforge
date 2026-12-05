@@ -7,11 +7,17 @@ use crate::connectors::{ConnectorRegistry, ConversionAction};
 use crate::error::Result;
 use crate::integrations::{Context7Client, DriftwatchBridge};
 use crate::pipeline::{
-    PipelineMode, PipelineOptions, PipelineStage, PipelineStore, execute_pipeline,
+    ClassificationConfidence, PipelineKind, PipelineMode, PipelineOptions, PipelineStage,
+    PipelineStore, ask_llm_to_choose_pipeline, classify_target_deterministic, execute_pipeline,
+    write_pipeline_handbook,
 };
-use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
+use crate::re::{
+    EnvironmentProbe, SandboxManager, StorageSnapshot, extract_strings, format_mb, hexdump_slice,
+    triage_file,
+};
 use crate::session::{ChatMessage, Session};
-use crate::setup::run_interactive_setup;
+use crate::setup::{run_interactive_preflight, run_interactive_setup};
+use crate::theme::resolve_theme;
 use crate::tui::run_tui;
 use crate::web::{parse_har_summary, playwright_capture, unpack_sourcemap, web_static_recon};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -209,29 +215,41 @@ impl From<CliPipelineStage> for PipelineStage {
 /// Pipeline CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum PipelineCmd {
-    /// Run a new structured 6-stage RE pipeline against a file, directory, or URL.
+    /// Run a new structured 6-stage RE pipeline against ANY file, directory, or URL
+    /// (deterministically classified across 14 archetypes, with LLM ambiguity fallback,
+    /// interactive dependency/disk preflight gate, and deterministic `REFORGE_PIPELINE.md`).
     Run {
         /// Target file, directory, or http(s) URL.
         target: String,
+        /// Optional explicit pipeline archetype slug (skips auto-classification; see `pipeline blueprints`).
+        #[arg(long)]
+        kind: Option<String>,
         /// Objective for spec/build synthesis.
         #[arg(short, long, default_value = "Understand architecture, contracts, and produce clean-room spec")]
         goal: String,
         /// Clean-room behavioral mode vs deep internal analysis mode.
         #[arg(long, value_enum, default_value_t = CliPipelineMode::CleanRoom)]
         mode: CliPipelineMode,
-        /// Target stack for clean-room build (rust, typescript, python, go).
-        #[arg(long, default_value = "rust")]
-        stack: String,
+        /// Target stack for clean-room build (defaults to archetype default if omitted).
+        #[arg(long)]
+        stack: Option<String>,
         /// Stop after this stage.
         #[arg(long, value_enum, default_value_t = CliPipelineStage::Verify)]
         through: CliPipelineStage,
         /// Enable Playwright browser capture for web URL targets.
         #[arg(long)]
         playwright: bool,
+        /// Skip the interactive dependency/disk preflight gate.
+        #[arg(long)]
+        skip_preflight: bool,
         /// Run deterministic offline stages only (skip network Context7/Driftwatch and LLM synthesis).
         #[arg(long)]
         offline: bool,
     },
+    /// Deterministically classify a target and inspect its matched archetype & required/optional tools.
+    Classify { target: String },
+    /// List all 14 built-in agnostic pipeline blueprints and their required/optional toolchains.
+    Blueprints,
     /// List persisted pipeline runs.
     List,
     /// Show detailed status and artifacts for a pipeline run ID (or prefix).
@@ -525,6 +543,8 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
         },
         Some(Commands::Doctor) => {
+            let deep_env = EnvironmentProbe::scan_deep(cwd.clone());
+            let storage = StorageSnapshot::scan_live();
             let sess = Session::new(
                 cfg.active_provider.clone(),
                 cfg.current_model(),
@@ -534,10 +554,19 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             println!("=== REFORGE DOCTOR ===\n");
             println!(
                 "{}",
-                format_awareness_summary(&cfg, &env, &sandbox, &registry, &sess)
+                format_awareness_summary(&cfg, &deep_env, &sandbox, &registry, &sess)
             );
             println!("User Config   : {}", cfg_mgr.config_path(ConfigScope::User).display());
             println!("Project Config: {}", cfg_mgr.config_path(ConfigScope::Project).display());
+            println!("\nMounted Storage Volumes:");
+            for vol in &storage.volumes {
+                println!(
+                    "  - {:<24} [{:<6}] {}",
+                    vol.name,
+                    vol.file_system,
+                    vol.display_space()
+                );
+            }
             println!("\nProviders:");
             for p in cfg.providers.values() {
                 let active = if p.id == cfg.active_provider { "*" } else { " " };
@@ -560,11 +589,12 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             println!("  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)");
             println!("  - ArtCraft Suite      : TokenCraft preset + AutoCraft handoff + acadrust/indd-utils routing + craft-extensions converter");
             println!("\nMissing Optional RE Tools (run `reforge setup` to install one-by-one):");
-            for t in env.missing_tools() {
+            for t in deep_env.missing_tools() {
                 println!(
-                    "  - {:<16} ({:<14}) -> {}",
+                    "  - {:<16} ({:<16} | ~{:<7}) -> {}",
                     t.id,
                     t.category,
+                    format_mb(t.estimated_disk_mb),
                     t.install_command
                         .as_deref()
                         .unwrap_or("manual install / native fallback ready")
@@ -574,26 +604,139 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Some(Commands::Pipeline { action }) => {
             let store = PipelineStore::new(cfg_mgr.project_dir.join("pipelines"));
             match action {
+                PipelineCmd::Blueprints => {
+                    println!(
+                        "{:<26} {:<10} {:<26} REQUIRED TOOLS",
+                        "SLUG", "STACK", "ARCHETYPE"
+                    );
+                    println!("{}", "-".repeat(94));
+                    for k in PipelineKind::ALL {
+                        let bp = k.blueprint();
+                        let short_name: String = bp.display_name.chars().take(25).collect();
+                        let req = if bp.required_tools.is_empty() {
+                            "(native built-ins)".to_owned()
+                        } else {
+                            bp.required_tools.join(", ")
+                        };
+                        println!(
+                            "{:<26} {:<10} {:<26} {}",
+                            bp.slug, bp.default_stack, short_name, req
+                        );
+                    }
+                }
+                PipelineCmd::Classify { target } => {
+                    let cls = classify_target_deterministic(&target, &cwd);
+                    let bp = cls.kind.blueprint();
+                    println!("Target     : {target}");
+                    println!("Pipeline   : {} (`{}`)", bp.display_name, bp.slug);
+                    println!("Confidence : {:?}", cls.confidence);
+                    println!("Evidence   : {}", cls.evidence.join(" ; "));
+                    println!("Required   : {:?}", bp.required_tools);
+                    println!("Optional   : {:?}", bp.optional_tools);
+                    if !cls.alternatives.is_empty() {
+                        let alts: Vec<&str> = cls
+                            .alternatives
+                            .iter()
+                            .map(|k| k.blueprint().slug)
+                            .collect();
+                        println!("Alternatives: {}", alts.join(", "));
+                    }
+                }
                 PipelineCmd::Run {
                     target,
+                    kind,
                     goal,
                     mode,
                     stack,
                     through,
                     playwright,
+                    skip_preflight,
                     offline,
                 } => {
+                    let mut active_env = EnvironmentProbe::scan_deep(cwd.clone());
+                    let storage = StorageSnapshot::scan_live();
+
+                    // 1. Resolve pipeline archetype deterministically (or ask user -> LLM when ambiguous!)
+                    let chosen_kind = if let Some(ref slug) = kind {
+                        PipelineKind::from_slug(slug).ok_or_else(|| {
+                            crate::error::ReforgeError::Config(format!(
+                                "unknown pipeline archetype '{slug}'; run `reforge pipeline blueprints`"
+                            ))
+                        })?
+                    } else {
+                        let cls = classify_target_deterministic(&target, &cwd);
+                        if cls.confidence == ClassificationConfidence::Ambiguous
+                            && !offline
+                            && std::io::IsTerminal::is_terminal(&io::stdin())
+                        {
+                            resolve_ambiguous_pipeline_interactively(
+                                &target,
+                                &goal,
+                                &cls,
+                                &cfg,
+                                &active_env,
+                                &storage,
+                            )
+                            .await?
+                        } else {
+                            cls.kind
+                        }
+                    };
+
+                    let bp = chosen_kind.blueprint();
+                    let resolved_stack = stack.unwrap_or_else(|| bp.default_stack.to_owned());
+
+                    // 2. Interactive Dependency & Disk Preflight Gate (locked required + multi-select optional + live disk refresh!)
+                    let mut selected_disk = storage
+                        .volumes
+                        .get(storage.default_index_for_path(&cwd))
+                        .cloned();
+                    let mut skipped_optional = std::collections::BTreeSet::new();
+
+                    if !skip_preflight && !offline {
+                        let theme = resolve_theme(&cfg.ui.theme, cfg.ui.accessibility_mode);
+                        let pre = run_interactive_preflight(
+                            bp,
+                            active_env,
+                            &cwd,
+                            theme,
+                            cfg.ui.ascii_only,
+                        )?;
+                        active_env = pre.refreshed_env;
+                        if !pre.approved {
+                            println!("Pipeline preflight cancelled by user (no tools installed).");
+                            return Ok(());
+                        }
+                        selected_disk = pre.selected_disk;
+                        skipped_optional = pre.skipped_optional;
+                    }
+
+                    // 3. Create run & deterministically write REFORGE_PIPELINE.md (always loaded by LLM!)
                     let opts = PipelineOptions {
+                        kind: chosen_kind,
                         target,
                         goal,
                         mode: mode.into(),
-                        target_stack: stack,
+                        target_stack: resolved_stack,
                         through: through.into(),
-                        use_playwright: playwright,
+                        use_playwright: playwright || chosen_kind == PipelineKind::WebApplication,
                         enable_network_enrichment: !offline,
                         offline_deterministic_only: offline,
                     };
                     let mut run = store.create_run(&opts);
+                    let hb_path = write_pipeline_handbook(
+                        &mut run,
+                        &cfg_mgr.project_dir,
+                        &active_env,
+                        selected_disk.as_ref(),
+                        &skipped_optional,
+                    )?;
+                    println!(
+                        "Generated deterministic pipeline handbook: {} (mirrored to .reforge/REFORGE_PIPELINE.md)",
+                        hb_path.display()
+                    );
+
+                    // 4. Execute structured 6-stage pipeline
                     execute_pipeline(
                         &store,
                         &mut run,
@@ -601,7 +744,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         opts.enable_network_enrichment,
                         opts.offline_deterministic_only,
                         &cfg,
-                        &env,
+                        &active_env,
                         &sandbox,
                         &registry,
                     )
@@ -613,13 +756,16 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     if runs.is_empty() {
                         println!("No pipeline runs yet. Start one with `reforge pipeline run <target>`.");
                     } else {
-                        println!("{:<25} {:<11} {:<10} TARGET", "RUN ID", "MODE", "STACK");
-                        println!("{}", "-".repeat(78));
+                        println!(
+                            "{:<25} {:<20} {:<10} TARGET",
+                            "RUN ID", "ARCHETYPE", "STACK"
+                        );
+                        println!("{}", "-".repeat(84));
                         for r in runs {
                             println!(
-                                "{:<25} {:<11} {:<10} {}",
+                                "{:<25} {:<20} {:<10} {}",
                                 r.id,
-                                r.mode.label(),
+                                r.kind.blueprint().slug,
                                 r.target_stack,
                                 r.target
                             );
@@ -636,6 +782,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     offline,
                 } => {
                     let mut run = store.load(&id)?;
+                    let deep_env = EnvironmentProbe::scan_deep(cwd.clone());
                     execute_pipeline(
                         &store,
                         &mut run,
@@ -643,7 +790,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         !offline,
                         offline,
                         &cfg,
-                        &env,
+                        &deep_env,
                         &sandbox,
                         &registry,
                     )
@@ -823,4 +970,82 @@ async fn run_headless_ask(
 
     let _ = handle.await;
     Ok(())
+}
+
+/// Interactive prompt shown whenever deterministic pipeline classification is `Ambiguous`,
+/// asking whether the user wants the environment-aware LLM to decide or prefers choosing manually.
+async fn resolve_ambiguous_pipeline_interactively(
+    target: &str,
+    goal: &str,
+    cls: &crate::pipeline::ClassificationResult,
+    cfg: &AppConfig,
+    env: &EnvironmentProbe,
+    storage: &StorageSnapshot,
+) -> Result<PipelineKind> {
+    let mut out = io::stdout();
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+
+    writeln!(out, "\n==================================================================")?;
+    writeln!(out, "  AMBIGUOUS TARGET — Deterministic Pipeline Classification Uncertain")?;
+    writeln!(out, "==================================================================")?;
+    writeln!(out, "  Target   : {target}")?;
+    writeln!(out, "  Evidence : {}", cls.evidence.join(" ; "))?;
+    writeln!(
+        out,
+        "  Default  : {} (`{}`)",
+        cls.kind.blueprint().display_name,
+        cls.kind.blueprint().slug
+    )?;
+    writeln!(out, "\n  How would you like to choose the pipeline?")?;
+    writeln!(out, "    [1] Let the environment-aware LLM choose the optimal pipeline")?;
+    writeln!(out, "    [2] Pick manually from all 14 Reforge pipeline archetypes")?;
+    writeln!(out, "    [3] Keep heuristic default (`{}`)", cls.kind.blueprint().slug)?;
+    write!(out, "  Choice [1/2/3]: ")?;
+    out.flush()?;
+
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    match line.trim() {
+        "1" => {
+            writeln!(out, "  -> Asking environment-aware LLM to choose optimal pipeline...")?;
+            out.flush()?;
+            match ask_llm_to_choose_pipeline(target, goal, cls, cfg, env, storage).await {
+                Ok((chosen, reason)) => {
+                    writeln!(
+                        out,
+                        "  -> LLM selected `{}` ({}): {reason}",
+                        chosen.blueprint().slug,
+                        chosen.blueprint().display_name
+                    )?;
+                    Ok(chosen)
+                }
+                Err(err) => {
+                    writeln!(
+                        out,
+                        "  -> LLM selection unavailable ({err}); falling back to manual/default."
+                    )?;
+                    Ok(cls.kind)
+                }
+            }
+        }
+        "2" => {
+            writeln!(out, "\n  Available Pipelines:")?;
+            for (idx, k) in PipelineKind::ALL.iter().enumerate() {
+                let bp = k.blueprint();
+                writeln!(out, "    {:>2}. {:<24} — {}", idx + 1, bp.slug, bp.display_name)?;
+            }
+            write!(out, "  Enter number (1-{}): ", PipelineKind::ALL.len())?;
+            out.flush()?;
+            line.clear();
+            reader.read_line(&mut line)?;
+            if let Ok(num) = line.trim().parse::<usize>()
+                && (1..=PipelineKind::ALL.len()).contains(&num)
+            {
+                return Ok(PipelineKind::ALL[num - 1]);
+            }
+            Ok(cls.kind)
+        }
+        _ => Ok(cls.kind),
+    }
 }

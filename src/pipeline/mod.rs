@@ -5,8 +5,17 @@
 //! -> `4. Spec` -> `5. Build (Clean-Room)` -> `6. Verify + AutoCraft Handoff`.
 //!
 //! Every stage writes structured JSON & Markdown artifacts into
-//! `.reforge/pipelines/<run-id>/` so pipelines are transparent, auditable,
-//! token-efficient, and resumable at any boundary.
+//! `.reforge/pipelines/<run-id>/` and generates a deterministic
+//! `REFORGE_PIPELINE.md` handbook automatically read by the LLM on every turn.
+
+pub mod classifier;
+pub mod handbook;
+
+pub use classifier::{
+    ClassificationConfidence, ClassificationResult, PipelineBlueprint, PipelineKind,
+    ask_llm_to_choose_pipeline, classify_target_deterministic,
+};
+pub use handbook::generate_pipeline_handbook;
 
 use crate::agent::{AgentEngine, AgentEvent, ApprovalResponse};
 use crate::config::AppConfig;
@@ -15,12 +24,13 @@ use crate::error::{ReforgeError, Result};
 use crate::integrations::{
     Context7Client, DriftwatchBridge, extract_dependencies_from_path,
 };
-use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, triage_file};
+use crate::re::{DiskVolume, EnvironmentProbe, SandboxManager, extract_strings, triage_file};
 use crate::session::{ChatMessage, Session};
 use crate::web::{playwright_capture, web_static_recon};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
@@ -119,6 +129,8 @@ pub enum TargetKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineRun {
     pub id: String,
+    #[serde(default)]
+    pub kind: PipelineKind,
     pub target: String,
     pub target_kind: TargetKind,
     pub goal: String,
@@ -129,6 +141,12 @@ pub struct PipelineRun {
     pub updated_at: DateTime<Utc>,
     pub run_dir: PathBuf,
     pub staged_copy: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handbook_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_disk: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_optional_tools: BTreeSet<String>,
     pub stages: Vec<StageRecord>,
 }
 
@@ -159,11 +177,18 @@ impl PipelineRun {
         let _ = writeln!(out, "=== Pipeline Run `{}` ===", self.id);
         let _ = writeln!(
             out,
-            "Target : {} ({:?}) | Mode: {} | Stack: {}",
-            self.target, self.target_kind, self.mode.label(), self.target_stack
+            "Archetype: {} ({}) | Mode: {} | Stack: {}",
+            self.kind.blueprint().display_name,
+            self.kind.blueprint().slug,
+            self.mode.label(),
+            self.target_stack
         );
+        let _ = writeln!(out, "Target : {} ({:?})", self.target, self.target_kind);
         let _ = writeln!(out, "Goal   : {}", self.goal);
         let _ = writeln!(out, "Dir    : {}", self.run_dir.display());
+        if let Some(ref hb) = self.handbook_path {
+            let _ = writeln!(out, "Handbook: {} (always loaded by LLM)", hb.display());
+        }
         out.push_str("\nStages:\n");
         for s in &self.stages {
             let icon = match s.status {
@@ -181,6 +206,7 @@ impl PipelineRun {
 /// Options controlling a pipeline execution.
 #[derive(Debug, Clone)]
 pub struct PipelineOptions {
+    pub kind: PipelineKind,
     pub target: String,
     pub goal: String,
     pub mode: PipelineMode,
@@ -272,6 +298,7 @@ impl PipelineStore {
 
         PipelineRun {
             id: run_id,
+            kind: opts.kind,
             target: opts.target.clone(),
             target_kind,
             goal: opts.goal.clone(),
@@ -282,9 +309,47 @@ impl PipelineStore {
             updated_at: now,
             run_dir,
             staged_copy: None,
+            handbook_path: None,
+            selected_disk: None,
+            skipped_optional_tools: BTreeSet::new(),
             stages,
         }
     }
+}
+
+/// Write the deterministic `REFORGE_PIPELINE.md` handbook inside `<run_dir>` AND
+/// mirror it to `<project_reforge_dir>/REFORGE_PIPELINE.md` so the LLM always reads it.
+///
+/// # Errors
+/// Returns an error if creating directories or writing files fails.
+pub fn write_pipeline_handbook(
+    run: &mut PipelineRun,
+    project_reforge_dir: &Path,
+    env: &EnvironmentProbe,
+    selected_disk: Option<&DiskVolume>,
+    skipped_optional: &BTreeSet<String>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(&run.run_dir)?;
+    run.selected_disk = selected_disk.map(|d| d.name.clone());
+    run.skipped_optional_tools = skipped_optional.clone();
+
+    let content = generate_pipeline_handbook(
+        run,
+        run.kind.blueprint(),
+        env,
+        selected_disk,
+        skipped_optional,
+    );
+    let run_hb = run.run_dir.join("REFORGE_PIPELINE.md");
+    std::fs::write(&run_hb, &content)?;
+
+    // Mirror active handbook at `.reforge/REFORGE_PIPELINE.md` (CLAUDE.md pattern!)
+    if std::fs::create_dir_all(project_reforge_dir).is_ok() {
+        let _ = std::fs::write(project_reforge_dir.join("REFORGE_PIPELINE.md"), &content);
+    }
+
+    run.handbook_path = Some(run_hb.clone());
+    Ok(run_hb)
 }
 
 /// Execute or resume a structured 6-stage RE pipeline up to `through`.
@@ -304,6 +369,16 @@ pub async fn execute_pipeline(
     registry: &ConnectorRegistry,
 ) -> Result<()> {
     std::fs::create_dir_all(&run.run_dir)?;
+    // Ensure deterministic REFORGE_PIPELINE.md always exists before executing stages
+    if run.handbook_path.is_none() {
+        let project_reforge = store
+            .root
+            .parent()
+            .unwrap_or(&store.root)
+            .to_path_buf();
+        let skipped = run.skipped_optional_tools.clone();
+        let _ = write_pipeline_handbook(run, &project_reforge, env, None, &skipped);
+    }
     store.save(run)?;
 
     // -------------------------------------------------------------------------
@@ -893,6 +968,7 @@ mod tests {
 
         let store = PipelineStore::new(dir.path().join("pipelines"));
         let opts = PipelineOptions {
+            kind: PipelineKind::WebAssemblyModule,
             target: sample.display().to_string(),
             goal: "Analyze WASM exports and prepare clean-room Rust spec".to_owned(),
             mode: PipelineMode::CleanRoom,

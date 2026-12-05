@@ -1,13 +1,12 @@
-//! Interactive first-run and on-demand Reverse Engineering Setup Wizard.
-//!
-//! Walks the user through missing optional RE tools **one by one** (e.g. `rg`,
-//! `cargo`, `radare2`, `jadx`, `sqlite3`, `wabt`, etc.), showing each tool's
-//! purpose, built-in fallback, and exact OS-tailored install command before
-//! asking whether to install or skip.
+//! Interactive first-run Setup Wizard and Pipeline Preflight Dependency/Disk Gate.
+
+pub mod preflight;
+
+pub use preflight::{PreflightOutcome, PreflightPlan, PreflightToolItem, run_interactive_preflight};
 
 use crate::config::{AppConfig, ConfigManager, ConfigScope};
 use crate::error::Result;
-use crate::re::{EnvironmentProbe, ToolProbeStatus};
+use crate::re::{EnvironmentProbe, ToolProbeStatus, format_mb};
 use std::io::{self, BufRead, Write};
 use std::process::Command;
 
@@ -31,7 +30,8 @@ pub fn run_interactive_setup(
     cfg: &mut AppConfig,
     cwd: &std::path::Path,
 ) -> Result<SetupOutcome> {
-    let probe = EnvironmentProbe::scan(cwd.to_path_buf());
+    let probe = EnvironmentProbe::scan_deep(cwd.to_path_buf());
+    let storage = crate::re::StorageSnapshot::scan_live();
     let mut stdout = io::stdout();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -65,10 +65,18 @@ pub fn run_interactive_setup(
     )?;
     writeln!(
         stdout,
-        "  RE tools already installed: {}/{}",
+        "  RE tools already installed (version verified): {}/{}",
         probe.installed_count(),
         probe.tools.len()
     )?;
+    if !storage.volumes.is_empty() {
+        let disks: Vec<String> = storage
+            .volumes
+            .iter()
+            .map(|v| format!("{} ({})", v.name, v.display_space()))
+            .collect();
+        writeln!(stdout, "  Mounted storage: {}", disks.join(" | "))?;
+    }
 
     if probe.installed_count() > 0 {
         writeln!(stdout, "  Ready: {}", probe.installed_names().join(", "))?;
@@ -103,14 +111,17 @@ pub fn run_interactive_setup(
                 stdout,
                 "------------------------------------------------------------------"
             )?;
+            let vis_tag = if tool.is_visual { "GUI/CLI" } else { "CLI" };
             writeln!(
                 stdout,
-                "  [{}/{}] {} [{}] ({})",
+                "  [{}/{}] {} [{}] ({} | {} | ~{})",
                 idx + 1,
                 total,
                 tool.name,
                 badge,
-                tool.category
+                tool.category,
+                vis_tag,
+                format_mb(tool.estimated_disk_mb)
             )?;
             writeln!(stdout, "  Unlocks  : {}", tool.purpose)?;
             writeln!(stdout, "  Fallback : {}", tool.fallback)?;

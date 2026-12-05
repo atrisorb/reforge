@@ -484,17 +484,20 @@ fn execute_slash_command(
         }
         "/pipeline" => {
             if arg.is_empty() {
-                app.notify("Usage: /pipeline <file-or-url> (runs deterministic Extract + Enrich + Spec + Verify + AutoCraft Handoff)");
+                app.notify("Usage: /pipeline <file-dir-or-url> (auto-classifies across 14 archetypes + generates REFORGE_PIPELINE.md)");
             } else {
                 let target = arg.to_owned();
+                let cls = crate::pipeline::classify_target_deterministic(&target, &app.cwd);
+                let bp = cls.kind.blueprint();
                 let store = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"));
                 let opts = crate::pipeline::PipelineOptions {
+                    kind: cls.kind,
                     target: target.clone(),
                     goal: format!("Reverse engineer {target} and synthesize clean-room spec"),
                     mode: crate::pipeline::PipelineMode::CleanRoom,
-                    target_stack: "rust".to_owned(),
+                    target_stack: bp.default_stack.to_owned(),
                     through: crate::pipeline::PipelineStage::Verify,
-                    use_playwright: target.starts_with("http://") || target.starts_with("https://"),
+                    use_playwright: cls.kind == crate::pipeline::PipelineKind::WebApplication,
                     enable_network_enrichment: true,
                     offline_deterministic_only: true,
                 };
@@ -503,11 +506,22 @@ fn execute_slash_command(
                 let env = app.env.clone();
                 let sandbox = app.sandbox.clone();
                 let registry = app.registry.clone();
+                let proj_dir = app.cfg_mgr.project_dir.clone();
                 let mut sess = app.session.clone();
                 let tx = agent_tx.clone();
                 app.is_busy = true;
-                app.notify(format!("Running structured RE pipeline for {target}..."));
+                app.notify(format!(
+                    "Running `{}` pipeline ({:?}) for {target}...",
+                    bp.slug, cls.confidence
+                ));
                 tokio::spawn(async move {
+                    let _ = crate::pipeline::write_pipeline_handbook(
+                        &mut run,
+                        &proj_dir,
+                        &env,
+                        None,
+                        &std::collections::BTreeSet::new(),
+                    );
                     match crate::pipeline::execute_pipeline(
                         &store,
                         &mut run,

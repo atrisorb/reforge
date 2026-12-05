@@ -16,6 +16,8 @@ pub fn builtin_connectors() -> Vec<Connector> {
         electron_web_re(),
         web_playwright_re(),
         mobile_apk_re(),
+        ios_mobile_re(),
+        game_engines_re(),
         wasm_firmware_re(),
         data_net_re(),
         build_diff_re(),
@@ -417,6 +419,81 @@ fn artcraft_ecosystem() -> Connector {
                 target: "InDesign (INDD)".to_owned(),
                 detect: "INDD GUID magic / .indd".to_owned(),
                 fast_path: "indd-utils (INDD -> IDML XML) -> search_files".to_owned(),
+            },
+        ],
+    }
+}
+
+fn ios_mobile_re() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "ios-mobile-re".to_owned(),
+        name: "iOS / Apple Mobile RE (IPA / Mach-O / IPSW)".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Cross-platform IPA/IPSW/Mach-O inspection via `ipsw`, Info.plist & entitlements parsing, ObjC/Swift class-dump, and mitmproxy/Frida workflows.".to_owned(),
+        category: "Reverse Engineering".to_owned(),
+        tags: vec!["ios".to_owned(), "ipa".to_owned(), "mach-o".to_owned(), "ipsw".to_owned(), "swift".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "iOS / Apple Mobile Fast Path:\n\
+            - Unpack `.ipa` into sandbox and inspect `Info.plist` (`ipsw plist` / `plutil -p`) for bundle ID, URL schemes, ATS & privacy strings.\n\
+            - Run `re_triage` + `ipsw macho info --objc --swift` on `Payload/*.app/<App>` and embedded `Frameworks/*.framework`.\n\
+            - Check for Flutter (`Flutter.framework`) or React Native (`hermes.framework`) before deep native disassembly."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: vec![
+            ReRouteRule {
+                target: "iOS IPA / IPSW".to_owned(),
+                detect: ".ipa / .ipsw / Payload/*.app".to_owned(),
+                fast_path: "sandbox unpack -> ipsw plist + ipsw macho info --objc --swift -> re_strings".to_owned(),
+            },
+        ],
+    }
+}
+
+fn game_engines_re() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "game-engines-re".to_owned(),
+        name: "Game Engines, 3D Assets & Emulators RE".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Unity (Mono/IL2CPP/AssetRipper/Unity), Godot (GDPC/gdre_tools/Godot), Unreal (.pak/.utoc), Blender headless 3D, RenderDoc GPU, FFmpeg, and Emulators (RetroArch/Dolphin/QEMU).".to_owned(),
+        category: "Reverse Engineering".to_owned(),
+        tags: vec!["unity".to_owned(), "godot".to_owned(), "unreal".to_owned(), "blender".to_owned(), "emulators".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "Game Engines, 3D Assets & Emulators Fast Path:\n\
+            - **Unity**: Distinguish Mono (`Managed/Assembly-CSharp.dll` -> `ilspycmd`) vs IL2CPP (`GameAssembly.dll` + `global-metadata.dat` -> `Il2CppDumper`); extract scenes/prefabs/shaders with `AssetRipper`.\n\
+            - **Godot**: Verify `GDPC` magic -> recover project cleanly with `gdre_tools --headless --recover=...` -> validate via `godot --headless`.\n\
+            - **Unreal**: Inventory `.pak`/`.utoc`/`.ucas` + `re_strings` on shipping binary for `UCLASS`/`CVar`/RPC markers.\n\
+            - **3D/Media/GPU/Emulators**: Inspect `.blend`/`.glb`/`.fbx` headlessly via `blender --background`, audio/video via `ffprobe`, GPU passes via `renderdoc`, and behavioral clean-room parity via emulators (`retroarch`, `dolphin`, `qemu`, `android-emulator`)."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: vec![
+            ReRouteRule {
+                target: "Unity Game".to_owned(),
+                detect: "UnityFS / global-metadata.dat / GameAssembly.dll".to_owned(),
+                fast_path: "Mono: ilspycmd | IL2CPP: Il2CppDumper + AssetRipper -> Blender/Unity".to_owned(),
+            },
+            ReRouteRule {
+                target: "Godot Game".to_owned(),
+                detect: "GDPC / .pck / project.godot".to_owned(),
+                fast_path: "gdre_tools --headless --recover -> search_files -> godot --headless".to_owned(),
+            },
+            ReRouteRule {
+                target: "3D Scene / Game Media".to_owned(),
+                detect: "BLENDER / glTF / .fbx / .swf".to_owned(),
+                fast_path: "blender --background --python-expr | ffprobe | emulator parity".to_owned(),
             },
         ],
     }

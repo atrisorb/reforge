@@ -890,6 +890,7 @@ fn render_environment_tab(
     let pipeline_count = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"))
         .list()
         .len();
+    let hb_loaded = crate::awareness::load_active_pipeline_handbook(&app.cwd).is_some();
     let overview_lines = vec![
         Line::from(format!(
             "Host: {} ({}) | Shell: {} | Package Managers: {}",
@@ -900,11 +901,12 @@ fn render_environment_tab(
         )),
         Line::from(format!("CWD : {}", app.env.cwd.display())),
         Line::from(format!(
-            "Sandbox: {} ({} staged) | Pipelines: {} | Driftwatch MCP: {} | Context7: READY",
+            "Sandbox: {} ({} staged) | Pipelines: {} | REFORGE_PIPELINE.md: {} | Driftwatch: {}",
             app.sandbox.root().display(),
             app.sandbox.list_staged_dirs().len(),
             pipeline_count,
-            if dw_detected { "CONNECTED" } else { "Native Fallback" }
+            if hb_loaded { "ACTIVE" } else { "none" },
+            if dw_detected { "CONNECTED" } else { "Native" }
         )),
         Line::from(format!(
             "Security Profile: {} — {}",

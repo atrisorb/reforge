@@ -215,3 +215,59 @@ fn artcraft_extension_conversion_formats_and_wcag_validator() -> reforge::error:
     assert!(hc.contrast_ratio().expect("ratio") >= 20.0);
     Ok(())
 }
+
+#[test]
+fn pipeline_handbook_is_deterministically_generated_and_always_loaded_into_prompt()
+-> reforge::error::Result<()> {
+    let dir = tempdir()?;
+    let proj_reforge = dir.path().join(".reforge");
+    let store = reforge::pipeline::PipelineStore::new(proj_reforge.join("pipelines"));
+    let env = EnvironmentProbe::scan(dir.path().to_path_buf());
+    let sandbox = SandboxManager::new(Some(&dir.path().join("sandbox")));
+    let cfg = AppConfig::default();
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("u"),
+        project_dir: proj_reforge.clone(),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+    let reg = ConnectorRegistry::load(&cfg_mgr, false, DedupStrategy::MergeOrSkip);
+
+    let opts = reforge::pipeline::PipelineOptions {
+        kind: reforge::pipeline::PipelineKind::UnityGame,
+        target: "GameAssembly.dll".to_owned(),
+        goal: "Recover IL2CPP types and build clean-room combat simulator".to_owned(),
+        mode: reforge::pipeline::PipelineMode::CleanRoom,
+        target_stack: "rust".to_owned(),
+        through: reforge::pipeline::PipelineStage::Verify,
+        use_playwright: false,
+        enable_network_enrichment: false,
+        offline_deterministic_only: true,
+    };
+    let mut run = store.create_run(&opts);
+    let skipped = BTreeSet::from(["unity".to_owned()]);
+    let hb_path = reforge::pipeline::write_pipeline_handbook(
+        &mut run,
+        &proj_reforge,
+        &env,
+        None,
+        &skipped,
+    )?;
+
+    assert!(hb_path.is_file());
+    assert!(proj_reforge.join("REFORGE_PIPELINE.md").is_file());
+
+    // Now verify `build_system_prompt` AUTOMATICALLY injects REFORGE_PIPELINE.md (CLAUDE.md style)!
+    let session = Session::new(
+        "openai",
+        "gpt-4.1",
+        SecurityProfile::Assisted,
+        BTreeSet::from(["leanrea-core".to_owned()]),
+    );
+    let prompt = build_system_prompt(&cfg, &env, &sandbox, &reg, &session);
+    assert!(prompt.contains("Active Pipeline Handbook"));
+    assert!(prompt.contains("unity-game"));
+    assert!(prompt.contains("Il2CppDumper"));
+    assert!(prompt.contains("SKIPPED BY USER"));
+    Ok(())
+}

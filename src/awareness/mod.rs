@@ -103,8 +103,20 @@ pub fn build_system_prompt(
         }
     }
 
-    // Exact installed vs missing external RE tools (never hallucinate missing binaries!)
-    let installed: Vec<&str> = env.installed_names();
+    // Exact installed vs missing external RE tools (with resolved paths & versions!)
+    let installed_detailed: Vec<String> = env
+        .tools
+        .iter()
+        .filter(|t| t.is_installed())
+        .map(|t| {
+            let ver = t
+                .installed_version
+                .as_deref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default();
+            format!("{}{ver}", t.id)
+        })
+        .collect();
     let missing: Vec<String> = env
         .missing_tools()
         .iter()
@@ -113,12 +125,12 @@ pub fn build_system_prompt(
     let _ = writeln!(
         out,
         "- **Installed Local RE Tools ({}/{})**: {}",
-        installed.len(),
+        installed_detailed.len(),
         env.tools.len(),
-        if installed.is_empty() {
+        if installed_detailed.is_empty() {
             "none (use built-in native Rust tools)".to_owned()
         } else {
-            installed.join(", ")
+            installed_detailed.join(", ")
         }
     );
     if !missing.is_empty() {
@@ -126,6 +138,18 @@ pub fn build_system_prompt(
             out,
             "- **Not Installed (DO NOT invoke blindly; use listed fallback or suggest `reforge setup`)**: {}",
             missing.join(" ; ")
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 2B. Always-Loaded Active Pipeline Handbook (REFORGE_PIPELINE.md, CLAUDE.md style)
+    // -------------------------------------------------------------------------
+    if let Some((hb_path, hb_content)) = load_active_pipeline_handbook(&env.cwd) {
+        let _ = writeln!(
+            out,
+            "\n### Active Pipeline Handbook (`{}` — ALWAYS FOLLOW)\n{}",
+            hb_path.display(),
+            hb_content
         );
     }
 
@@ -209,5 +233,42 @@ pub fn format_awareness_summary(
         "Prompt Size : ~{} tokens",
         build_system_prompt(cfg, env, sandbox, registry, session).len() / 4
     );
+    if let Some((hb_path, _)) = load_active_pipeline_handbook(&env.cwd) {
+        let _ = writeln!(out, "Pipeline Doc: {} (ALWAYS LOADED)", hb_path.display());
+    }
     out
+}
+
+/// Discover and load the active `REFORGE_PIPELINE.md` handbook (walking up from `cwd`
+/// to `.reforge/REFORGE_PIPELINE.md`), capped cleanly at 16 KiB to protect context budget.
+#[must_use]
+pub fn load_active_pipeline_handbook(cwd: &std::path::Path) -> Option<(std::path::PathBuf, String)> {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let cand = dir.join(".reforge").join("REFORGE_PIPELINE.md");
+        if cand.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&cand)
+            && !raw.trim().is_empty()
+        {
+            let limit = 16_384usize;
+            let body = if raw.len() <= limit {
+                raw
+            } else {
+                let mut cut = limit;
+                while cut > 0 && !raw.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!(
+                    "{}\n\n... [REFORGE_PIPELINE.md truncated at {cut} B; read full file via `read_slice`]",
+                    &raw[..cut]
+                )
+            };
+            return Some((cand, body));
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
 }
