@@ -982,7 +982,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     cfg.agent.security_profile.label(),
                     cfg.ui.theme
                 ),
-                "Parity: 16x14 canonical grid -> 100% pixel & RGB identical across CLI/TUI/SVG/PNG"
+                "Parity: 18x18 square grid (18x9 half-blocks) -> 100% pixel & RGB identical across CLI/TUI/SVG/PNG"
                     .to_owned(),
             ];
             println!();

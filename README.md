@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/reforge-logo.svg" alt="REFORGE Logo" width="128" height="112" />
+  <img src="assets/reforge-logo.svg" alt="REFORGE Logo" width="128" height="128" />
 </p>
 
 <h1 align="center">Reforge (<code>reforge</code>)</h1>
@@ -10,7 +10,7 @@
 
 Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast native binary for **Windows, macOS, and Linux** with zero runtime dependencies.
 
-> **100% Pixel-Perfect Brand Identity**: The official `16x14` REFORGE emblem (`assets/reforge-logo.svg` & `assets/reforge-logo.png`) and its 24-bit TrueColor half-block terminal rendering (`▀`/`▄`/`█`) are generated from the **exact same single-source pixel matrix and RGB palette** (`src/theme/logo.rs`), verified mathematically pixel-for-pixel by automated tests. Run `reforge logo` (or `/logo` inside TUI) to inspect or export it anytime.
+> **100% Pixel-Perfect Brand Identity**: The official `18x18` square REFORGE monogram (`assets/reforge-logo.svg` & `assets/reforge-logo.png`) and its 24-bit TrueColor half-block terminal rendering (`▀`/`▄`/`█`, `18x9` cells = true 1:1 square on monospace fonts) are generated from the **exact same single-source pixel matrix and 6-tone RGB palette** (`src/theme/logo.rs`), verified mathematically pixel-for-pixel by automated tests. Run `reforge logo` (or `/logo` inside TUI) to inspect or export it anytime.
 
 ## Highlights
 

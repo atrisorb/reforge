@@ -2,17 +2,17 @@
 //!
 //! All representations — Ratatui TUI half-blocks (`▀`/`▄`/`█`), CLI 24-bit TrueColor ANSI,
 //! canonical SVG (`assets/reforge-logo.svg`), and lossless RGBA PNG (`assets/reforge-logo.png`) —
-//! are generated deterministically from the exact same `16x14` pixel matrix and RGB palette,
-//! guaranteeing 100% pixel-for-pixel and color-for-color parity across every surface.
+//! are generated deterministically from the exact same `18x18` square pixel matrix and RGB palette,
+//! guaranteeing 100% pixel-for-pixel, proportion-for-proportion, and color-for-color parity across every surface.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Canonical logo pixel width.
-pub const LOGO_WIDTH: usize = 16;
-/// Canonical logo pixel height (even, so half-block terminal height is `LOGO_HEIGHT / 2 = 7`).
-pub const LOGO_HEIGHT: usize = 14;
-/// Terminal row height of the half-block emblem.
+/// Canonical logo pixel width (1:1 square canvas).
+pub const LOGO_WIDTH: usize = 18;
+/// Canonical logo pixel height (1:1 square canvas; half-block terminal height is `18 / 2 = 9` rows).
+pub const LOGO_HEIGHT: usize = 18;
+/// Terminal row height of the half-block emblem (`18x9` cells ~= exact 1:1 square on standard 1:2 monospace fonts).
 pub const LOGO_TERM_ROWS: usize = LOGO_HEIGHT / 2;
 
 /// Exact RGB triplet `(r, g, b)`.
@@ -43,61 +43,66 @@ impl Rgb {
     }
 }
 
-/// Official `REFORGE` brand palette (single source of truth).
-pub const PALETTE_STEEL_RIM: Rgb = Rgb::new(71, 85, 105); // #475569
-pub const PALETTE_FORGE_SLATE: Rgb = Rgb::new(15, 23, 42); // #0F172A
-pub const PALETTE_INNER_BEVEL: Rgb = Rgb::new(30, 41, 59); // #1E293B
-pub const PALETTE_REFORGE_CYAN: Rgb = Rgb::new(56, 211, 248); // #38D3F8
-pub const PALETTE_ICE_GLINT: Rgb = Rgb::new(186, 230, 253); // #BAE6FD
+/// Official `REFORGE` 6-tone architectural brand palette (single source of truth).
+/// Cool triad (Reverse Engineering / Analysis): Sky -> Cyan -> Ocean Blue.
+/// Warm triad (Reforging / Clean-Room Synthesis): Gold -> Amber -> Ember.
+pub const PALETTE_ICE_GLINT: Rgb = Rgb::new(125, 211, 252); // #7DD3FC
+pub const PALETTE_REFORGE_CYAN: Rgb = Rgb::new(56, 189, 248); // #38BDF8
+pub const PALETTE_DEEP_TEAL: Rgb = Rgb::new(14, 165, 233); // #0EA5E9
+pub const PALETTE_FORGE_GOLD: Rgb = Rgb::new(252, 211, 77); // #FCD34D
 pub const PALETTE_MOLTEN_AMBER: Rgb = Rgb::new(245, 158, 11); // #F59E0B
-pub const PALETTE_WHITE_HOT_GOLD: Rgb = Rgb::new(254, 240, 138); // #FEF08A
+pub const PALETTE_EMBER_ORANGE: Rgb = Rgb::new(234, 88, 12); // #EA580C
 
-/// Canonical `16x14` pixel blueprint for the `REFORGE` emblem:
-/// a chamfered forged-steel shield housing a glowing cyan geometric `R`
-/// with a molten amber-gold forge spark at the top-right bevel.
+/// Canonical `18x18` square pixel blueprint for the `REFORGE` architectural monogram:
+/// a floating minimalist Swiss geometric `R` (7:8 typographic proportion, 14x16 active emblem
+/// centered with 4px vertical stems and 3px horizontal bars) composed of a straight Ocean-Blue
+/// spine, a bright Cyan chamfered arch, a clean 1px negative-space forge split, and an unbroken
+/// 45-degree molten Amber/Gold forged blade.
 ///
 /// Legend:
 /// - `.` Transparent
-/// - `B` Steel Rim (`#475569`)
-/// - `S` Deep Forge Slate (`#0F172A`)
-/// - `D` Inner Top Bevel (`#1E293B`)
-/// - `C` Reforge Cyan (`#38D3F8`)
-/// - `I` Ice Highlight (`#BAE6FD`)
+/// - `I` Sky Glint (`#7DD3FC`)
+/// - `C` Reforge Cyan (`#38BDF8`)
+/// - `T` Ocean Blue (`#0EA5E9`)
+/// - `G` Forge Gold (`#FCD34D`)
 /// - `A` Molten Amber (`#F59E0B`)
-/// - `G` White-Hot Gold (`#FEF08A`)
+/// - `E` Ember Orange (`#EA580C`)
 pub const LOGO_GRID: [&str; LOGO_HEIGHT] = [
-    ".............A..",
-    "..BBBBBBBBBBAGA.",
-    ".BDDDDDDDDDDBA..",
-    "BSSIIIIIIISSSB..",
-    "BSSCCSSSSCCSSB..",
-    "BSSCCSSSSCCSSB..",
-    "BSSCCSSSSCCSSB..",
-    "BSSCCCCCCCSSSB..",
-    "BSSCCSSCCSSSSB..",
-    "BSSCCSSSCCSSSB..",
-    "BSSCCSSSSCCSSB..",
-    "BSSCCSSSSCCSSB..",
-    ".BSSSSSSSSSSB...",
-    "..BBBBBBBBBB....",
+    "..................",
+    "..CCCCIIIIIIII....",
+    "..TTTTCCCCCCCCC...",
+    "..TTTTCCCCCCCCCC..",
+    "..TTTT......CCCC..",
+    "..TTTT......CCCC..",
+    "..TTTT......CCCC..",
+    "..TTTTCCCCCCCCCC..",
+    "..TTTTCCCCCCCCC...",
+    "..TTTTTTTTTTTT....",
+    "..TTTT............",
+    "..TTTT.AAAG.......",
+    "..TTTT..EAAG......",
+    "..TTTT...EAAG.....",
+    "..TTTT....EAAG....",
+    "..TTTT.....EAAG...",
+    "..TTTT......EAAA..",
+    "..................",
 ];
 
 /// Map a pixel code character to its exact RGB color (`None` = transparent).
 #[must_use]
 pub const fn pixel_rgb(code: u8) -> Option<Rgb> {
     match code {
-        b'B' => Some(PALETTE_STEEL_RIM),
-        b'S' => Some(PALETTE_FORGE_SLATE),
-        b'D' => Some(PALETTE_INNER_BEVEL),
-        b'C' => Some(PALETTE_REFORGE_CYAN),
         b'I' => Some(PALETTE_ICE_GLINT),
+        b'C' => Some(PALETTE_REFORGE_CYAN),
+        b'T' => Some(PALETTE_DEEP_TEAL),
+        b'G' => Some(PALETTE_FORGE_GOLD),
         b'A' => Some(PALETTE_MOLTEN_AMBER),
-        b'G' => Some(PALETTE_WHITE_HOT_GOLD),
+        b'E' => Some(PALETTE_EMBER_ORANGE),
         _ => None,
     }
 }
 
-/// Return the canonical `16x14` RGBA pixel matrix (`Option<Rgb>`).
+/// Return the canonical `18x18` RGBA pixel matrix (`Option<Rgb>`).
 #[must_use]
 pub fn canonical_pixels() -> [[Option<Rgb>; LOGO_WIDTH]; LOGO_HEIGHT] {
     let mut out = [[None; LOGO_WIDTH]; LOGO_HEIGHT];
@@ -112,22 +117,24 @@ pub fn canonical_pixels() -> [[Option<Rgb>; LOGO_WIDTH]; LOGO_HEIGHT] {
     out
 }
 
-/// Pure ASCII fallback emblem matching the exact `16x7` terminal cell footprint
+/// Pure ASCII fallback emblem matching the exact `18x9` terminal cell footprint
 /// for screen readers, `NO_COLOR`, or `--ascii` terminals.
 const ASCII_FALLBACK_ROWS: [&str; LOGO_TERM_ROWS] = [
-    "  +----------+* ",
-    " /  ######    \\ ",
-    " |  ##  ##    | ",
-    " |  #####     | ",
-    " |  ##  ##    | ",
-    " |  ##   ##   | ",
-    "  +----------+  ",
+    "   ===========    ",
+    "  #############   ",
+    "  ####     ####   ",
+    "  #############   ",
+    "  ####========    ",
+    "  ####  ////      ",
+    "  ####   ////     ",
+    "  ####    ////    ",
+    "  ====     ====   ",
 ];
 
 /// Render the `REFORGE` logo as Ratatui `Line`s using exact 24-bit TrueColor half-blocks.
 ///
 /// When `ascii_only` or `no_color` is set, returns the accessible ASCII emblem with
-/// identical `16x7` dimensions.
+/// identical `18x9` dimensions.
 #[must_use]
 pub fn render_logo_ratatui(ascii_only: bool, no_color: bool) -> Vec<Line<'static>> {
     if ascii_only || no_color {
@@ -187,7 +194,7 @@ pub fn render_logo_ansi_with_color_flag(ascii_only: bool, no_color: bool) -> Str
     }
 
     let grid = canonical_pixels();
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(2560);
 
     for row_pair in 0..LOGO_TERM_ROWS {
         if row_pair > 0 {
@@ -236,32 +243,34 @@ pub fn render_cli_session_banner(
     let logo_rows: Vec<&str> = logo_str.lines().collect();
 
     let (title_styled, sub_styled, meta_prefix, reset) = if ascii_only || no_color {
-        (
-            format!("REFORGE  v{version}"),
-            subtitle.to_owned(),
-            "",
-            "",
-        )
+        (format!("REFORGE  v{version}"), subtitle.to_owned(), "", "")
     } else {
         (
             format!(
-                "\x1b[1;38;2;56;211;248mREFORGE\x1b[0m  \x1b[38;2;245;158;11mv{version}\x1b[0m"
+                "\x1b[1;38;2;56;211;248mRE\x1b[1;38;2;245;158;11mFORGE\x1b[0m  \x1b[38;2;148;163;184mv{version}\x1b[0m"
             ),
-            format!("\x1b[38;2;186;230;253m{subtitle}\x1b[0m"),
+            format!("\x1b[38;2;224;242;254m{subtitle}\x1b[0m"),
             "\x1b[38;2;148;163;184m",
             "\x1b[0m",
         )
     };
 
-    let mut right_rows: Vec<String> = vec![String::new(), title_styled, sub_styled, String::new()];
-    for m in meta_lines.iter().take(3) {
+    let mut right_rows: Vec<String> = vec![
+        String::new(),
+        String::new(),
+        title_styled,
+        sub_styled,
+        String::new(),
+    ];
+    for m in meta_lines.iter().take(4) {
         right_rows.push(format!("{meta_prefix}{m}{reset}"));
     }
 
+    let blank_left = " ".repeat(LOGO_WIDTH);
     let mut out = String::new();
     let total = logo_rows.len().max(right_rows.len());
     for i in 0..total {
-        let left = logo_rows.get(i).copied().unwrap_or("                ");
+        let left = logo_rows.get(i).copied().unwrap_or(&blank_left);
         let right = right_rows.get(i).map(String::as_str).unwrap_or("");
         out.push_str("  ");
         out.push_str(left);
@@ -287,27 +296,27 @@ pub fn render_wordmark_line(version: &str, ascii_only: bool, no_color: bool) -> 
         Span::styled(
             "RE",
             Style::default()
-                .fg(PALETTE_ICE_GLINT.to_ratatui())
+                .fg(PALETTE_REFORGE_CYAN.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             "FORGE",
             Style::default()
-                .fg(PALETTE_REFORGE_CYAN.to_ratatui())
+                .fg(PALETTE_MOLTEN_AMBER.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(
             format!("v{version}"),
             Style::default()
-                .fg(PALETTE_MOLTEN_AMBER.to_ratatui())
+                .fg(PALETTE_ICE_GLINT.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
     ])
 }
 
 /// Generate the canonical pixel-art SVG (`shape-rendering="crispEdges"`) directly from
-/// [`canonical_pixels`], ensuring 100% geometric and RGB color identity with the terminal logo.
+/// [`canonical_pixels`], ensuring 100% geometric, proportional, and RGB color identity with the terminal logo.
 #[must_use]
 pub fn render_logo_svg(scale: u32) -> String {
     let scale = scale.max(1);
@@ -315,7 +324,7 @@ pub fn render_logo_svg(scale: u32) -> String {
     let h = (LOGO_HEIGHT as u32) * scale;
     let grid = canonical_pixels();
 
-    let mut svg = String::with_capacity(4096);
+    let mut svg = String::with_capacity(6144);
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {LOGO_WIDTH} {LOGO_HEIGHT}\" width=\"{w}\" height=\"{h}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"REFORGE Logo\">\n"
     ));
@@ -366,7 +375,6 @@ pub fn render_logo_png(scale: u32) -> Vec<u8> {
         }
     }
 
-    // Wrap raw scanlines in an RFC-1950 zlib stream using uncompressed DEFLATE stored blocks.
     let zlib = wrap_zlib_stored(&raw);
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
@@ -401,7 +409,6 @@ fn wrap_zlib_stored(raw: &[u8]) -> Vec<u8> {
     const MAX_BLOCK: usize = 65_535;
     let num_blocks = raw.len().div_ceil(MAX_BLOCK).max(1);
     let mut out = Vec::with_capacity(2 + raw.len() + num_blocks * 5 + 4);
-    // Zlib header: CMF=0x78 (Deflate, 32K window), FLG=0x01 (no dict, FCHECK valid: 0x7801 % 31 == 0)
     out.push(0x78);
     out.push(0x01);
 
@@ -410,7 +417,7 @@ fn wrap_zlib_stored(raw: &[u8]) -> Vec<u8> {
         let remaining = raw.len().saturating_sub(offset);
         let chunk_len = remaining.min(MAX_BLOCK);
         let is_final = offset + chunk_len >= raw.len();
-        out.push(u8::from(is_final)); // BFINAL | BTYPE=00 (stored)
+        out.push(u8::from(is_final));
         let len_u16 = chunk_len as u16;
         let nlen_u16 = !len_u16;
         out.extend_from_slice(&len_u16.to_le_bytes());
@@ -458,11 +465,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_grid_dimensions_are_exact() {
+    fn canonical_grid_dimensions_and_proportions_are_exact() {
+        assert_eq!(LOGO_WIDTH, LOGO_HEIGHT, "Canvas must be 1:1 square");
         assert_eq!(LOGO_GRID.len(), LOGO_HEIGHT);
         for (y, row) in LOGO_GRID.iter().enumerate() {
             assert_eq!(row.len(), LOGO_WIDTH, "Row {y} width mismatch");
         }
+        // Verify horizontal & vertical centering of active bounding box
+        let pixels = canonical_pixels();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (LOGO_WIDTH, 0, LOGO_HEIGHT, 0);
+        for (y, row) in pixels.iter().enumerate() {
+            for (x, cell) in row.iter().enumerate() {
+                if cell.is_some() {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let left_margin = min_x;
+        let right_margin = LOGO_WIDTH - 1 - max_x;
+        let top_margin = min_y;
+        let bottom_margin = LOGO_HEIGHT - 1 - max_y;
+        assert_eq!(left_margin, right_margin, "Emblem must be horizontally centered");
+        assert_eq!(top_margin, bottom_margin, "Emblem must be vertically centered");
     }
 
     #[test]
@@ -502,12 +529,80 @@ mod tests {
     }
 
     #[test]
+    fn ansi_halfblock_reconstructs_100_percent_pixel_and_color_parity() {
+        let canonical = canonical_pixels();
+        let ansi = render_logo_ansi_with_color_flag(false, false);
+        let rows: Vec<&str> = ansi.lines().collect();
+        assert_eq!(rows.len(), LOGO_TERM_ROWS);
+
+        let mut decoded = [[None; LOGO_WIDTH]; LOGO_HEIGHT];
+        for (pair_idx, row) in rows.iter().enumerate() {
+            let mut rest = *row;
+            let mut x = 0usize;
+            while !rest.is_empty() {
+                if let Some(after_esc) = rest.strip_prefix("\x1b[") {
+                    let m_pos = after_esc.find('m').expect("valid SGR terminator");
+                    let sgr = &after_esc[..m_pos];
+                    rest = &after_esc[m_pos + 1..];
+                    if rest.is_empty() {
+                        // trailing reset \x1b[0m
+                        break;
+                    }
+                    let ch = rest.chars().next().expect("glyph after SGR");
+                    rest = &rest[ch.len_utf8()..];
+
+                    let nums: Vec<u8> = sgr
+                        .split(';')
+                        .filter_map(|p| p.parse::<u8>().ok())
+                        .collect();
+                    let (fg, bg) = parse_sgr_rgb(&nums);
+                    let (top, bot) = match ch {
+                        ' ' => (None, None),
+                        '▀' => (fg, bg),
+                        '▄' => (None, fg),
+                        '█' => (fg, fg),
+                        other => panic!("Unexpected ANSI glyph '{other}'"),
+                    };
+                    decoded[pair_idx * 2][x] = top;
+                    decoded[pair_idx * 2 + 1][x] = bot;
+                    x += 1;
+                } else {
+                    panic!("Unexpected unescaped ANSI text: {rest}");
+                }
+            }
+            assert_eq!(x, LOGO_WIDTH, "ANSI row {pair_idx} column count mismatch");
+        }
+
+        assert_eq!(
+            decoded, canonical,
+            "ANSI CLI logo MUST match canonical pixels 100% pixel-for-pixel and RGB-for-RGB"
+        );
+    }
+
+    fn parse_sgr_rgb(nums: &[u8]) -> (Option<Rgb>, Option<Rgb>) {
+        let mut fg = None;
+        let mut bg = None;
+        let mut i = 0;
+        while i < nums.len() {
+            if nums[i] == 38 && i + 4 < nums.len() && nums[i + 1] == 2 {
+                fg = Some(Rgb::new(nums[i + 2], nums[i + 3], nums[i + 4]));
+                i += 5;
+            } else if nums[i] == 48 && i + 4 < nums.len() && nums[i + 1] == 2 {
+                bg = Some(Rgb::new(nums[i + 2], nums[i + 3], nums[i + 4]));
+                i += 5;
+            } else {
+                i += 1;
+            }
+        }
+        (fg, bg)
+    }
+
+    #[test]
     fn svg_and_png_match_canonical_pixels_100_percent() {
         let canonical = canonical_pixels();
 
-        // 1. Verify SVG contains exact <rect> for every non-transparent pixel and exact hex color.
         let svg = render_logo_svg(16);
-        assert!(svg.contains("viewBox=\"0 0 16 14\""));
+        assert!(svg.contains("viewBox=\"0 0 18 18\""));
         let mut svg_count = 0usize;
         for (y, row) in canonical.iter().enumerate() {
             for (x, cell) in row.iter().enumerate() {
@@ -523,7 +618,6 @@ mod tests {
         }
         assert_eq!(svg.matches("<rect ").count(), svg_count);
 
-        // 2. Verify PNG signature, IHDR dimensions, and 1x lossless RGBA pixel payload.
         let png_1x = render_logo_png(1);
         assert_eq!(&png_1x[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png_1x[12..16], b"IHDR");
@@ -531,7 +625,6 @@ mod tests {
         let h = u32::from_be_bytes([png_1x[20], png_1x[21], png_1x[22], png_1x[23]]);
         assert_eq!((w as usize, h as usize), (LOGO_WIDTH, LOGO_HEIGHT));
 
-        // Locate IDAT payload and verify uncompressed stored block matches every RGBA pixel!
         let idat_pos = png_1x
             .windows(4)
             .position(|win| win == b"IDAT")
@@ -543,12 +636,11 @@ mod tests {
             png_1x[idat_pos - 1],
         ]) as usize;
         let idat_data = &png_1x[idat_pos + 4..idat_pos + 4 + idat_len];
-        // Skip 2-byte zlib header + 5-byte stored-block header
         let scanlines = &idat_data[7..idat_data.len() - 4];
         let stride = 1 + LOGO_WIDTH * 4;
         for (y, row) in canonical.iter().enumerate() {
             let line = &scanlines[y * stride..(y + 1) * stride];
-            assert_eq!(line[0], 0); // Filter None
+            assert_eq!(line[0], 0);
             for (x, cell) in row.iter().enumerate() {
                 let px = &line[1 + x * 4..1 + (x + 1) * 4];
                 let expected = match cell {
@@ -561,14 +653,13 @@ mod tests {
     }
 
     #[test]
-    fn ansi_logo_produces_exact_rows_and_respects_ascii_mode() {
-        let ansi = render_logo_ansi_with_color_flag(false, false);
-        assert_eq!(ansi.lines().count(), LOGO_TERM_ROWS);
-        assert!(ansi.contains("38;2;56;211;248")); // Exact Reforge Cyan RGB
-        assert!(ansi.contains("38;2;245;158;11")); // Exact Molten Amber RGB
-
+    fn ascii_fallback_matches_exact_terminal_footprint() {
         let ascii = render_logo_ansi_with_color_flag(true, false);
-        assert_eq!(ascii.lines().count(), LOGO_TERM_ROWS);
+        let rows: Vec<&str> = ascii.lines().collect();
+        assert_eq!(rows.len(), LOGO_TERM_ROWS);
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(r.len(), LOGO_WIDTH, "ASCII row {i} width mismatch");
+        }
         assert!(!ascii.contains("\x1b["));
     }
 }

@@ -2,9 +2,9 @@
 
 use crate::config::ConfigScope;
 use crate::theme::logo::{
-    LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_FORGE_SLATE, PALETTE_ICE_GLINT, PALETTE_INNER_BEVEL,
-    PALETTE_MOLTEN_AMBER, PALETTE_REFORGE_CYAN, PALETTE_STEEL_RIM, PALETTE_WHITE_HOT_GOLD,
-    render_logo_ratatui, render_wordmark_line,
+    LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_DEEP_TEAL, PALETTE_EMBER_ORANGE, PALETTE_FORGE_GOLD,
+    PALETTE_ICE_GLINT, PALETTE_MOLTEN_AMBER, PALETTE_REFORGE_CYAN, render_logo_ratatui,
+    render_wordmark_line,
 };
 use crate::theme::{
     AccessibilityMode, GlyphSet, ThemePalette, format_compact_count, resolve_theme,
@@ -1889,13 +1889,13 @@ fn render_logo_overlay(
         no_color,
     ));
     lines.push(Line::from(Span::styled(
-        "100% Pixel-Perfect Single-Source-of-Truth Emblem (16x14 px -> 16x7 half-blocks)",
+        "100% Pixel-Perfect Single-Source-of-Truth Emblem (18x18 px -> 18x9 half-blocks, 1:1 square)",
         theme.muted_style(),
     )));
     lines.push(Line::from(""));
 
     if !app.cfg.ui.ascii_only && !no_color {
-        let swatch = |rgb: crate::theme::logo::Rgb, label: &'static str| -> Span<'static> {
+        let light_swatch = |rgb: crate::theme::logo::Rgb, label: &'static str| -> Span<'static> {
             Span::styled(
                 format!(" {label} {} ", rgb.to_hex()),
                 Style::default()
@@ -1908,26 +1908,24 @@ fn render_logo_overlay(
             Span::styled(
                 format!(" {label} {} ", rgb.to_hex()),
                 Style::default()
-                    .fg(Color::Rgb(241, 245, 249))
+                    .fg(Color::Rgb(248, 250, 252))
                     .bg(rgb.to_ratatui())
                     .add_modifier(Modifier::BOLD),
             )
         };
         lines.push(Line::from(vec![
-            dark_swatch(PALETTE_FORGE_SLATE, "SLATE"),
+            light_swatch(PALETTE_ICE_GLINT, "ICE"),
             Span::raw(" "),
-            dark_swatch(PALETTE_INNER_BEVEL, "BEVEL"),
+            light_swatch(PALETTE_REFORGE_CYAN, "CYAN"),
             Span::raw(" "),
-            dark_swatch(PALETTE_STEEL_RIM, "STEEL"),
+            dark_swatch(PALETTE_DEEP_TEAL, "TEAL"),
         ]));
         lines.push(Line::from(vec![
-            swatch(PALETTE_REFORGE_CYAN, "CYAN"),
+            light_swatch(PALETTE_FORGE_GOLD, "GOLD"),
             Span::raw(" "),
-            swatch(PALETTE_ICE_GLINT, "ICE"),
+            light_swatch(PALETTE_MOLTEN_AMBER, "AMBER"),
             Span::raw(" "),
-            swatch(PALETTE_MOLTEN_AMBER, "AMBER"),
-            Span::raw(" "),
-            swatch(PALETTE_WHITE_HOT_GOLD, "GOLD"),
+            dark_swatch(PALETTE_EMBER_ORANGE, "EMBER"),
         ]));
     }
 
