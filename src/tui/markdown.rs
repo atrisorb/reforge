@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut in_code_block = false;
+    let mut code_lang = String::new();
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim_start();
@@ -26,6 +27,7 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
             if !in_code_block {
                 in_code_block = true;
                 let lang = after_fence.trim();
+                code_lang = lang.to_ascii_lowercase();
                 let label = if lang.is_empty() {
                     "code".to_owned()
                 } else {
@@ -47,6 +49,7 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
                 ]));
             } else {
                 in_code_block = false;
+                code_lang.clear();
                 out.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(
@@ -59,7 +62,11 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
         }
 
         if in_code_block {
-            out.push(render_code_line(raw_line, theme, glyphs));
+            if code_lang == "diff" || code_lang == "patch" {
+                out.push(render_diff_code_line(raw_line, theme, glyphs));
+            } else {
+                out.push(render_code_line(raw_line, theme, glyphs));
+            }
             continue;
         }
 
@@ -144,6 +151,59 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
     }
 
     out
+}
+
+fn render_diff_code_line(line: &str, theme: ThemePalette, glyphs: GlyphSet) -> Line<'static> {
+    let (gutter_color, style) = if line.starts_with("diff --git ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+    {
+        (
+            theme.warning,
+            Style::default()
+                .fg(theme.warning)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if line.starts_with("@@ ") {
+        (
+            theme.secondary,
+            Style::default()
+                .fg(theme.secondary)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if line.starts_with('+') {
+        (
+            theme.success,
+            Style::default().fg(theme.success).bg(theme.surface),
+        )
+    } else if line.starts_with('-') {
+        (
+            theme.danger,
+            Style::default().fg(theme.danger).bg(theme.surface),
+        )
+    } else if line.starts_with("index ")
+        || line.starts_with("new file ")
+        || line.starts_with("deleted file ")
+        || line.starts_with("Binary files ")
+    {
+        (
+            theme.muted,
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::ITALIC),
+        )
+    } else {
+        (theme.accent, Style::default().fg(theme.fg).bg(theme.surface))
+    };
+
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("{} ", glyphs.sep), Style::default().fg(gutter_color)),
+        Span::styled(format!(" {line} "), style),
+    ])
 }
 
 fn render_code_line(line: &str, theme: ThemePalette, glyphs: GlyphSet) -> Line<'static> {

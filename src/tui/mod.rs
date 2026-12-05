@@ -16,7 +16,8 @@ use crate::session::ChatMessage;
 use crate::theme::{next_theme_id, select_glyphs};
 use crate::tui::render::{build_settings_rows, draw};
 use crate::tui::state::{
-    ActiveTab, CommandPalette, InputModal, LiveToolEntry, PromptPurpose, SettingsCategory, TuiApp,
+    ActiveTab, CommandPalette, GitSubView, InputModal, LiveToolEntry, PromptPurpose,
+    SettingsCategory, TuiApp,
 };
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
@@ -177,6 +178,7 @@ fn handle_agent_event(app: &mut TuiApp, ev: AgentEvent) {
             app.streaming_thinking.clear();
             app.live_tools.clear();
             app.persist_session();
+            app.refresh_git();
             app.auto_scroll = true;
         }
         AgentEvent::Error(err) => {
@@ -308,6 +310,11 @@ fn handle_key_event(
                 app.active_tab = ActiveTab::Sessions;
                 return;
             }
+            KeyCode::Char('g') => {
+                app.refresh_git();
+                app.active_tab = ActiveTab::Git;
+                return;
+            }
             KeyCode::Char('t') => {
                 let next = next_theme_id(&app.cfg.ui.theme);
                 app.cfg.ui.theme = next.to_owned();
@@ -350,6 +357,11 @@ fn handle_key_event(
             app.active_tab = ActiveTab::Sessions;
             return;
         }
+        KeyCode::F(6) => {
+            app.refresh_git();
+            app.active_tab = ActiveTab::Git;
+            return;
+        }
         KeyCode::Esc if app.is_busy => {
             if let Some(ref cancel) = app.cancel_token {
                 cancel.cancel();
@@ -368,6 +380,7 @@ fn handle_key_event(
         ActiveTab::Settings => handle_settings_key(app, key, ui_note_tx),
         ActiveTab::Environment => handle_environment_key(app, key),
         ActiveTab::Sessions => handle_sessions_key(app, key),
+        ActiveTab::Git => handle_git_key(app, key, agent_tx),
     }
 }
 
@@ -399,6 +412,15 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
                 }
                 ActiveTab::Sessions => {
                     app.session_list_idx = app.session_list_idx.saturating_sub(1);
+                }
+                ActiveTab::Git => {
+                    let list = app.hitboxes.list_inner;
+                    if mouse.column >= list.x && mouse.column < list.x + list.width {
+                        app.git_item_idx = app.git_item_idx.saturating_sub(1);
+                        app.reload_selected_git_diff();
+                    } else {
+                        app.git_diff_scroll = app.git_diff_scroll.saturating_sub(4);
+                    }
                 }
             }
         }
@@ -451,6 +473,19 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
                         app.session_list_idx = (app.session_list_idx + 1).min(len - 1);
                     }
                 }
+                ActiveTab::Git => {
+                    let list = app.hitboxes.list_inner;
+                    if mouse.column >= list.x && mouse.column < list.x + list.width {
+                        let len = app.git_active_list_len();
+                        if len > 0 {
+                            app.git_item_idx = (app.git_item_idx + 1).min(len - 1);
+                            app.reload_selected_git_diff();
+                        }
+                    } else {
+                        app.git_diff_scroll =
+                            app.git_diff_scroll.saturating_add(4).min(app.git_diff_max_scroll);
+                    }
+                }
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
@@ -485,11 +520,15 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
                     ActiveTab::Settings
                 } else if rel_x < 68 {
                     ActiveTab::Environment
-                } else {
+                } else if rel_x < 85 {
                     ActiveTab::Sessions
+                } else {
+                    ActiveTab::Git
                 };
                 if tab == ActiveTab::Sessions {
                     app.sessions_cache = app.session_store.list();
+                } else if tab == ActiveTab::Git {
+                    app.refresh_git();
                 }
                 app.active_tab = tab;
                 return;
@@ -555,6 +594,14 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
                         let target = offset + rel_row;
                         if target < app.sessions_cache.len() {
                             app.session_list_idx = target;
+                        }
+                    }
+                    ActiveTab::Git => {
+                        let offset = app.git_list_state.offset();
+                        let target = offset + rel_row;
+                        if target < app.git_active_list_len() {
+                            app.git_item_idx = target;
+                            app.reload_selected_git_diff();
                         }
                     }
                     ActiveTab::Chat => {}
@@ -798,6 +845,21 @@ fn execute_slash_command(
             );
             app.session.push_message(ChatMessage::system(summary));
             app.auto_scroll = true;
+        }
+        "/git" => {
+            handle_git_slash_command(app, arg, agent_tx);
+        }
+        "/diff" => {
+            handle_diff_slash_command(app, arg);
+        }
+        "/commit" => {
+            handle_commit_slash_command(app, arg, agent_tx);
+        }
+        "/review" => {
+            handle_review_slash_command(app, arg, agent_tx);
+        }
+        "/blame" => {
+            handle_blame_slash_command(app, arg);
         }
         "/theme" => {
             let target = if arg.is_empty() {
@@ -1838,6 +1900,58 @@ fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
                         }
                     }
                 }
+                PromptPurpose::GitCommit => {
+                    if !val.is_empty() {
+                        match crate::git::git_commit(&app.cwd, &val, false, &app.cfg) {
+                            Ok(res) => {
+                                app.refresh_git();
+                                app.notify(format!(
+                                    "Committed `{}` cleanly (DLP/Trojan-Source: CLEAN).",
+                                    res.commit_hash
+                                ));
+                            }
+                            Err(e) => app.notify(format!("Commit blocked/failed: {e}")),
+                        }
+                    }
+                }
+                PromptPurpose::GitNewBranch => {
+                    if !val.is_empty() {
+                        match crate::git::git_create_branch(&app.cwd, &val, true) {
+                            Ok(msg) => {
+                                app.refresh_git();
+                                app.notify(msg);
+                            }
+                            Err(e) => app.notify(format!("Branch creation failed: {e}")),
+                        }
+                    }
+                }
+                PromptPurpose::GitStashPush => {
+                    let label = (!val.is_empty()).then_some(val.as_str());
+                    match crate::git::git_stash_push(&app.cwd, label, true) {
+                        Ok(msg) => {
+                            app.refresh_git();
+                            app.notify(if msg.is_empty() {
+                                "Pushed working tree to stash.".to_owned()
+                            } else {
+                                msg
+                            });
+                        }
+                        Err(e) => app.notify(format!("Stash push failed: {e}")),
+                    }
+                }
+                PromptPurpose::GitDiscardConfirm { path } => {
+                    if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("y") {
+                        match crate::git::git_discard_file(&app.cwd, &path) {
+                            Ok(msg) => {
+                                app.refresh_git();
+                                app.notify(msg);
+                            }
+                            Err(e) => app.notify(format!("Discard failed: {e}")),
+                        }
+                    } else {
+                        app.notify(format!("Cancelled discard for `{path}`."));
+                    }
+                }
             }
         }
         _ => {}
@@ -1900,5 +2014,541 @@ fn run_connector_import(app: &mut TuiApp, path: &Path, scope: ConfigScope) {
             app.notify(format!("Import result: {}", summary.join(" | ")));
         }
         Err(e) => app.notify(format!("Import failed: {e}")),
+    }
+}
+
+fn handle_git_key(
+    app: &mut TuiApp,
+    key: KeyEvent,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    match key.code {
+        KeyCode::Char('1') => {
+            app.git_subview = GitSubView::Changes;
+            app.git_item_idx = 0;
+            app.reload_selected_git_diff();
+        }
+        KeyCode::Char('2') => {
+            app.git_subview = GitSubView::History;
+            app.git_item_idx = 0;
+            app.reload_selected_git_diff();
+        }
+        KeyCode::Char('3') => {
+            app.git_subview = GitSubView::Branches;
+            app.git_item_idx = 0;
+            app.reload_selected_git_diff();
+        }
+        KeyCode::Up | KeyCode::Char('k') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.git_item_idx = app.git_item_idx.saturating_sub(1);
+            app.reload_selected_git_diff();
+        }
+        KeyCode::Down | KeyCode::Char('j') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            let len = app.git_active_list_len();
+            if len > 0 {
+                app.git_item_idx = (app.git_item_idx + 1).min(len - 1);
+                app.reload_selected_git_diff();
+            }
+        }
+        KeyCode::PageUp | KeyCode::Char('K') => {
+            app.git_diff_scroll = app.git_diff_scroll.saturating_sub(10);
+        }
+        KeyCode::PageDown | KeyCode::Char('J') => {
+            app.git_diff_scroll = app
+                .git_diff_scroll
+                .saturating_add(10)
+                .min(app.git_diff_max_scroll);
+        }
+        KeyCode::Char('t') => {
+            app.git_show_staged = !app.git_show_staged;
+            app.reload_selected_git_diff();
+            app.notify(format!(
+                "Diff preview mode: {}",
+                if app.git_show_staged { "STAGED" } else { "UNSTAGED" }
+            ));
+        }
+        KeyCode::Char('r') => {
+            app.refresh_git();
+            app.notify("Refreshed live Git status & diff.");
+        }
+        KeyCode::Char(' ') | KeyCode::Char('s') if app.git_subview == GitSubView::Changes => {
+            if let Some(entry) = app.git_snapshot.entries.get(app.git_item_idx).cloned() {
+                let res = if entry.staged && !entry.unstaged {
+                    crate::git::git_unstage(&app.cwd, std::slice::from_ref(&entry.path))
+                } else {
+                    crate::git::git_stage(&app.cwd, std::slice::from_ref(&entry.path))
+                };
+                match res {
+                    Ok(msg) => {
+                        app.refresh_git();
+                        app.notify(msg);
+                    }
+                    Err(e) => app.notify(format!("Stage/unstage failed: {e}")),
+                }
+            }
+        }
+        KeyCode::Char('a') if app.git_subview == GitSubView::Changes => {
+            match crate::git::git_stage_all(&app.cwd) {
+                Ok(msg) => {
+                    app.refresh_git();
+                    app.notify(msg);
+                }
+                Err(e) => app.notify(format!("Stage all failed: {e}")),
+            }
+        }
+        KeyCode::Char('c') => {
+            if app.git_snapshot.staged_count == 0 {
+                app.notify("Nothing staged yet — press [Space] on files or [a] to stage all.");
+            } else {
+                app.input_modal = Some(InputModal::new(
+                    format!(
+                        "Git Commit ({} staged file(s) — Secret-DLP & BiDi gated)",
+                        app.git_snapshot.staged_count
+                    ),
+                    "Enter Conventional Commit message (e.g. feat(git): add diff workbench):",
+                    "",
+                    PromptPurpose::GitCommit,
+                ));
+            }
+        }
+        KeyCode::Char('C') => {
+            handle_commit_slash_command(app, "ai", agent_tx);
+        }
+        KeyCode::Char('R') => {
+            match app.git_subview {
+                GitSubView::History => {
+                    if let Some(commit) = app.git_snapshot.recent_commits.get(app.git_item_idx) {
+                        let rev = commit.short_hash.clone();
+                        handle_review_slash_command(app, &rev, agent_tx);
+                    }
+                }
+                _ => {
+                    let arg = if app.git_show_staged || app.git_snapshot.staged_count > 0 {
+                        "staged"
+                    } else {
+                        ""
+                    };
+                    handle_review_slash_command(app, arg, agent_tx);
+                }
+            }
+        }
+        KeyCode::Char('d') => {
+            let staged = app.git_snapshot.staged_count > 0;
+            match crate::git::audit_repo_diff(&app.cwd, staged, &app.cfg) {
+                Ok(audit) => {
+                    app.session
+                        .push_message(ChatMessage::system(format!("```text\n{}```", audit.format_summary())));
+                    app.notify(if audit.should_block_commit() {
+                        format!(
+                            "SECURITY GATE: {} secret hit(s), BiDi={} — inspect F1 Chat!",
+                            audit.secret_hits, audit.has_trojan_source_bidi
+                        )
+                    } else {
+                        format!(
+                            "Diff Security Audit CLEAN ({} file(s), {} added line(s)).",
+                            audit.files_scanned, audit.added_lines_scanned
+                        )
+                    });
+                }
+                Err(e) => app.notify(format!("Diff audit failed: {e}")),
+            }
+        }
+        KeyCode::Char('w') => {
+            match crate::git::git_checkpoint(&app.cwd, Some("tui")) {
+                Ok(ck) => app.notify(format!(
+                    "Saved non-destructive checkpoint `{}` ({}).",
+                    ck.ref_name,
+                    &ck.commit_hash[..ck.commit_hash.len().min(8)]
+                )),
+                Err(e) => app.notify(format!("Checkpoint failed: {e}")),
+            }
+        }
+        KeyCode::Char('x') if app.git_subview == GitSubView::Changes => {
+            if let Some(entry) = app.git_snapshot.entries.get(app.git_item_idx).cloned() {
+                if entry.untracked {
+                    app.notify("Untracked file cannot be discarded with `git checkout --`.");
+                } else {
+                    app.input_modal = Some(InputModal::new(
+                        format!("Confirm Discard Unstaged Changes: {}", entry.path),
+                        "Type `yes` and press Enter to discard unstaged edits (cannot be undone):",
+                        "",
+                        PromptPurpose::GitDiscardConfirm { path: entry.path },
+                    ));
+                }
+            }
+        }
+        KeyCode::Char('n') => {
+            app.input_modal = Some(InputModal::new(
+                "Create & Checkout New Branch",
+                "Enter new branch name (e.g. feat/re-binary-diff):",
+                "",
+                PromptPurpose::GitNewBranch,
+            ));
+        }
+        KeyCode::Char('p') => {
+            app.input_modal = Some(InputModal::new(
+                "Push Working Tree to Git Stash",
+                "Optional stash message (includes untracked files):",
+                "",
+                PromptPurpose::GitStashPush,
+            ));
+        }
+        KeyCode::Enter if app.git_subview == GitSubView::Branches => {
+            let branch_len = app.git_snapshot.branches.len();
+            if let Some(br) = app.git_snapshot.branches.get(app.git_item_idx).cloned() {
+                if br.is_current {
+                    app.notify(format!("Already on branch `{}`.", br.name));
+                } else {
+                    match crate::git::git_checkout(&app.cwd, &br.name) {
+                        Ok(msg) => {
+                            app.refresh_git();
+                            app.notify(msg);
+                        }
+                        Err(e) => app.notify(format!("Checkout failed: {e}")),
+                    }
+                }
+            } else if let Some(st) = app
+                .git_snapshot
+                .stashes
+                .get(app.git_item_idx.saturating_sub(branch_len))
+                .cloned()
+            {
+                match crate::git::git_stash_pop(&app.cwd, Some(&st.reference)) {
+                    Ok(msg) => {
+                        app.refresh_git();
+                        app.notify(format!("Popped {}: {}", st.reference, msg.lines().next().unwrap_or("ok")));
+                    }
+                    Err(e) => app.notify(format!("Stash pop failed: {e}")),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_git_slash_command(
+    app: &mut TuiApp,
+    arg: &str,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    if arg.is_empty() {
+        app.refresh_git();
+        app.active_tab = ActiveTab::Git;
+        return;
+    }
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+
+    match sub.as_str() {
+        "status" | "st" => {
+            app.refresh_git();
+            let rep = app.git_snapshot.format_status_report();
+            app.session
+                .push_message(ChatMessage::system(format!("### Git Status\n```text\n{rep}```")));
+            app.auto_scroll = true;
+        }
+        "log" => {
+            let limit = rest.parse::<usize>().unwrap_or(15).clamp(1, 50);
+            match crate::git::git_log(&app.cwd, limit, None, None, None) {
+                Ok(commits) => {
+                    let body = commits
+                        .into_iter()
+                        .map(|c| format!("{} | {:14} | {}", c.short_hash, c.relative_date, c.subject))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    app.session
+                        .push_message(ChatMessage::system(format!("### Git Log\n```text\n{body}\n```")));
+                    app.auto_scroll = true;
+                }
+                Err(e) => app.notify(format!("git log failed: {e}")),
+            }
+        }
+        "scan" | "audit" => {
+            let staged = rest != "unstaged";
+            match crate::git::audit_repo_diff(&app.cwd, staged, &app.cfg) {
+                Ok(audit) => {
+                    app.session.push_message(ChatMessage::system(format!(
+                        "### Git Pre-Commit Security Audit\n```text\n{}```",
+                        audit.format_summary()
+                    )));
+                    app.auto_scroll = true;
+                }
+                Err(e) => app.notify(format!("Git security scan failed: {e}")),
+            }
+        }
+        "checkpoint" | "snap" => {
+            let label = (!rest.is_empty()).then_some(rest);
+            match crate::git::git_checkpoint(&app.cwd, label) {
+                Ok(ck) => {
+                    app.notify(format!(
+                        "Created checkpoint `{}` -> `{}` (working tree untouched).",
+                        ck.ref_name,
+                        &ck.commit_hash[..ck.commit_hash.len().min(8)]
+                    ));
+                }
+                Err(e) => app.notify(format!("Checkpoint failed: {e}")),
+            }
+        }
+        "stage" | "add" => {
+            let res = if rest.is_empty() || rest == "." || rest == "-A" {
+                crate::git::git_stage_all(&app.cwd)
+            } else {
+                let paths: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+                crate::git::git_stage(&app.cwd, &paths)
+            };
+            match res {
+                Ok(msg) => {
+                    app.refresh_git();
+                    app.notify(msg);
+                }
+                Err(e) => app.notify(format!("Stage failed: {e}")),
+            }
+        }
+        "review" => handle_review_slash_command(app, rest, agent_tx),
+        _ => {
+            app.refresh_git();
+            app.active_tab = ActiveTab::Git;
+        }
+    }
+}
+
+fn handle_diff_slash_command(app: &mut TuiApp, arg: &str) {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+
+    // Two existing file paths -> Universal standalone Text / RE Structural Binary Diff!
+    if tokens.len() == 2 {
+        let p_a = if Path::new(tokens[0]).is_absolute() {
+            PathBuf::from(tokens[0])
+        } else {
+            app.cwd.join(tokens[0])
+        };
+        let p_b = if Path::new(tokens[1]).is_absolute() {
+            PathBuf::from(tokens[1])
+        } else {
+            app.cwd.join(tokens[1])
+        };
+        if p_a.is_file() && p_b.is_file() {
+            match crate::git::diff_files_auto(&p_a, &p_b, false, 3) {
+                Ok(crate::git::UniversalDiffOutput::Text {
+                    path_a,
+                    path_b,
+                    identical,
+                    additions,
+                    deletions,
+                    unified,
+                }) => {
+                    let msg = if identical {
+                        format!("### Diff [SEEN]\n`{path_a}` and `{path_b}` are identical (0 changes).")
+                    } else {
+                        format!(
+                            "### Text Diff (`+{additions} / -{deletions}`)\n```diff\n{unified}```"
+                        )
+                    };
+                    app.session.push_message(ChatMessage::system(msg));
+                    app.auto_scroll = true;
+                }
+                Ok(crate::git::UniversalDiffOutput::Binary(rep)) => {
+                    app.session
+                        .push_message(ChatMessage::system(rep.format_markdown()));
+                    app.auto_scroll = true;
+                }
+                Err(e) => app.notify(format!("Diff failed: {e}")),
+            }
+            return;
+        }
+    }
+
+    let mut opts = crate::git::GitDiffOptions::default();
+    if tokens.first().copied() == Some("staged") || tokens.first().copied() == Some("--staged") {
+        opts.staged = true;
+        if let Some(p) = tokens.get(1) {
+            opts.path = Some((*p).to_owned());
+        }
+    } else if tokens.len() == 1 {
+        let t = tokens[0];
+        if t.contains("..") || t.starts_with("HEAD") {
+            opts.ref_a = Some(t.to_owned());
+        } else {
+            opts.path = Some(t.to_owned());
+        }
+    } else if tokens.len() == 2 {
+        opts.ref_a = Some(tokens[0].to_owned());
+        opts.ref_b = Some(tokens[1].to_owned());
+    }
+
+    match crate::git::git_diff(&app.cwd, &opts) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                app.notify("No diff changes for the requested scope.");
+            } else {
+                let distilled = crate::git::distill_diff_for_llm(&raw, 14_000, true);
+                app.session.push_message(ChatMessage::system(format!(
+                    "### Git Diff (+{} / -{}, {} file(s))\n```diff\n{}```",
+                    distilled.total_additions,
+                    distilled.total_deletions,
+                    distilled.files_total,
+                    distilled.rendered
+                )));
+                app.auto_scroll = true;
+            }
+        }
+        Err(e) => app.notify(format!("git diff failed: {e}")),
+    }
+}
+
+fn handle_commit_slash_command(
+    app: &mut TuiApp,
+    arg: &str,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    if arg.eq_ignore_ascii_case("ai") {
+        let raw = match crate::git::git_diff(
+            &app.cwd,
+            &crate::git::GitDiffOptions {
+                staged: true,
+                ..crate::git::GitDiffOptions::default()
+            },
+        ) {
+            Ok(d) if !d.trim().is_empty() => d,
+            Ok(_) => {
+                app.notify("Nothing staged — stage files first in F6 Git ([Space]/[a]) or `/git stage`.");
+                return;
+            }
+            Err(e) => {
+                app.notify(format!("git diff --staged failed: {e}"));
+                return;
+            }
+        };
+        let audit = crate::git::scan_diff_security(&raw, &app.cfg);
+        if audit.should_block_commit() {
+            app.session.push_message(ChatMessage::system(format!(
+                "### Pre-Commit Security Gate Alert\n```text\n{}```",
+                audit.format_summary()
+            )));
+            app.active_tab = ActiveTab::Chat;
+            app.notify("Secret/BiDi detected in staged diff! Review F1 Chat before committing.");
+            return;
+        }
+        let distilled = crate::git::distill_diff_for_llm(&raw, 12_000, true);
+        app.active_tab = ActiveTab::Chat;
+        submit_user_prompt(
+            app,
+            format!(
+                "Draft a crisp, accurate Conventional Commit message (title <= 72 chars + concise bullet body) for the following staged diff. Do NOT run git commit yet — present the message cleanly so I can confirm.\n\n```diff\n{}\n```",
+                distilled.rendered
+            ),
+            agent_tx,
+        );
+        return;
+    }
+
+    if arg.is_empty() {
+        app.refresh_git();
+        app.input_modal = Some(InputModal::new(
+            format!(
+                "Git Commit ({} staged file(s) — Secret-DLP & BiDi gated)",
+                app.git_snapshot.staged_count
+            ),
+            "Enter commit message:",
+            "",
+            PromptPurpose::GitCommit,
+        ));
+    } else {
+        match crate::git::git_commit(&app.cwd, arg, false, &app.cfg) {
+            Ok(res) => {
+                app.refresh_git();
+                app.notify(format!(
+                    "Committed `{}` cleanly (DLP/Trojan-Source: CLEAN).",
+                    res.commit_hash
+                ));
+            }
+            Err(e) => {
+                app.session
+                    .push_message(ChatMessage::system(format!("### Commit Blocked / Failed\n{e}")));
+                app.notify("Commit blocked or failed — see details in F1 Chat.");
+            }
+        }
+    }
+}
+
+fn handle_review_slash_command(
+    app: &mut TuiApp,
+    arg: &str,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    let raw = if arg.is_empty() {
+        match crate::git::git_diff(&app.cwd, &crate::git::GitDiffOptions::default()) {
+            Ok(d) if !d.trim().is_empty() => d,
+            _ => crate::git::git_diff(
+                &app.cwd,
+                &crate::git::GitDiffOptions {
+                    staged: true,
+                    ..crate::git::GitDiffOptions::default()
+                },
+            )
+            .unwrap_or_default(),
+        }
+    } else if arg == "staged" || arg == "--staged" {
+        crate::git::git_diff(
+            &app.cwd,
+            &crate::git::GitDiffOptions {
+                staged: true,
+                ..crate::git::GitDiffOptions::default()
+            },
+        )
+        .unwrap_or_default()
+    } else {
+        crate::git::git_show(&app.cwd, arg, None, false).unwrap_or_default()
+    };
+
+    if raw.trim().is_empty() {
+        app.notify("No diff found to review (working tree & index are clean).");
+        return;
+    }
+    let distilled = crate::git::distill_diff_for_llm(&raw, 16_000, true);
+    let audit = crate::git::scan_diff_security(&raw, &app.cfg);
+    app.active_tab = ActiveTab::Chat;
+    submit_user_prompt(
+        app,
+        format!(
+            "Perform a rigorous engineering & security review of this diff. Cite exact `file:line` with `[SEEN]` tags, flag correctness bugs, edge cases, security/DLP regressions, and performance issues.\n\nPre-scan: {}\n\n```diff\n{}\n```",
+            if audit.should_block_commit() {
+                format!(
+                    "BLOCKED ({} secret hit(s), BiDi={})",
+                    audit.secret_hits, audit.has_trojan_source_bidi
+                )
+            } else {
+                "CLEAN".to_owned()
+            },
+            distilled.rendered
+        ),
+        agent_tx,
+    );
+}
+
+fn handle_blame_slash_command(app: &mut TuiApp, arg: &str) {
+    let mut parts = arg.split_whitespace();
+    let Some(path) = parts.next() else {
+        app.notify("Usage: /blame <path> [start-end]");
+        return;
+    };
+    let (start, end) = if let Some(range) = parts.next() {
+        if let Some((a, b)) = range.split_once('-').or_else(|| range.split_once(':')) {
+            (a.parse::<usize>().ok(), b.parse::<usize>().ok())
+        } else {
+            (range.parse::<usize>().ok(), None)
+        }
+    } else {
+        (Some(1), Some(60))
+    };
+
+    match crate::git::git_blame(&app.cwd, path, start, end) {
+        Ok(out) => {
+            app.session.push_message(ChatMessage::system(format!(
+                "### Git Blame: `{path}`\n```text\n{out}```"
+            )));
+            app.auto_scroll = true;
+        }
+        Err(e) => app.notify(format!("git blame failed: {e}")),
     }
 }

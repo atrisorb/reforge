@@ -3,6 +3,7 @@
 use crate::agent::{AgentEngine, ApprovalRequest};
 use crate::config::{AppConfig, ConfigManager, ConfigScope};
 use crate::connectors::{Connector, ConnectorRegistry};
+use crate::git::{GitDiffOptions, GitSnapshot, diff_untracked_file, git_diff, git_show, inspect_repo};
 use crate::re::{EnvironmentProbe, SandboxManager, ToolProbeStatus};
 use crate::session::{Session, SessionStore, SessionSummary};
 use ratatui::layout::Rect;
@@ -18,10 +19,11 @@ pub enum ActiveTab {
     Settings,
     Environment,
     Sessions,
+    Git,
 }
 
 impl ActiveTab {
-    /// Tab index (`0..=4`).
+    /// Tab index (`0..=5`).
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
@@ -30,6 +32,7 @@ impl ActiveTab {
             Self::Settings => 2,
             Self::Environment => 3,
             Self::Sessions => 4,
+            Self::Git => 5,
         }
     }
 
@@ -41,7 +44,27 @@ impl ActiveTab {
             Self::Connectors => Self::Settings,
             Self::Settings => Self::Environment,
             Self::Environment => Self::Sessions,
-            Self::Sessions => Self::Chat,
+            Self::Sessions => Self::Git,
+            Self::Git => Self::Chat,
+        }
+    }
+}
+
+/// Active sub-view inside the `F6 Git` Workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitSubView {
+    Changes,
+    History,
+    Branches,
+}
+
+impl GitSubView {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Changes => "1:Changes & Diff",
+            Self::History => "2:Commit History",
+            Self::Branches => "3:Branches & Stashes",
         }
     }
 }
@@ -99,6 +122,14 @@ pub enum PromptPurpose {
     AddCustomProvider,
     /// Export active session Markdown report to a path.
     ExportSession,
+    /// Commit staged changes with message (pre-commit DLP + Trojan-Source gated).
+    GitCommit,
+    /// Create & checkout a new Git branch.
+    GitNewBranch,
+    /// Push working-tree changes into a labeled stash.
+    GitStashPush,
+    /// Confirm discarding unstaged changes on a tracked file (type `yes` to confirm).
+    GitDiscardConfirm { path: String },
 }
 
 /// Modal single-line prompt dialog with UTF-8-safe cursor editing.
@@ -201,6 +232,11 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
     PaletteAction { title: "Open Universal Settings Studio", category: "View", shortcut: "F3 / Ctrl+O", slash_cmd: "/settings" },
     PaletteAction { title: "Inspect Host Self-Awareness & RE Toolchain", category: "View", shortcut: "F4 / Ctrl+E", slash_cmd: "/env-tab" },
     PaletteAction { title: "Open Saved Sessions Browser", category: "View", shortcut: "F5 / Ctrl+S", slash_cmd: "/sessions-tab" },
+    PaletteAction { title: "Open Git & Diff Workbench (Stage, Diff, Log, Review)", category: "Git", shortcut: "F6 / Ctrl+G", slash_cmd: "/git" },
+    PaletteAction { title: "AI Review Current Working-Tree / Staged Diff", category: "Git", shortcut: "/review", slash_cmd: "/review" },
+    PaletteAction { title: "AI Draft Conventional Commit from Staged Diff", category: "Git", shortcut: "/commit ai", slash_cmd: "/commit ai" },
+    PaletteAction { title: "Pre-Commit Secret-DLP & Trojan-Source Diff Scan", category: "Git", shortcut: "/git scan", slash_cmd: "/git scan" },
+    PaletteAction { title: "Create Safe Non-Destructive Git Checkpoint", category: "Git", shortcut: "/git checkpoint", slash_cmd: "/git checkpoint" },
     PaletteAction { title: "Cycle Color & Accessibility Theme", category: "Visual", shortcut: "Ctrl+T", slash_cmd: "/theme" },
     PaletteAction { title: "Switch Theme: Forge Ember (Official Brand)", category: "Visual", shortcut: "/theme", slash_cmd: "/theme forge-ember" },
     PaletteAction { title: "Switch Theme: Obsidian RE", category: "Visual", shortcut: "/theme", slash_cmd: "/theme obsidian" },
@@ -309,6 +345,17 @@ pub struct TuiApp {
     pub session_list_idx: usize,
     pub session_list_state: ListState,
 
+    // Git & Diff Workbench (F6) state
+    pub git_snapshot: GitSnapshot,
+    pub git_subview: GitSubView,
+    pub git_item_idx: usize,
+    pub git_list_state: ListState,
+    pub git_diff_text: String,
+    pub git_diff_title: String,
+    pub git_diff_scroll: u16,
+    pub git_diff_max_scroll: u16,
+    pub git_show_staged: bool,
+
     // Mouse layout hitboxes updated every frame
     pub hitboxes: UiHitboxes,
 
@@ -352,6 +399,8 @@ impl TuiApp {
                 "Auto-converted {total} connector(s) from inbox into Reforge standard."
             ));
         }
+
+        let git_snapshot = inspect_repo(&cwd);
 
         Self {
             cwd,
@@ -402,6 +451,15 @@ impl TuiApp {
             env_filter_active: false,
             session_list_idx: 0,
             session_list_state: ListState::default(),
+            git_snapshot,
+            git_subview: GitSubView::Changes,
+            git_item_idx: 0,
+            git_list_state: ListState::default(),
+            git_diff_text: String::new(),
+            git_diff_title: "Diff Preview".to_owned(),
+            git_diff_scroll: 0,
+            git_diff_max_scroll: 0,
+            git_show_staged: false,
             hitboxes: UiHitboxes::default(),
             should_quit: false,
             launch_setup_after_exit: false,
@@ -583,6 +641,134 @@ impl TuiApp {
             .collect()
     }
 
+    /// Refresh live Git repository snapshot and reload the active diff/commit preview.
+    pub fn refresh_git(&mut self) {
+        self.git_snapshot = inspect_repo(&self.cwd);
+        let len = self.git_active_list_len();
+        if len == 0 {
+            self.git_item_idx = 0;
+        } else {
+            self.git_item_idx = self.git_item_idx.min(len - 1);
+        }
+        self.reload_selected_git_diff();
+    }
+
+    /// Number of items currently listed in the active `F6 Git` sub-view.
+    #[must_use]
+    pub fn git_active_list_len(&self) -> usize {
+        match self.git_subview {
+            GitSubView::Changes => self.git_snapshot.entries.len(),
+            GitSubView::History => self.git_snapshot.recent_commits.len(),
+            GitSubView::Branches => {
+                self.git_snapshot.branches.len() + self.git_snapshot.stashes.len()
+            }
+        }
+    }
+
+    /// Reload the right-hand diff/detail pane for the currently highlighted `F6 Git` item.
+    pub fn reload_selected_git_diff(&mut self) {
+        self.git_diff_scroll = 0;
+        if !self.git_snapshot.is_repo {
+            self.git_diff_title = "Not a Git Repository".to_owned();
+            self.git_diff_text = "Current working directory is not inside a Git repository.\n\nTip: You can still compare any two files or binaries with:\n  /diff <path_a> <path_b>\n  reforge diff <v1.bin> <v2.bin>".to_owned();
+            return;
+        }
+        let repo_root = self
+            .git_snapshot
+            .root
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+
+        match self.git_subview {
+            GitSubView::Changes => {
+                let Some(entry) = self.git_snapshot.entries.get(self.git_item_idx).cloned() else {
+                    self.git_diff_title = format!("Working Tree Clean ({})", self.git_snapshot.branch);
+                    self.git_diff_text = self
+                        .git_snapshot
+                        .recent_commits
+                        .first()
+                        .and_then(|c| git_show(&repo_root, &c.short_hash, None, false).ok())
+                        .unwrap_or_else(|| "Working tree is clean — no uncommitted changes.".to_owned());
+                    return;
+                };
+
+                if entry.untracked {
+                    self.git_diff_title = format!("Untracked: {}", entry.path);
+                    self.git_diff_text = diff_untracked_file(&repo_root, &entry.path)
+                        .unwrap_or_else(|e| format!("Failed to read untracked file: {e}"));
+                } else {
+                    let show_staged = if self.git_show_staged {
+                        entry.staged
+                    } else {
+                        entry.staged && !entry.unstaged
+                    };
+                    let mode_tag = if show_staged { "STAGED" } else { "UNSTAGED" };
+                    self.git_diff_title = format!("[{mode_tag}] {}", entry.path);
+                    let diff_res = git_diff(
+                        &repo_root,
+                        &GitDiffOptions {
+                            staged: show_staged,
+                            path: Some(entry.path.clone()),
+                            ..GitDiffOptions::default()
+                        },
+                    );
+                    self.git_diff_text = match diff_res {
+                        Ok(d) if !d.trim().is_empty() => d,
+                        Ok(_) => "(empty diff for this mode — press [t] to switch staged/unstaged)".to_owned(),
+                        Err(e) => format!("Failed to compute diff: {e}"),
+                    };
+                }
+            }
+            GitSubView::History => {
+                let Some(commit) = self.git_snapshot.recent_commits.get(self.git_item_idx).cloned()
+                else {
+                    self.git_diff_title = "Commit History".to_owned();
+                    self.git_diff_text = "(no commits yet)".to_owned();
+                    return;
+                };
+                self.git_diff_title = format!("Commit {} — {}", commit.short_hash, commit.subject);
+                self.git_diff_text = git_show(&repo_root, &commit.short_hash, None, false)
+                    .unwrap_or_else(|e| format!("Failed to show commit: {e}"));
+            }
+            GitSubView::Branches => {
+                let branch_len = self.git_snapshot.branches.len();
+                if let Some(br) = self.git_snapshot.branches.get(self.git_item_idx).cloned() {
+                    self.git_diff_title = format!("Branch: {}", br.name);
+                    let log_preview = crate::git::git_log(&repo_root, 12, None, None, Some(&br.name))
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|c| format!("{}  {:14}  {}", c.short_hash, c.relative_date, c.subject))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_else(|e| format!("(log unavailable: {e})"));
+                    let up = br.upstream.as_deref().unwrap_or("(no upstream)");
+                    self.git_diff_text = format!(
+                        "Branch   : {}{}\nUpstream : {} {}\n\nRecent commits on `{}`:\n{}\n\nPress [Enter] to checkout | [n] to create new branch",
+                        br.name,
+                        if br.is_current { " (HEAD)" } else { "" },
+                        up,
+                        br.track_summary,
+                        br.name,
+                        log_preview
+                    );
+                } else if let Some(st) = self
+                    .git_snapshot
+                    .stashes
+                    .get(self.git_item_idx.saturating_sub(branch_len))
+                    .cloned()
+                {
+                    self.git_diff_title = format!("Stash: {}", st.reference);
+                    self.git_diff_text = git_show(&repo_root, &st.reference, None, false)
+                        .unwrap_or_else(|_| format!("{}\n{}", st.reference, st.message));
+                } else {
+                    self.git_diff_title = "Branches & Stashes".to_owned();
+                    self.git_diff_text = "No branches or stashes found.".to_owned();
+                }
+            }
+        }
+    }
+
     /// Persist current session to disk silently.
     pub fn persist_session(&mut self) {
         let _ = self.session_store.save(&self.session);
@@ -619,6 +805,11 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/import <path>", "Deterministically convert a skill/MCP/plugin/ArtCraft ext into a Connector"),
     ("/settings", "Open Universal Settings Studio (providers, themes, scopes)"),
     ("/env", "Open Host Self-Awareness & RE Tools Workbench"),
+    ("/git [subcmd]", "Open F6 Git Workbench or run: status | log | scan | checkpoint | review"),
+    ("/diff [args]", "Instant diff: working tree, staged, refA..refB, or <fileA> <fileB> (incl. RE binary diff)"),
+    ("/commit [msg|ai]", "Commit staged changes (Secret-DLP/BiDi gated) or draft message with AI"),
+    ("/review [staged|rev]", "Send bounded, noise-filtered diff to the RE Agent for deep review"),
+    ("/blame <file> [a-b]", "Show bounded git blame provenance for a file/line range"),
     ("/profile [mode]", "Switch security profile (read-only | assisted | autonomous)"),
     ("/theme [id]", "Cycle or select visual/accessibility theme (incl. forge-ember, tokyo-night)"),
     ("/logo", "Display the pixel-perfect REFORGE brand emblem & palette telemetry"),

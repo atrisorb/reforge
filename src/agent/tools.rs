@@ -66,7 +66,13 @@ pub async fn collect_tool_definitions_for_profile(
             if profile == SecurityProfile::ReadOnly {
                 !matches!(
                     d.name.as_str(),
-                    "write_file" | "re_sandbox_copy" | "re_unpack_sourcemap"
+                    "write_file"
+                        | "re_sandbox_copy"
+                        | "re_unpack_sourcemap"
+                        | "git_stage"
+                        | "git_commit"
+                        | "git_checkpoint"
+                        | "git_apply_patch"
                 )
             } else {
                 true
@@ -106,7 +112,11 @@ pub fn classify_tool_call(
 ) -> (ActionRisk, String) {
     match tool_name {
         "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har"
-        | "list_dir" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        | "list_dir" | "git_status" | "git_diff" | "git_log" | "git_blame" | "git_show"
+        | "diff_compare" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        "git_stage" | "git_commit" | "git_checkpoint" | "git_apply_patch" => {
+            (ActionRisk::WorkspaceWrite, tool_name.to_owned())
+        }
         "read_slice" | "search_files" => {
             if let Some(raw) = args["path"].as_str() {
                 let resolved = resolve_path(raw, &ctx.cwd);
@@ -190,6 +200,16 @@ pub async fn execute_tool(
         "search_files" => tool_search_files(args, ctx)?,
         "list_dir" => tool_list_dir(args, ctx)?,
         "write_file" => tool_write_file(args, ctx)?,
+        "git_status" => tool_git_status(args, ctx),
+        "git_diff" => tool_git_diff(args, ctx)?,
+        "git_log" => tool_git_log(args, ctx)?,
+        "git_blame" => tool_git_blame(args, ctx)?,
+        "git_show" => tool_git_show(args, ctx)?,
+        "diff_compare" => tool_diff_compare(args, ctx)?,
+        "git_stage" => tool_git_stage(args, ctx)?,
+        "git_commit" => tool_git_commit(args, ctx)?,
+        "git_checkpoint" => tool_git_checkpoint(args, ctx)?,
+        "git_apply_patch" => tool_git_apply_patch(args, ctx)?,
         "shell_exec" => tool_shell_exec(args, ctx).await?,
         other if other.starts_with("conn__") => {
             execute_connector_tool(other, args, ctx, registry).await?
@@ -215,7 +235,7 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "Optional focus: 'all' (default), 'tools', 'disks', 'sandbox', 'pipeline'"
+                        "description": "Optional focus: 'all' (default), 'tools', 'disks', 'sandbox', 'pipeline', 'git'"
                     },
                     "tool_filter": {
                         "type": "string",
@@ -409,6 +429,139 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                     "max_deps": { "type": "integer", "description": "Maximum dependencies to audit (default 15)" }
                 },
                 "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "git_status".to_owned(),
+            description: "Structured read-only Git repository status: branch, HEAD SHA, upstream ahead/behind, staged/unstaged/untracked/conflicted files, and per-file +/- line stats.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string", "description": "Optional repository path (defaults to workspace CWD)" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "git_diff".to_owned(),
+            description: "Token-hygienic unified Git diff with per-file +/- summary and automatic lockfile/minified noise collapsing. Supports staged diff, commit ranges (ref_a/ref_b), single file path filter, and stat_only.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "staged": { "type": "boolean", "description": "Inspect staged (--cached) changes (default false)" },
+                    "ref_a": { "type": "string", "description": "Optional base revision or range (e.g. 'HEAD~1', 'main..HEAD')" },
+                    "ref_b": { "type": "string", "description": "Optional target revision" },
+                    "path": { "type": "string", "description": "Optional single file or directory path filter" },
+                    "stat_only": { "type": "boolean", "description": "Return only --stat overview (default false)" },
+                    "context_lines": { "type": "integer", "description": "Unified diff context lines (default 3)" },
+                    "filter_noise": { "type": "boolean", "description": "Collapse lockfiles & minified assets (default true)" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "git_log".to_owned(),
+            description: "Compact Git commit history with short hash, author, relative date, refs, and subject (supports path filter, grep, and ref_range).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Max commits to return (default 15, max 100)" },
+                    "path": { "type": "string", "description": "Optional file/dir path filter" },
+                    "grep": { "type": "string", "description": "Optional case-insensitive commit message search" },
+                    "ref_range": { "type": "string", "description": "Optional revision range (e.g. 'main..HEAD')" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "git_blame".to_owned(),
+            description: "Bounded line-range `git blame` for commit provenance of specific lines without dumping whole files.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path inside the Git repository" },
+                    "start_line": { "type": "integer", "description": "1-based start line (default 1)" },
+                    "end_line": { "type": "integer", "description": "1-based inclusive end line (default start_line + 80)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "git_show".to_owned(),
+            description: "Inspect a specific commit (metadata, --stat, and bounded unified diff).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "rev": { "type": "string", "description": "Commit hash, tag, or ref (e.g. 'HEAD', 'abc1234')" },
+                    "path": { "type": "string", "description": "Optional path filter" },
+                    "stat_only": { "type": "boolean", "description": "Show metadata and --stat only (default false)" }
+                },
+                "required": ["rev"]
+            }),
+        },
+        ToolDefinition {
+            name: "diff_compare".to_owned(),
+            description: "Universal pure-Rust file & RE binary diff (works inside OR outside Git): automatically emits unified text diff for text files OR full RE Structural Binary Diff (size/entropy/sections/imports/exports/strings/byte-offset deltas) for binaries.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path_a": { "type": "string", "description": "First (baseline/old) file or binary artifact path" },
+                    "path_b": { "type": "string", "description": "Second (target/new) file or binary artifact path" },
+                    "force_binary": { "type": "boolean", "description": "Force RE Structural Binary Diff mode (default false)" },
+                    "context_lines": { "type": "integer", "description": "Context lines for text unified diff (default 3)" }
+                },
+                "required": ["path_a", "path_b"]
+            }),
+        },
+        ToolDefinition {
+            name: "git_stage".to_owned(),
+            description: "Stage (`git add --`) or unstage (`git reset HEAD --`) workspace files safely.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "File paths to stage/unstage (or `[\".\"]` / `all: true` for all)"
+                    },
+                    "unstage": { "type": "boolean", "description": "Unstage instead of stage (default false)" },
+                    "all": { "type": "boolean", "description": "Stage all changes (`git add -A`) when true" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "git_commit".to_owned(),
+            description: "Create a Git commit with mandatory pre-commit Secret-DLP & Trojan-Source BiDi security scanning on staged additions.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "Commit message" }
+                },
+                "required": ["message"]
+            }),
+        },
+        ToolDefinition {
+            name: "git_checkpoint".to_owned(),
+            description: "Create a safe, non-destructive Git checkpoint snapshot (`refs/reforge/checkpoints/...`) without modifying working tree or index.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "Short label for this checkpoint (e.g. 'before-refactor')" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "git_apply_patch".to_owned(),
+            description: "Verify (`git apply --check`) and apply a unified diff patch cleanly to the workspace.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string", "description": "Unified diff patch text" },
+                    "check_only": { "type": "boolean", "description": "Dry-run verify without applying (default false)" }
+                },
+                "required": ["patch"]
             }),
         },
     ]
@@ -903,7 +1056,179 @@ fn tool_env_inspect(args: &Value, ctx: &ToolContext) -> String {
         }
     }
 
+    if topic == "all" || topic == "git" {
+        out.push_str("\n#### Git Repository State\n");
+        let snap = crate::git::inspect_repo(&ctx.cwd);
+        if snap.is_repo {
+            out.push_str(&snap.format_status_report());
+        } else {
+            out.push_str("- Not inside a Git repository.\n");
+        }
+    }
+
     out
+}
+
+fn tool_git_status(args: &Value, ctx: &ToolContext) -> String {
+    let dir = args["cwd"]
+        .as_str()
+        .map(|s| resolve_path(s, &ctx.cwd))
+        .unwrap_or_else(|| ctx.cwd.clone());
+    let snap = crate::git::inspect_repo(&dir);
+    snap.format_status_report()
+}
+
+fn tool_git_diff(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let opts = crate::git::GitDiffOptions {
+        staged: args["staged"].as_bool().unwrap_or(false),
+        ref_a: args["ref_a"].as_str().map(str::to_owned),
+        ref_b: args["ref_b"].as_str().map(str::to_owned),
+        path: args["path"].as_str().map(str::to_owned),
+        stat_only: args["stat_only"].as_bool().unwrap_or(false),
+        context_lines: args["context_lines"].as_u64().map(|n| n as usize),
+    };
+    let filter_noise = args["filter_noise"].as_bool().unwrap_or(true);
+    let raw = crate::git::git_diff(&ctx.cwd, &opts)?;
+    if opts.stat_only {
+        return Ok(if raw.trim().is_empty() {
+            "(no diff changes)".to_owned()
+        } else {
+            raw
+        });
+    }
+    let distilled =
+        crate::git::distill_diff_for_llm(&raw, ctx.max_output_bytes.max(4096), filter_noise);
+    Ok(distilled.rendered)
+}
+
+fn tool_git_log(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let limit = args["limit"].as_u64().unwrap_or(15).clamp(1, 100) as usize;
+    let path = args["path"].as_str();
+    let grep = args["grep"].as_str();
+    let range = args["ref_range"].as_str();
+    let commits = crate::git::git_log(&ctx.cwd, limit, path, grep, range)?;
+    if commits.is_empty() {
+        return Ok("(no matching commits)".to_owned());
+    }
+    let mut out = format!("Git Log ({} commit(s)):\n", commits.len());
+    for c in commits {
+        let refs = if c.refs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", c.refs)
+        };
+        let _ = writeln!(
+            out,
+            "  {} | {:14} | {:14} | {}{refs}",
+            c.short_hash,
+            c.relative_date,
+            c.author.chars().take(14).collect::<String>(),
+            c.subject
+        );
+    }
+    Ok(out)
+}
+
+fn tool_git_blame(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let path = required_str(args, "path", "git_blame")?;
+    let start = args["start_line"].as_u64().map(|n| n as usize);
+    let end = args["end_line"].as_u64().map(|n| n as usize);
+    crate::git::git_blame(&ctx.cwd, path, start, end)
+}
+
+fn tool_git_show(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let rev = required_str(args, "rev", "git_show")?;
+    let path = args["path"].as_str();
+    let stat_only = args["stat_only"].as_bool().unwrap_or(false);
+    let raw = crate::git::git_show(&ctx.cwd, rev, path, stat_only)?;
+    if stat_only {
+        return Ok(raw);
+    }
+    let distilled = crate::git::distill_diff_for_llm(&raw, ctx.max_output_bytes.max(4096), true);
+    // Preserve commit header lines above the first `diff --git`
+    let header_end = raw.find("\ndiff --git ").unwrap_or(0);
+    if header_end > 0 {
+        Ok(format!("{}\n\n{}", &raw[..header_end], distilled.rendered))
+    } else {
+        Ok(distilled.rendered)
+    }
+}
+
+fn tool_diff_compare(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw_a = required_str(args, "path_a", "diff_compare")?;
+    let raw_b = required_str(args, "path_b", "diff_compare")?;
+    let path_a = resolve_path(raw_a, &ctx.cwd);
+    let path_b = resolve_path(raw_b, &ctx.cwd);
+    let force_binary = args["force_binary"].as_bool().unwrap_or(false);
+    let context_lines = args["context_lines"].as_u64().unwrap_or(3) as usize;
+
+    match crate::git::diff_files_auto(&path_a, &path_b, force_binary, context_lines)? {
+        crate::git::UniversalDiffOutput::Text {
+            path_a,
+            path_b,
+            identical,
+            additions,
+            deletions,
+            unified,
+        } => {
+            if identical {
+                Ok(format!(
+                    "Text Diff [SEEN]: `{path_a}` and `{path_b}` are identical (0 changes)."
+                ))
+            } else {
+                Ok(format!(
+                    "Text Diff [SEEN]: `{path_a}` vs `{path_b}` (+{additions} / -{deletions})\n```diff\n{unified}```"
+                ))
+            }
+        }
+        crate::git::UniversalDiffOutput::Binary(rep) => Ok(rep.format_markdown()),
+    }
+}
+
+fn tool_git_stage(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let unstage = args["unstage"].as_bool().unwrap_or(false);
+    let all = args["all"].as_bool().unwrap_or(false);
+    if all && !unstage {
+        return crate::git::git_stage_all(&ctx.cwd);
+    }
+    let paths: Vec<String> = args["paths"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if unstage {
+        crate::git::git_unstage(&ctx.cwd, &paths)
+    } else {
+        crate::git::git_stage(&ctx.cwd, &paths)
+    }
+}
+
+fn tool_git_commit(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let message = required_str(args, "message", "git_commit")?;
+    let cfg = crate::config::AppConfig::default();
+    let res = crate::git::git_commit(&ctx.cwd, message, false, &cfg)?;
+    Ok(format!(
+        "Committed `{}` cleanly (pre-commit DLP/Trojan-Source audit: CLEAN).\n{}",
+        res.commit_hash, res.summary
+    ))
+}
+
+fn tool_git_checkpoint(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let label = args["label"].as_str();
+    let ck = crate::git::git_checkpoint(&ctx.cwd, label)?;
+    Ok(format!(
+        "Created non-destructive Git checkpoint `{}` -> `{}` (dirty_snapshot={}). Working tree untouched.",
+        ck.ref_name, ck.commit_hash, ck.dirty_snapshot
+    ))
+}
+
+fn tool_git_apply_patch(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let patch = required_str(args, "patch", "git_apply_patch")?;
+    let check_only = args["check_only"].as_bool().unwrap_or(false);
+    crate::git::git_apply_patch(&ctx.cwd, patch, check_only)
 }
 
 fn required_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str> {

@@ -322,6 +322,19 @@ fn classify_single_segment(segment: &str, sandbox_root_str: &str) -> (ActionRisk
         "dotnet tool install",
         "chmod ",
         "chown ",
+        "git reset --hard",
+        "git clean -f",
+        "git clean -fd",
+        "git push --force",
+        "git push -f",
+        "git push --delete",
+        "git branch -d ",
+        "git filter-branch",
+        "git filter-repo",
+        "core.sshcommand",
+        "core.fsmonitor",
+        "--upload-pack",
+        "--receive-pack",
     ];
     if destructive_needles.iter().any(|n| lower.contains(n)) {
         return (ActionRisk::InstallOrDestructive, pattern_key);
@@ -340,6 +353,7 @@ fn classify_single_segment(segment: &str, sandbox_root_str: &str) -> (ActionRisk
         "git push",
         "git fetch",
         "git pull",
+        "git ls-remote",
         "pip install",
         "uv pip",
         "nc ",
@@ -447,13 +461,37 @@ fn classify_single_segment(segment: &str, sandbox_root_str: &str) -> (ActionRisk
         if first_token == "find" && (lower.contains("-exec") || lower.contains("-delete")) {
             return (ActionRisk::WorkspaceWrite, pattern_key);
         }
-        if first_token == "git"
-            && !matches!(
-                trimmed.split_whitespace().nth(1),
-                Some("status" | "log" | "diff" | "show" | "branch" | "rev-parse")
-            )
-        {
-            return (ActionRisk::WorkspaceWrite, pattern_key);
+        if first_token == "git" {
+            let sub = trimmed.split_whitespace().nth(1);
+            let is_readonly_git = matches!(
+                sub,
+                Some(
+                    "status"
+                        | "log"
+                        | "diff"
+                        | "show"
+                        | "blame"
+                        | "rev-parse"
+                        | "ls-files"
+                        | "shortlog"
+                        | "merge-base"
+                        | "grep"
+                        | "describe"
+                        | "rev-list"
+                )
+            ) || (matches!(sub, Some("branch" | "tag"))
+                && !lower.contains(" -d")
+                && !lower.contains(" -m")
+                && !lower.contains(" -f")
+                && !lower.contains(" --delete")
+                && (trimmed.split_whitespace().count() <= 2
+                    || lower.contains("--list")
+                    || lower.contains(" -l")
+                    || lower.contains(" -a")
+                    || lower.contains(" -v")));
+            if !is_readonly_git {
+                return (ActionRisk::WorkspaceWrite, pattern_key);
+            }
         }
         if first_token == "cargo"
             && !matches!(

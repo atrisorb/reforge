@@ -633,6 +633,40 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
         }
     }
 
+    let _ = writeln!(
+        out,
+        "## 3b. Active Git & Diff Context"
+    );
+    let git_snap = crate::git::inspect_repo(cwd);
+    if git_snap.is_repo {
+        let sha = git_snap.head_short.as_deref().unwrap_or("unborn");
+        let _ = writeln!(
+            out,
+            "- **Branch**: `{}` (`{sha}`) | staged: {} | unstaged: {} | untracked: {} | +{} / -{}",
+            git_snap.branch,
+            git_snap.staged_count,
+            git_snap.unstaged_count,
+            git_snap.untracked_count,
+            git_snap.total_additions,
+            git_snap.total_deletions
+        );
+        for e in git_snap.entries.iter().take(20) {
+            let _ = writeln!(
+                out,
+                "  - `[{}]` `{}` (+{} / -{})",
+                e.porcelain_code(),
+                e.path,
+                e.total_additions(),
+                e.total_deletions()
+            );
+        }
+        for c in git_snap.recent_commits.iter().take(3) {
+            let _ = writeln!(out, "  - commit `{}`: {} ({})", c.short_hash, c.subject, c.relative_date);
+        }
+    } else {
+        out.push_str("- (not inside a Git repository)\n");
+    }
+
     out.push_str("\n## 4. Verified `[SEEN]` Evidence Ledger\n");
     if ck.evidence_lines.is_empty() {
         out.push_str("- (no `[SEEN]` lines captured yet)\n");

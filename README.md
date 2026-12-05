@@ -49,6 +49,11 @@ Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast nati
 - **Supercharged `atrisorb/driftwatch` + `Context7` Harmony (`reforge drift`, `reforge docs`)**:
   - Auto-discovers local `atrisorb/driftwatch` MCP server (`get_digest`, `assess_update`, `add_platform`) AND provides a pure-Rust multi-registry auditor (npm, crates.io, PyPI, GitHub) that extracts exact dependency versions directly from compiled binaries or extracted bundles.
   - Native JSON-RPC/SSE Context7 client with local sandbox disk cache tuned for RE comprehension and clean-room rebuilds.
+- **Total Git & Diff Synergy (`F6` / `Ctrl+G`, `reforge git`, `reforge diff`)**:
+  - **Interactive `F6 Git & Diff Workbench`**: live branch/ahead-behind/dirty badges in header & status bar, 3 sub-views (**Changes & Diff**, **Commit History**, **Branches & Stashes**), color-coded unified diff viewer with old/new line-number gutter, interactive staging (`Space`/`a`), commit modal (`c`), **AI Commit drafting (`C`)**, **AI Diff/Commit Review (`R`)**, non-destructive checkpoints (`w`), branch switching & stash management.
+  - **Pre-Commit Secret-DLP & Trojan-Source Gate**: deterministically scans staged `+` additions for API keys, private keys (PEM), BiDi override attacks, and indirect prompt injection (`reforge git scan`, `reforge git commit`, `/commit`).
+  - **10 Native Agent Git/Diff Tools**: `git_status`, `git_diff` (auto-collapses lockfile/minified noise), `git_log`, `git_blame`, `git_show`, `diff_compare`, `git_stage`, `git_commit`, `git_checkpoint`, `git_apply_patch` — capability-filtered in `READ-ONLY` profile and cryptographically spotlighted against prompt injection.
+  - **Universal Pure-Rust `reforge diff <A> <B>` & `/diff`**: works inside OR outside Git — emits color-coded unified diffs for text files and full **RE Structural Binary Diffs** (size/entropy/section/import/export/string/byte-offset deltas) for compiled builds, APKs, or firmware.
 - **Universal In-CLI Visual Configuration, Ergonomics & Accessibility**:
   - Edit providers, endpoints, masked API keys, models, themes, accessibility modes, safety profiles, and RE settings directly inside the TUI (`F3` / `Ctrl+O`) with a **live theme color swatch & WCAG 2.1 contrast grade**, and persist to **User Scope** (`[u]`) or **Project Scope** (`[p]`).
   - **10 curated themes**: `Obsidian RE`, `Forge Ember` (official brand palette), `Tokyo Night RE`, `Catppuccin Mocha`, `Nord Arctic`, `Solarized Dark`, **WCAG AAA High-Contrast Dark/Light**, **Okabe-Ito Colorblind Safe**, and **Monochrome / `NO_COLOR`** plus `--ascii`, reduced motion, rounded modern borders, and vertical scrollbars on every panel.
@@ -86,7 +91,8 @@ reforge ask "Summarize imported capabilities and embedded strings" --file ./app.
 | Key | Action |
 | --- | --- |
 | `Ctrl+P` | Open fuzzy **Command Palette** from any tab |
-| `F1` .. `F5` | Switch tabs: Chat, Connectors, Settings, RE Env, Sessions (also mouse-clickable) |
+| `F1` .. `F6` | Switch tabs: Chat, Connectors, Settings, RE Env, Sessions, **Git & Diff** (also mouse-clickable) |
+| `Ctrl+G` | Jump directly to the **F6 Git & Diff Workbench** (live refresh) |
 | `Ctrl+K` / `Ctrl+O` | Jump to Connectors Switchboard / Universal Settings Studio (`u` User / `p` Project) |
 | `/` (in `F2` / `F4`) | Live search/filter Connectors or 42+ RE tools (`installed`, `missing`, category, name) |
 | `Shift+Enter` | Insert newline in chat prompt (`Ctrl+A`/`E`/`W`/`U`, `Left`/`Right`/`Home`/`End`) |

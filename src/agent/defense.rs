@@ -47,11 +47,14 @@ impl TrustOrigin {
     #[must_use]
     pub fn for_tool(tool_name: &str) -> Self {
         match tool_name {
-            "env_inspect" | "re_sandbox_copy" | "write_file" => Self::HostTrusted,
-            "list_dir" => Self::LocalWorkspace,
-            "read_slice" | "search_files" => Self::LocalWorkspace,
+            "env_inspect" | "re_sandbox_copy" | "write_file" | "git_stage" | "git_commit"
+            | "git_checkpoint" | "git_apply_patch" => Self::HostTrusted,
+            "list_dir" | "git_status" => Self::LocalWorkspace,
+            "read_slice" | "search_files" | "git_diff" | "git_log" | "git_blame" | "git_show" => {
+                Self::LocalWorkspace
+            }
             "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har" | "re_unpack_sourcemap"
-            | "shell_exec" => Self::UntrustedArtifact,
+            | "diff_compare" | "shell_exec" => Self::UntrustedArtifact,
             "web_static_recon" | "web_playwright_capture" | "context7_lookup"
             | "drift_target_audit" => Self::UntrustedNetwork,
             other if other.starts_with("conn__") => Self::ExternalMcp,

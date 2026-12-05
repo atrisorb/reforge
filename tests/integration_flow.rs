@@ -423,3 +423,100 @@ fn committed_logo_assets_match_cli_tui_single_source_byte_for_byte() -> reforge:
     assert_eq!(reforge::theme::find_theme("tokyo-night").id, "tokyo-night");
     Ok(())
 }
+
+#[tokio::test]
+async fn git_shell_classification_and_readonly_tool_gating() -> reforge::error::Result<()> {
+    use reforge::agent::{ActionRisk, classify_shell_command, collect_tool_definitions_for_profile};
+
+    // Read-only git commands
+    assert_eq!(classify_shell_command("git status", "").0, ActionRisk::ReadOnly);
+    assert_eq!(classify_shell_command("git diff --staged", "").0, ActionRisk::ReadOnly);
+    assert_eq!(classify_shell_command("git blame -L1,20 src/main.rs", "").0, ActionRisk::ReadOnly);
+    assert_eq!(classify_shell_command("git branch --list", "").0, ActionRisk::ReadOnly);
+
+    // Mutating local git commands
+    assert_eq!(classify_shell_command("git commit -m test", "").0, ActionRisk::WorkspaceWrite);
+    assert_eq!(classify_shell_command("git checkout -b feat/x", "").0, ActionRisk::WorkspaceWrite);
+    assert_eq!(classify_shell_command("git branch -d old", "").0, ActionRisk::InstallOrDestructive);
+
+    // Network vs Destructive / Option-Injection git commands
+    assert_eq!(classify_shell_command("git push origin main", "").0, ActionRisk::Network);
+    assert_eq!(classify_shell_command("git fetch --all", "").0, ActionRisk::Network);
+    assert_eq!(
+        classify_shell_command("git push --force origin main", "").0,
+        ActionRisk::InstallOrDestructive
+    );
+    assert_eq!(
+        classify_shell_command("git reset --hard HEAD~1", "").0,
+        ActionRisk::InstallOrDestructive
+    );
+    assert_eq!(
+        classify_shell_command("git -c core.sshCommand=evil status", "").0,
+        ActionRisk::InstallOrDestructive
+    );
+
+    // Capability-aware ReadOnly profile hides mutating git tools while keeping read-only git/diff tools
+    let dir = tempdir()?;
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("u"),
+        project_dir: dir.path().join("p"),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+    let reg = ConnectorRegistry::load(&cfg_mgr, false, DedupStrategy::MergeOrSkip);
+    let ro_tools =
+        collect_tool_definitions_for_profile(&reg, &BTreeSet::new(), SecurityProfile::ReadOnly)
+            .await;
+    let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(ro_names.contains(&"git_status"));
+    assert!(ro_names.contains(&"git_diff"));
+    assert!(ro_names.contains(&"git_log"));
+    assert!(ro_names.contains(&"git_blame"));
+    assert!(ro_names.contains(&"diff_compare"));
+    assert!(!ro_names.contains(&"git_commit"));
+    assert!(!ro_names.contains(&"git_stage"));
+    assert!(!ro_names.contains(&"git_checkpoint"));
+    assert!(!ro_names.contains(&"git_apply_patch"));
+
+    // Assisted profile exposes all 10 Git & Diff tools sorted deterministically
+    let assisted_tools =
+        collect_tool_definitions_for_profile(&reg, &BTreeSet::new(), SecurityProfile::Assisted)
+            .await;
+    let assisted_names: Vec<&str> = assisted_tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(assisted_names.contains(&"git_commit"));
+    assert!(assisted_names.contains(&"git_checkpoint"));
+    assert!(assisted_names.contains(&"git_apply_patch"));
+    let mut sorted = assisted_names.clone();
+    sorted.sort_unstable();
+    assert_eq!(assisted_names, sorted, "tool schema list must stay deterministically sorted");
+    Ok(())
+}
+
+#[test]
+fn git_synergy_diff_handoff_and_markdown_diff_rendering() -> reforge::error::Result<()> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let snap = reforge::git::inspect_repo(&manifest_dir);
+    assert!(snap.is_repo, "workspace root should be detected as a Git repo");
+    assert!(!snap.branch.is_empty());
+    assert!(snap.compact_badge(false).is_some());
+    assert!(snap.compact_badge(true).unwrap_or_default().starts_with("git:"));
+
+    // Handoff embeds live Git context automatically
+    let session = Session::new(
+        "anthropic",
+        "claude-sonnet-4-5",
+        SecurityProfile::Assisted,
+        BTreeSet::new(),
+    );
+    let handoff = reforge::agent::generate_handoff_markdown(&session, &manifest_dir);
+    assert!(handoff.contains("Active Git & Diff Context"));
+    assert!(handoff.contains(&snap.branch));
+
+    // Markdown diff code block renders without panicking and preserves +/- lines
+    let theme = reforge::theme::find_theme("forge-ember");
+    let glyphs = reforge::theme::select_glyphs(false, false);
+    let md = "```diff\ndiff --git a/x.rs b/x.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;\n```";
+    let lines = reforge::tui::markdown::render_markdown_lines(md, theme, glyphs);
+    assert!(lines.len() >= 6);
+    Ok(())
+}

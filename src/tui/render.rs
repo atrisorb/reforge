@@ -11,9 +11,11 @@ use crate::theme::{
     AccessibilityMode, GlyphSet, ThemePalette, format_compact_count, resolve_theme,
     select_border_type, select_glyphs,
 };
+use crate::git::{DiffLineKind, parse_unified_diff};
 use crate::tui::markdown::render_markdown_lines;
 use crate::tui::state::{
-    ActiveTab, CommandPalette, SLASH_COMMANDS, SettingsCategory, TuiApp, char_to_byte_idx,
+    ActiveTab, CommandPalette, GitSubView, SLASH_COMMANDS, SettingsCategory, TuiApp,
+    char_to_byte_idx,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
@@ -65,6 +67,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut TuiApp) {
         }
         ActiveTab::Sessions => {
             render_sessions_tab(frame, chunks[1], app, theme, glyphs, border_type);
+        }
+        ActiveTab::Git => {
+            render_git_tab(frame, chunks[1], app, theme, glyphs, border_type);
         }
     }
 
@@ -123,6 +128,16 @@ fn render_header(
             app.env.tools.len()
         )),
         Line::from(format!(" F5 Sessions ({}) ", app.sessions_cache.len())),
+        Line::from(if app.git_snapshot.is_repo {
+            let dirty = app.git_snapshot.dirty_files_count();
+            if dirty > 0 {
+                format!(" F6 Git ({}:{dirty}) ", app.git_snapshot.branch)
+            } else {
+                format!(" F6 Git ({}) ", app.git_snapshot.branch)
+            }
+        } else {
+            " F6 Git ".to_owned()
+        }),
     ];
 
     let profile_color = match app.session.security_profile {
@@ -1663,6 +1678,421 @@ fn render_sessions_tab(
     }
 }
 
+fn render_git_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+    border_type: BorderType,
+) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(8)])
+        .split(area);
+
+    // 1. Top Git status + Sub-view bar
+    let snap = &app.git_snapshot;
+    let subview_bar = if snap.is_repo {
+        let sha = snap.head_short.as_deref().unwrap_or("unborn");
+        let track = if snap.ahead > 0 || snap.behind > 0 {
+            format!(" [↑{} ↓{}]", snap.ahead, snap.behind)
+        } else {
+            String::new()
+        };
+        let active_style = Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let tab_style = |sv: GitSubView| {
+            if app.git_subview == sv {
+                active_style
+            } else {
+                theme.muted_style()
+            }
+        };
+        Line::from(vec![
+            Span::styled(" [1] Changes ", tab_style(GitSubView::Changes)),
+            Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+            Span::styled(" [2] History ", tab_style(GitSubView::History)),
+            Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+            Span::styled(" [3] Branches ", tab_style(GitSubView::Branches)),
+            Span::styled(format!(" {} ", glyphs.sep), theme.muted_style()),
+            Span::styled(
+                format!("{} ({sha}){track}", snap.branch),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  staged:{} unstaged:{} untracked:{} ",
+                    snap.staged_count, snap.unstaged_count, snap.untracked_count
+                ),
+                theme.text(),
+            ),
+            Span::styled(
+                format!("+{} ", snap.total_additions),
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("-{}", snap.total_deletions),
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " Not inside a Git repository — ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "use `/diff <fileA> <fileB>` for standalone text & RE Structural Binary Diff",
+                theme.muted_style(),
+            ),
+        ])
+    };
+
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_inactive())
+        .title(Span::styled(
+            " Git & Diff Workbench (1/2/3: view | Space: stage | c: commit | C: AI commit | R: AI review | d: DLP scan | w: checkpoint | r: refresh) ",
+            theme.title(),
+        ));
+    frame.render_widget(Paragraph::new(subview_bar).block(header_block), outer[0]);
+
+    // 2. Main Split Pane: Left Selector List (38%) | Right Colored Diff Viewer (62%)
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(outer[1]);
+
+    // Build owned list items before mutating state
+    let (list_title, list_items): (String, Vec<ListItem<'static>>) = match app.git_subview {
+        GitSubView::Changes => {
+            let title = format!(
+                " Working Tree ({} file{}) ",
+                app.git_snapshot.entries.len(),
+                if app.git_snapshot.entries.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            );
+            let items: Vec<ListItem<'static>> = if app.git_snapshot.entries.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    "  Working tree clean (0 modified files)",
+                    Style::default().fg(theme.success),
+                )))]
+            } else {
+                app.git_snapshot
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| {
+                        let sel = idx == app.git_item_idx;
+                        let badge_color = if e.conflicted {
+                            theme.danger
+                        } else if e.staged && e.unstaged {
+                            theme.warning
+                        } else if e.staged {
+                            theme.success
+                        } else if e.untracked {
+                            theme.info
+                        } else {
+                            theme.accent
+                        };
+                        let stats = if e.total_additions() > 0 || e.total_deletions() > 0 {
+                            format!(" +{} -{}", e.total_additions(), e.total_deletions())
+                        } else {
+                            String::new()
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!(" [{}] ", e.porcelain_code()),
+                                Style::default()
+                                    .fg(badge_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                e.path.clone(),
+                                if sel { theme.selected() } else { theme.text() },
+                            ),
+                            Span::styled(stats, theme.muted_style()),
+                        ]))
+                        .style(if sel { theme.selected() } else { Style::default() })
+                    })
+                    .collect()
+            };
+            (title, items)
+        }
+        GitSubView::History => {
+            let title = format!(
+                " Commit Log ({} recent) ",
+                app.git_snapshot.recent_commits.len()
+            );
+            let items: Vec<ListItem<'static>> = if app.git_snapshot.recent_commits.is_empty() {
+                vec![ListItem::new(Line::from(Span::styled(
+                    "  No commits yet.",
+                    theme.muted_style(),
+                )))]
+            } else {
+                app.git_snapshot
+                    .recent_commits
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, c)| {
+                        let sel = idx == app.git_item_idx;
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!(" {} ", c.short_hash),
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                c.subject.clone(),
+                                if sel { theme.selected() } else { theme.text() },
+                            ),
+                            Span::styled(format!("  ({})", c.relative_date), theme.muted_style()),
+                        ]))
+                        .style(if sel { theme.selected() } else { Style::default() })
+                    })
+                    .collect()
+            };
+            (title, items)
+        }
+        GitSubView::Branches => {
+            let title = format!(
+                " Branches ({}) & Stashes ({}) ",
+                app.git_snapshot.branches.len(),
+                app.git_snapshot.stashes.len()
+            );
+            let mut items: Vec<ListItem<'static>> = Vec::new();
+            let mut row_idx = 0usize;
+            for br in &app.git_snapshot.branches {
+                let sel = row_idx == app.git_item_idx;
+                let mark = if br.is_current { "* " } else { "  " };
+                items.push(
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" {mark}"),
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            br.name.clone(),
+                            if sel {
+                                theme.selected()
+                            } else if br.is_current {
+                                Style::default()
+                                    .fg(theme.success)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                theme.text()
+                            },
+                        ),
+                        Span::styled(
+                            if br.track_summary.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", br.track_summary)
+                            },
+                            theme.muted_style(),
+                        ),
+                    ]))
+                    .style(if sel { theme.selected() } else { Style::default() }),
+                );
+                row_idx += 1;
+            }
+            for st in &app.git_snapshot.stashes {
+                let sel = row_idx == app.git_item_idx;
+                items.push(
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" [STASH] {} ", st.reference),
+                            Style::default()
+                                .fg(theme.warning)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            st.message.clone(),
+                            if sel { theme.selected() } else { theme.text() },
+                        ),
+                    ]))
+                    .style(if sel { theme.selected() } else { Style::default() }),
+                );
+                row_idx += 1;
+            }
+            if items.is_empty() {
+                items.push(ListItem::new(Line::from(Span::styled(
+                    "  No branches or stashes.",
+                    theme.muted_style(),
+                ))));
+            }
+            (title, items)
+        }
+    };
+
+    let list_len = app.git_active_list_len();
+    if list_len == 0 {
+        app.git_list_state.select(None);
+    } else {
+        app.git_item_idx = app.git_item_idx.min(list_len - 1);
+        app.git_list_state.select(Some(app.git_item_idx));
+    }
+
+    let left_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(Span::styled(list_title, theme.title()));
+    app.hitboxes.list_inner = left_block.inner(cols[0]);
+    let list_widget = List::new(list_items).block(left_block);
+    frame.render_stateful_widget(list_widget, cols[0], &mut app.git_list_state);
+
+    if list_len > cols[0].height.saturating_sub(2) as usize {
+        let mut sb = ScrollbarState::new(list_len).position(app.git_item_idx);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            cols[0],
+            &mut sb,
+        );
+    }
+
+    // Right Pane: Color-Coded Unified Diff Viewer with Old/New Line Numbers
+    let diff_lines = render_colorized_diff_lines(&app.git_diff_text, theme, glyphs);
+    let total_lines = diff_lines.len();
+    let visible_rows = cols[1].height.saturating_sub(2) as usize;
+    let max_scroll = total_lines.saturating_sub(visible_rows) as u16;
+    app.git_diff_max_scroll = max_scroll;
+    app.git_diff_scroll = app.git_diff_scroll.min(max_scroll);
+
+    let diff_title = format!(
+        " {} (PgUp/PgDn or J/K to scroll | t: staged/unstaged) ",
+        app.git_diff_title
+    );
+    let diff_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_inactive())
+        .title(Span::styled(diff_title, theme.title()));
+    let diff_para = Paragraph::new(diff_lines)
+        .scroll((app.git_diff_scroll, 0))
+        .block(diff_block);
+    frame.render_widget(diff_para, cols[1]);
+
+    if max_scroll > 0 {
+        let mut sb = ScrollbarState::new(total_lines).position(app.git_diff_scroll as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.secondary)),
+            cols[1],
+            &mut sb,
+        );
+    }
+}
+
+fn render_colorized_diff_lines(
+    raw: &str,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+) -> Vec<Line<'static>> {
+    let parsed = parse_unified_diff(raw);
+    let mut out = Vec::new();
+
+    // Preserve commit header metadata above the first `diff --git` (for `git show`)
+    if let Some(pos) = raw.find("diff --git ")
+        && pos > 0
+    {
+        for hdr in raw[..pos].lines() {
+            let style = if hdr.starts_with("commit ") {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else if hdr.starts_with("Author:") || hdr.starts_with("Date:") {
+                theme.muted_style()
+            } else {
+                theme.text()
+            };
+            out.push(Line::from(Span::styled(format!(" {hdr}"), style)));
+        }
+    }
+
+    if parsed.files.is_empty() {
+        if out.is_empty() {
+            for l in raw.lines() {
+                out.push(Line::from(Span::styled(format!(" {l}"), theme.text())));
+            }
+        }
+        return out;
+    }
+
+    for file in &parsed.files {
+        for dl in &file.lines {
+            let old_s = dl
+                .old_lineno
+                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+            let new_s = dl
+                .new_lineno
+                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+
+            match dl.kind {
+                DiffLineKind::FileHeader => out.push(Line::from(Span::styled(
+                    format!(" {}", dl.text),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                DiffLineKind::HunkHeader => out.push(Line::from(Span::styled(
+                    format!(" {}", dl.text),
+                    Style::default()
+                        .fg(theme.secondary)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                DiffLineKind::Added => out.push(Line::from(vec![
+                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(
+                        dl.text.clone(),
+                        Style::default().fg(theme.success).bg(theme.surface),
+                    ),
+                ])),
+                DiffLineKind::Removed => out.push(Line::from(vec![
+                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(
+                        dl.text.clone(),
+                        Style::default().fg(theme.danger).bg(theme.surface),
+                    ),
+                ])),
+                DiffLineKind::Context => out.push(Line::from(vec![
+                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(dl.text.clone(), theme.text()),
+                ])),
+                DiffLineKind::Meta => out.push(Line::from(Span::styled(
+                    format!(" {}", dl.text),
+                    theme.muted_style().add_modifier(Modifier::ITALIC),
+                ))),
+            }
+        }
+    }
+
+    out
+}
+
 fn render_status_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1729,11 +2159,15 @@ fn render_status_bar(
         theme.success
     };
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" Ctx ", theme.muted_style()),
         Span::styled(meter, Style::default().fg(meter_color)),
         Span::styled(
-            format!(" {pct}% (~{}/{}) ", format_compact_count(est), format_compact_count(ctx_win)),
+            format!(
+                " {pct}% (~{}/{}) ",
+                format_compact_count(est),
+                format_compact_count(ctx_win)
+            ),
             Style::default().fg(meter_color),
         ),
         Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
@@ -1749,6 +2183,26 @@ fn render_status_bar(
             format!("Cache:{cache_pct} "),
             Style::default().fg(theme.accent),
         ),
+    ];
+
+    if let Some(git_badge) = app.git_snapshot.compact_badge(app.cfg.ui.ascii_only) {
+        let git_color = if app.git_snapshot.conflict_count > 0 {
+            theme.danger
+        } else if app.git_snapshot.is_clean() {
+            theme.success
+        } else {
+            theme.warning
+        };
+        spans.push(Span::styled(format!("{} ", glyphs.sep), theme.muted_style()));
+        spans.push(Span::styled(
+            format!("{git_badge} "),
+            Style::default()
+                .fg(git_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.extend([
         Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
         Span::styled(
             format!("Shield:{} ", app.session.taint.badge()),
@@ -1759,6 +2213,8 @@ fn render_status_bar(
         Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
         Span::styled(format!("Theme:{}", theme.id), theme.muted_style()),
     ]);
+
+    let line = Line::from(spans);
 
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -1780,6 +2236,8 @@ fn render_keybinds_bar(frame: &mut Frame<'_>, area: Rect, _app: &TuiApp, theme: 
         Span::styled(":RE Env ", theme.muted_style()),
         Span::styled("F5", key_style),
         Span::styled(":Sessions ", theme.muted_style()),
+        Span::styled("F6/Ctrl+G", key_style),
+        Span::styled(":Git ", theme.muted_style()),
         Span::styled("Ctrl+T", key_style),
         Span::styled(":Theme ", theme.muted_style()),
         Span::styled("Ctrl+H", key_style),
@@ -2143,7 +2601,8 @@ fn render_help_overlay(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  Ctrl+P            Open fuzzy Command Palette from any tab"),
-        Line::from("  F1..F5            Switch tabs (Chat, Connectors, Settings, RE Env, Sessions)"),
+        Line::from("  F1..F6            Switch tabs (Chat, Connectors, Settings, RE Env, Sessions, Git & Diff)"),
+        Line::from("  Ctrl+G            Jump directly to F6 Git & Diff Workbench (live refresh)"),
         Line::from("  Ctrl+K / Ctrl+O   Jump to Connectors Switchboard / Settings Studio"),
         Line::from("  Ctrl+S / Ctrl+T   Jump to Sessions / Cycle 10 Color & Accessibility Themes"),
         Line::from("  Ctrl+N / Ctrl+Q   New Session / Save & Quit"),

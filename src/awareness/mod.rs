@@ -64,6 +64,8 @@ pub struct EnvironmentFingerprint {
     pub pipeline_handbook: Option<(PathBuf, u64)>,
     /// Current git HEAD ref / short commit (fast `.git/HEAD` read, 0 subprocesses).
     pub git_head: Option<String>,
+    /// Compact live Git working-tree summary (`branch|staged|unstaged|untracked`).
+    pub git_worktree: Option<String>,
     /// Whether the session context is currently tainted by a suspected prompt injection.
     pub tainted: bool,
     /// Mounted drives below 2 GB free space.
@@ -76,6 +78,9 @@ impl EnvironmentFingerprint {
     pub fn capture(env: &EnvironmentProbe, session: &Session) -> Self {
         let pipeline_handbook = find_pipeline_handbook_meta(&env.cwd);
         let git_head = read_git_head_fast(&env.cwd);
+        let git_worktree = crate::git::quick_git_summary(&env.cwd).map(|(b, st, un, ut)| {
+            format!("{b} (staged:{st}, unstaged:{un}, untracked:{ut})")
+        });
         let storage = StorageSnapshot::scan_live();
         let low_disk_warnings: Vec<String> = storage
             .volumes
@@ -90,6 +95,7 @@ impl EnvironmentFingerprint {
             installed_tools_count: env.installed_count(),
             pipeline_handbook,
             git_head,
+            git_worktree,
             tainted: session.taint.tainted,
             low_disk_warnings,
         }
@@ -128,6 +134,11 @@ impl EnvironmentFingerprint {
                 && let Some(ref h) = self.git_head
             {
                 lines.push(format!("- Git HEAD changed to `{h}`"));
+            }
+            if old.git_worktree != self.git_worktree
+                && let Some(ref wt) = self.git_worktree
+            {
+                lines.push(format!("- Git working tree updated: {wt}"));
             }
             if old.staged_targets != self.staged_targets && !self.staged_targets.is_empty() {
                 lines.push(format!(
@@ -187,6 +198,7 @@ pub fn build_prompt_assembly(
          - Never dump huge or minified files in full. Always use bounded slices (`read_slice`, `re_strings`, `re_hexdump`, `search_files`). Do not re-read identical file slices already in context.\n\
          - Work strictly on isolated copies in the RE sandbox (`re_sandbox_copy`) before extracting archives or running tools that write files.\n\
          - Use `env_inspect` whenever you need live disk space, exact resolved tool binary paths, or sandbox inventory.\n\
+         - Use native Git & Diff tools (`git_status`, `git_diff`, `git_log`, `git_blame`, `git_show`, `diff_compare`, `git_checkpoint`, `git_stage`, `git_commit`, `git_apply_patch`) instead of ad-hoc shell pipes — they enforce Secret-DLP & Trojan-Source guards, collapse lockfile noise, and support full RE Structural Binary Diffs across builds.\n\
          - Scope: legitimate software comprehension, interoperability, preservation, debugging, dependency auditing, defensive forensics, and independent clean-room reimplementation.\n",
     );
 
@@ -242,7 +254,7 @@ pub fn build_prompt_assembly(
     match session.security_profile {
         SecurityProfile::ReadOnly => {
             env_block.push_str(
-                "  - **CAN DO DIRECTLY**: `env_inspect`, `re_triage`, `re_strings`, `re_hexdump`, `read_slice`, `search_files`, `list_dir`, and strictly read-only `shell_exec` commands.\n\
+                "  - **CAN DO DIRECTLY**: `env_inspect`, `re_triage`, `re_strings`, `re_hexdump`, `read_slice`, `search_files`, `list_dir`, `git_status`, `git_diff`, `git_log`, `git_blame`, `git_show`, `diff_compare`, and strictly read-only `shell_exec` commands.\n\
                  - **CANNOT DO**: file writes, sandbox extractions that mutate disk, package installations, or network mutations (write tools are omitted in Read-Only mode; ask the user to switch via `/profile` if writes are needed).\n",
             );
         }
@@ -384,6 +396,12 @@ pub fn format_awareness_summary(
     let mut out = String::with_capacity(1536);
     let _ = writeln!(out, "Host        : {} ({}) | Shell: {}", env.os, env.arch, env.shell);
     let _ = writeln!(out, "CWD         : {}", env.cwd.display());
+    if let Some((branch, st, un, ut)) = crate::git::quick_git_summary(&env.cwd) {
+        let _ = writeln!(
+            out,
+            "Git Repo    : {branch} (staged: {st}, unstaged: {un}, untracked: {ut})"
+        );
+    }
     let _ = writeln!(out, "Sandbox Root: {}", sandbox.root().display());
     let _ = writeln!(
         out,

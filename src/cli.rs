@@ -189,6 +189,141 @@ pub enum Commands {
         #[arg(long, default_value_t = 12)]
         scale: u32,
     },
+    /// Total Git synergy: status, colorized diff, log, blame, DLP/Trojan-Source scan, gated commit, checkpoint, and AI diff review.
+    Git {
+        #[command(subcommand)]
+        action: GitCmd,
+    },
+    /// Universal pure-Rust diff between ANY two files or binary artifacts (unified text diff OR RE Structural Binary Diff).
+    Diff {
+        /// Baseline / old file or binary artifact path.
+        target_a: PathBuf,
+        /// Target / new file or binary artifact path.
+        target_b: PathBuf,
+        /// Force RE Structural Binary Diff mode (sections, imports, exports, strings, entropy, byte deltas).
+        #[arg(short, long)]
+        binary: bool,
+        /// Context lines for unified text diff (default 3).
+        #[arg(short = 'U', long, default_value_t = 3)]
+        context: usize,
+        /// Emit structured JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Git & Diff synergy CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum GitCmd {
+    /// Show structured Git repository status (branch, ahead/behind, staged/unstaged/untracked + line stats).
+    Status {
+        /// Emit structured JSON snapshot.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show colorized unified diff (working tree, staged, revision range, or single path).
+    Diff {
+        /// Inspect staged (--cached) diff.
+        #[arg(long)]
+        staged: bool,
+        /// Show compact `--stat` summary only.
+        #[arg(long)]
+        stat: bool,
+        /// Base revision or range (e.g. `HEAD~1`, `main..HEAD`).
+        #[arg(long)]
+        range: Option<String>,
+        /// Optional file/directory path filter.
+        path: Option<String>,
+        /// Disable lockfile/minified noise collapsing.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Show compact commit log.
+    Log {
+        /// Max commits to display (default 15).
+        #[arg(short = 'n', long, default_value_t = 15)]
+        limit: usize,
+        /// Optional file path filter.
+        #[arg(long)]
+        path: Option<String>,
+        /// Optional commit message search filter.
+        #[arg(long)]
+        grep: Option<String>,
+        /// Optional revision range.
+        #[arg(long)]
+        range: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a specific commit with colorized diff.
+    Show {
+        /// Commit hash, tag, or ref (default HEAD).
+        #[arg(default_value = "HEAD")]
+        rev: String,
+        /// Show metadata and `--stat` only.
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Bounded `git blame` for a file or line range.
+    Blame {
+        /// File path inside repository.
+        path: String,
+        /// 1-based start line.
+        #[arg(long)]
+        start: Option<usize>,
+        /// 1-based inclusive end line.
+        #[arg(long)]
+        end: Option<usize>,
+    },
+    /// Stage specific paths (or `--all` for `git add -A`).
+    Stage {
+        /// Paths to stage.
+        paths: Vec<String>,
+        /// Stage all changes (`git add -A`).
+        #[arg(short = 'A', long)]
+        all: bool,
+    },
+    /// Unstage specific paths (`git reset HEAD --`).
+    Unstage {
+        /// Paths to unstage.
+        paths: Vec<String>,
+    },
+    /// Commit staged changes after mandatory Secret-DLP & Trojan-Source BiDi security scan.
+    Commit {
+        /// Commit message.
+        #[arg(short, long)]
+        message: String,
+        /// Override pre-commit secret/BiDi block (only for intentional test fixtures!).
+        #[arg(long)]
+        allow_secrets: bool,
+    },
+    /// Zero-token deterministic Secret-DLP, Trojan-Source BiDi & Prompt-Injection audit of a diff.
+    Scan {
+        /// Scan staged diff (default) or working-tree unstaged diff (`--unstaged`).
+        #[arg(long)]
+        unstaged: bool,
+        /// Emit structured JSON audit report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a safe, non-destructive Reforge Git checkpoint without modifying the working tree.
+    Checkpoint {
+        /// Optional short label (e.g. `before-refactor`).
+        label: Option<String>,
+    },
+    /// Headless LLM engineering & security review of working-tree, staged, or revision diff.
+    Review {
+        /// Review staged (`--cached`) diff.
+        #[arg(long)]
+        staged: bool,
+        /// Review a specific commit or range (e.g. `HEAD~1..HEAD`).
+        #[arg(long)]
+        range: Option<String>,
+        /// Auto-approve assisted prompts (suspended if tainted).
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 /// Prompt-injection defense & hygiene CLI subcommands.
@@ -1014,8 +1149,236 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 println!("  Exported canonical PNG -> {}", png_path.display());
             }
         }
+        Some(Commands::Git { action }) => {
+            handle_cli_git(&cwd, action, &cfg, &env, &sandbox, &registry).await?;
+        }
+        Some(Commands::Diff {
+            target_a,
+            target_b,
+            binary,
+            context,
+            json,
+        }) => {
+            let p_a = if target_a.is_absolute() {
+                target_a
+            } else {
+                cwd.join(target_a)
+            };
+            let p_b = if target_b.is_absolute() {
+                target_b
+            } else {
+                cwd.join(target_b)
+            };
+            let out = crate::git::diff_files_auto(&p_a, &p_b, binary, context)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                match out {
+                    crate::git::UniversalDiffOutput::Text {
+                        path_a,
+                        path_b,
+                        identical,
+                        additions,
+                        deletions,
+                        unified,
+                    } => {
+                        if identical {
+                            println!("IDENTICAL [SEEN]: `{path_a}` == `{path_b}` (0 changes)");
+                        } else {
+                            println!("Text Diff [SEEN]: `{path_a}` vs `{path_b}` (+{additions} / -{deletions})\n");
+                            print!("{}", crate::git::render_diff_ansi(&unified, cfg.ui.ascii_only));
+                        }
+                    }
+                    crate::git::UniversalDiffOutput::Binary(rep) => {
+                        println!("{}", rep.format_markdown());
+                    }
+                }
+            }
+        }
     }
 
+    Ok(())
+}
+
+async fn handle_cli_git(
+    cwd: &std::path::Path,
+    action: GitCmd,
+    cfg: &AppConfig,
+    env: &EnvironmentProbe,
+    sandbox: &SandboxManager,
+    registry: &ConnectorRegistry,
+) -> Result<()> {
+    match action {
+        GitCmd::Status { json } => {
+            let snap = crate::git::inspect_repo(cwd);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print!("{}", snap.format_status_report());
+            }
+        }
+        GitCmd::Diff {
+            staged,
+            stat,
+            range,
+            path,
+            raw,
+        } => {
+            let text = crate::git::git_diff(
+                cwd,
+                &crate::git::GitDiffOptions {
+                    staged,
+                    ref_a: range,
+                    path,
+                    stat_only: stat,
+                    ..crate::git::GitDiffOptions::default()
+                },
+            )?;
+            if text.trim().is_empty() {
+                println!("(no diff changes)");
+            } else if stat || raw {
+                print!("{}", crate::git::render_diff_ansi(&text, cfg.ui.ascii_only));
+            } else {
+                let distilled = crate::git::distill_diff_for_llm(&text, 256_000, true);
+                print!(
+                    "{}",
+                    crate::git::render_diff_ansi(&distilled.rendered, cfg.ui.ascii_only)
+                );
+            }
+        }
+        GitCmd::Log {
+            limit,
+            path,
+            grep,
+            range,
+            json,
+        } => {
+            let commits = crate::git::git_log(
+                cwd,
+                limit,
+                path.as_deref(),
+                grep.as_deref(),
+                range.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&commits)?);
+            } else {
+                for c in commits {
+                    let refs = if c.refs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", c.refs)
+                    };
+                    println!(
+                        "{} | {:14} | {:14} | {}{refs}",
+                        c.short_hash,
+                        c.relative_date,
+                        c.author.chars().take(14).collect::<String>(),
+                        c.subject
+                    );
+                }
+            }
+        }
+        GitCmd::Show { rev, stat } => {
+            let text = crate::git::git_show(cwd, &rev, None, stat)?;
+            print!("{}", crate::git::render_diff_ansi(&text, cfg.ui.ascii_only));
+        }
+        GitCmd::Blame { path, start, end } => {
+            let text = crate::git::git_blame(cwd, &path, start, end)?;
+            print!("{text}");
+        }
+        GitCmd::Stage { paths, all } => {
+            let msg = if all || paths.is_empty() {
+                crate::git::git_stage_all(cwd)?
+            } else {
+                crate::git::git_stage(cwd, &paths)?
+            };
+            println!("{msg}");
+        }
+        GitCmd::Unstage { paths } => {
+            let msg = crate::git::git_unstage(cwd, &paths)?;
+            println!("{msg}");
+        }
+        GitCmd::Commit {
+            message,
+            allow_secrets,
+        } => {
+            let res = crate::git::git_commit(cwd, &message, allow_secrets, cfg)?;
+            println!("Committed `{}` cleanly.\n{}", res.commit_hash, res.summary);
+        }
+        GitCmd::Scan { unstaged, json } => {
+            let audit = crate::git::audit_repo_diff(cwd, !unstaged, cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            } else {
+                print!("{}", audit.format_summary());
+            }
+            if audit.should_block_commit() {
+                return Err(crate::error::ReforgeError::ToolExecution {
+                    tool: "git_scan".to_owned(),
+                    message: "Diff security scan detected secret(s) or Trojan-Source BiDi character(s)."
+                        .to_owned(),
+                });
+            }
+        }
+        GitCmd::Checkpoint { label } => {
+            let ck = crate::git::git_checkpoint(cwd, label.as_deref())?;
+            println!(
+                "Checkpoint created: `{}` -> `{}` (dirty_snapshot={})",
+                ck.ref_name, ck.commit_hash, ck.dirty_snapshot
+            );
+        }
+        GitCmd::Review { staged, range, yes } => {
+            let raw = if let Some(ref r) = range {
+                crate::git::git_diff(
+                    cwd,
+                    &crate::git::GitDiffOptions {
+                        ref_a: Some(r.clone()),
+                        ..crate::git::GitDiffOptions::default()
+                    },
+                )?
+            } else {
+                let first = crate::git::git_diff(
+                    cwd,
+                    &crate::git::GitDiffOptions {
+                        staged,
+                        ..crate::git::GitDiffOptions::default()
+                    },
+                )?;
+                if first.trim().is_empty() && !staged {
+                    crate::git::git_diff(
+                        cwd,
+                        &crate::git::GitDiffOptions {
+                            staged: true,
+                            ..crate::git::GitDiffOptions::default()
+                        },
+                    )?
+                } else {
+                    first
+                }
+            };
+            if raw.trim().is_empty() {
+                println!("No diff changes to review.");
+                return Ok(());
+            }
+            let distilled = crate::git::distill_diff_for_llm(&raw, 18_000, true);
+            let audit = crate::git::scan_diff_security(&raw, cfg);
+            let prompt = format!(
+                "Perform a rigorous engineering & security review of this diff. Cite exact `file:line` with `[SEEN]` tags, identify bugs, security/DLP regressions, and performance issues.\n\nPre-scan: {}\n\n```diff\n{}\n```",
+                if audit.should_block_commit() {
+                    format!(
+                        "BLOCKED ({} secret hit(s), BiDi={})",
+                        audit.secret_hits, audit.has_trojan_source_bidi
+                    )
+                } else {
+                    "CLEAN".to_owned()
+                },
+                distilled.rendered
+            );
+            run_headless_ask(cfg, env, sandbox, registry, prompt, None, Vec::new(), yes, false)
+                .await?;
+        }
+    }
     Ok(())
 }
 
