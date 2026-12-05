@@ -98,6 +98,15 @@ fn render_header(
         " READY ".to_owned()
     };
 
+    let shield_badge = format!("[SHIELD:{}] ", app.session.taint.badge());
+    let shield_color = if app.session.taint.tainted {
+        theme.danger
+    } else if app.session.taint.total_detections > 0 {
+        theme.warning
+    } else {
+        theme.success
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme.border_active())
@@ -113,6 +122,12 @@ fn render_header(
                 format!("[{}] ", app.session.security_profile.label()),
                 Style::default()
                     .fg(profile_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                shield_badge,
+                Style::default()
+                    .fg(shield_color)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -835,6 +850,31 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
                 format!("{}%", app.cfg.agent.auto_compact_threshold_pct),
                 "Enter: context % alert threshold (30-95)".to_owned(),
             ),
+            (
+                "Prompt-Injection Defense".to_owned(),
+                app.cfg.agent.prompt_injection_defense.label().to_owned(),
+                "Space: off / standard / paranoid (cryptographic spotlighting + taint interlock)".to_owned(),
+            ),
+            (
+                "Secret Egress DLP".to_owned(),
+                app.cfg.agent.secret_redaction.label().to_owned(),
+                "Space: host-only / strict / off-for-local".to_owned(),
+            ),
+            (
+                "Auto-Prune Tool Outputs".to_owned(),
+                bool_str(app.cfg.agent.auto_prune_tool_outputs),
+                "Space: zero-token observation masking of stale tool outputs".to_owned(),
+            ),
+            (
+                "Duplicate-Read / Loop Guard".to_owned(),
+                bool_str(app.cfg.agent.duplicate_call_guard),
+                "Space: skip identical re-reads and break stuck error loops".to_owned(),
+            ),
+            (
+                "Keep Recent Tool Results".to_owned(),
+                app.cfg.agent.keep_recent_tool_results.to_string(),
+                "Enter: recent tool outputs preserved verbatim during pruning (2-24)".to_owned(),
+            ),
         ],
         SettingsCategory::ReAndConnectors => vec![
             (
@@ -1046,29 +1086,38 @@ fn render_status_bar(
         .map_or(128_000, |p| p.context_window);
     let est = app.session.estimated_history_tokens();
     let pct = (est.saturating_mul(100)) / ctx_win.max(1);
+    let cache_pct = app
+        .session
+        .usage
+        .cache_hit_ratio_pct()
+        .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%"));
 
     let msg = if let Some(ref toast) = app.status_toast {
         toast.clone()
     } else {
         format!(
-            "Tokens: in={} out={} cache_hit={} {} Context: ~{est}/{ctx_win} ({pct}%) {} Theme: {}",
+            "Tokens: in={} out={} cache={} ({}) {} Ctx: ~{est}/{ctx_win} ({pct}%) {} Shield: {} {} Theme: {}",
             app.session.usage.input_tokens,
             app.session.usage.output_tokens,
             app.session.usage.cache_read_tokens,
+            cache_pct,
             glyphs.sep,
+            glyphs.sep,
+            app.session.taint.badge(),
             glyphs.sep,
             theme.id
         )
     };
 
-    let bar = Paragraph::new(format!(" {msg}")).style(
-        Style::default()
-            .fg(if app.status_toast.is_some() {
-                theme.warning
-            } else {
-                theme.muted
-            }),
-    );
+    let bar_color = if app.session.taint.tainted {
+        theme.danger
+    } else if app.status_toast.is_some() || pct >= usize::from(app.cfg.agent.auto_compact_threshold_pct) {
+        theme.warning
+    } else {
+        theme.muted
+    };
+
+    let bar = Paragraph::new(format!(" {msg}")).style(Style::default().fg(bar_color));
     frame.render_widget(bar, area);
 }
 
@@ -1104,11 +1153,25 @@ fn render_approval_modal(
     let area = centered_rect(72, 46, root);
     frame.render_widget(Clear, area);
 
-    let lines = vec![
+    let header_color = if approval.taint_escalated {
+        theme.danger
+    } else {
+        theme.warning
+    };
+    let mut lines = vec![
         Line::from(Span::styled(
-            format!("{} Security Approval Required [{}]", glyphs.warn, approval.risk.label()),
+            format!(
+                "{} Security Approval Required [{}]{}",
+                glyphs.warn,
+                approval.risk.label(),
+                if approval.taint_escalated {
+                    "  !! TAINT INTERLOCK !!"
+                } else {
+                    ""
+                }
+            ),
             Style::default()
-                .fg(theme.warning)
+                .fg(header_color)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -1119,20 +1182,32 @@ fn render_approval_modal(
         Line::from(Span::styled("Arguments:", Style::default().fg(theme.accent))),
         Line::from(approval.arguments_preview.clone()),
         Line::from(""),
-        Line::from(vec![
+    ];
+
+    if approval.taint_escalated {
+        lines.push(Line::from(vec![
+            Span::styled("[y] Allow Once (careful!)   ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+            Span::styled("[n] Deny (recommended)", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
             Span::styled("[y] Allow Once   ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
             Span::styled("[a] Allow Pattern in Session   ", Style::default().fg(theme.info).add_modifier(Modifier::BOLD)),
             Span::styled("[n] Deny", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
-        ]),
-    ];
+        ]));
+    }
 
     let modal = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.warning).add_modifier(Modifier::BOLD))
-                .title(" Action Confirmation "),
+                .border_style(Style::default().fg(header_color).add_modifier(Modifier::BOLD))
+                .title(if approval.taint_escalated {
+                    " !! PROMPT-INJECTION TAINT CONFIRMATION !! "
+                } else {
+                    " Action Confirmation "
+                }),
         );
     frame.render_widget(modal, area);
 }

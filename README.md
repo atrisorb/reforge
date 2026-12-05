@@ -84,3 +84,16 @@ reforge ask "Summarize imported capabilities and embedded strings" --file ./app.
 | `Ctrl+N` | Start New Session |
 | `Ctrl+H` | Toggle Help Overlay |
 | `Ctrl+Q` | Save Session & Quit |
+
+## LLM Context Hygiene, Prompt-Injection Defense & Environment Symbiosis
+
+- **Cryptographic Spotlighting & Taint Interlock**: Every non-trusted tool output (binaries, strings, web captures, MCP results) is wrapped in a per-session SHA-256 nonced boundary (`<<<UNTRUSTED_DATA nonce=...>>>`), stripped of stealth/bidi/Unicode-Tag steganography, scanned for indirect prompt injection (including Base64-encoded payloads), and protected by a Taint Interlock that suspends pre-approved patterns and forces explicit confirmation whenever injection is suspected.
+- **Compound Shell & Sensitive Path Guard + Egress DLP**: Parses chained shell pipelines (`&&`, `||`, `;`, `|`, subshells, encoded PowerShell), blocks silent reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, or inline API keys, redacts active host secrets before egress (`host-only` / `strict` / `off-for-local`), and scans imported foreign `SKILL.md`/plugins during Connector conversion.
+- **3-Stage Context Hygiene & Multi-Breakpoint Caching**:
+  - **2-Tier Cache-Stable System Prompt** + zero-invalidation `<reforge_env_delta>` live environment sensor + capability-aware sorted tool schemas + live `env_inspect` tool.
+  - **Multi-Breakpoint Prompt Caching**: Anthropic ephemeral breakpoints (static prefix, environment block, tools, rolling conversation turn) and OpenAI `prompt_cache_key`.
+  - **Stage 1 Auto-Pruning (`/prune`)**: zero-token observation masking archives stale bulky tool outputs to the sandbox while preserving recent results and `[SEEN]` headers.
+  - **Stage 2 Structured Compaction (`/compact [focus]`) & Portable Handoff (`/handoff`)**: preserves `[SEEN]` evidence, negative constraints, `/pin` rules, and safe `tool_call`/`tool_result` turn boundaries.
+  - **Stage 3 Overflow Circuit Breaker & Recovery**: model-aware pre-clamp ceilings (e.g. 240K practical ceiling on 1M-token models), automatic emergency compaction before overflow, and 1-shot graceful recovery on provider `context_length_exceeded`.
+  - **Offline Scanner CLI**: `reforge defense scan <file> [--json]` (0 LLM tokens).
+

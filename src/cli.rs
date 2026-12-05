@@ -170,6 +170,24 @@ pub enum Commands {
         /// Focused single-concept query.
         concept: String,
     },
+    /// Offline deterministic Prompt-Injection, Stealth-Unicode & Secret-DLP security tools.
+    Defense {
+        #[command(subcommand)]
+        action: DefenseCmd,
+    },
+}
+
+/// Prompt-injection defense & hygiene CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum DefenseCmd {
+    /// Deterministically scan a file (SKILL.md, HTML/DOM dump, strings, log) for prompt injection & stealth Unicode (0 LLM tokens).
+    Scan {
+        /// Target file path to scan.
+        path: PathBuf,
+        /// Emit structured JSON scan report.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// CLI enum mirror for `PipelineMode`.
@@ -500,6 +518,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         }
                     }
                 }
+                for warn in report.security_warnings {
+                    eprintln!("  [SECURITY WARNING] {warn}");
+                }
             }
             ConnectorCmd::Inspect { id } => {
                 if let Some(c) = registry.get(&id) {
@@ -588,6 +609,20 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             );
             println!("  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)");
             println!("  - ArtCraft Suite      : TokenCraft preset + AutoCraft handoff + acadrust/indd-utils routing + craft-extensions converter");
+            println!("\nLLM Hygiene & Prompt-Injection Defense:");
+            println!(
+                "  - Spotlighting & Taint: mode={} | DLP={} | Compound shell & path guard=ACTIVE",
+                cfg.agent.prompt_injection_defense.label(),
+                cfg.agent.secret_redaction.label()
+            );
+            println!(
+                "  - Context Hygiene     : auto_prune={} (keep_recent={}) | duplicate_read_guard={} | prompt_caching={} | effort={}",
+                cfg.agent.auto_prune_tool_outputs,
+                cfg.agent.keep_recent_tool_results,
+                cfg.agent.duplicate_call_guard,
+                cfg.agent.prompt_caching,
+                cfg.agent.reasoning_effort.label()
+            );
             println!("\nMissing Optional RE Tools (run `reforge setup` to install one-by-one):");
             for t in deep_env.missing_tools() {
                 println!(
@@ -861,6 +896,28 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 res.content
             );
         }
+        Some(Commands::Defense { action }) => match action {
+            DefenseCmd::Scan { path, json } => {
+                let raw = std::fs::read_to_string(&path)?;
+                let report = crate::agent::scan_prompt_injection(&raw, None);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("=== REFORGE PROMPT-INJECTION SCAN ===");
+                    println!("Target          : {}", path.display());
+                    println!("Risk            : {} (score: {})", report.risk.label(), report.score);
+                    println!("Stealth Unicode : {} char(s) detected", report.invisible_chars_stripped);
+                    if report.findings.is_empty() {
+                        println!("Findings        : none (clean)");
+                    } else {
+                        println!("Findings ({}):", report.findings.len());
+                        for f in &report.findings {
+                            println!("  - [{}] {}: {}", f.severity.label(), f.category, f.detail);
+                        }
+                    }
+                }
+            }
+        },
     }
 
     Ok(())
@@ -931,22 +988,44 @@ async fn run_headless_ask(
             AgentEvent::ToolStarted { name, args_summary } if !json_output => {
                 eprintln!("\n[tool] {name} {args_summary}");
             }
+            AgentEvent::SecurityAlert {
+                source,
+                risk,
+                summary,
+            } => {
+                eprintln!("\n[SECURITY ALERT — {} in `{source}`] {summary}", risk.label());
+            }
+            AgentEvent::Notice(msg) if !json_output => {
+                eprintln!("\n[notice] {msg}");
+            }
             AgentEvent::ApprovalNeeded(req) => {
-                let decision = if auto_yes {
+                // NEVER auto-approve via `--yes` if prompt-injection taint interlock escalated this action!
+                let decision = if auto_yes && !req.taint_escalated {
                     ApprovalResponse::AllowOnce
                 } else {
+                    if req.taint_escalated {
+                        eprintln!(
+                            "\n[!! TAINT INTERLOCK — PROMPT INJECTION SUSPECTED !!] --yes auto-approve suspended!"
+                        );
+                    }
                     eprint!(
-                        "\n[APPROVAL] {} ({}) args={}\nAllow? [y]es / [a]ll pattern / [N]o: ",
+                        "\n[APPROVAL] {} ({}) reason={} args={}\nAllow? [y]es{} / [N]o: ",
                         req.tool_name,
                         req.risk.label(),
-                        req.arguments_preview
+                        req.reason,
+                        req.arguments_preview,
+                        if req.taint_escalated {
+                            ""
+                        } else {
+                            " / [a]ll pattern"
+                        }
                     );
                     let _ = io::stderr().flush();
                     let mut line = String::new();
                     let _ = io::stdin().lock().read_line(&mut line);
                     match line.trim().to_ascii_lowercase().as_str() {
                         "y" | "yes" => ApprovalResponse::AllowOnce,
-                        "a" | "all" => ApprovalResponse::AllowPattern,
+                        "a" | "all" if !req.taint_escalated => ApprovalResponse::AllowPattern,
                         _ => ApprovalResponse::Deny,
                     }
                 };

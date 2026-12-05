@@ -1,6 +1,7 @@
 //! Persistent conversation sessions, per-conversation connector state,
 //! token usage ledgers, and Markdown RE report export.
 
+use crate::agent::defense::TaintLedger;
 use crate::config::SecurityProfile;
 use crate::error::Result;
 use chrono::{DateTime, Utc};
@@ -154,6 +155,31 @@ impl TokenUsage {
     pub const fn total(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
+
+    /// Observed prompt-cache hit ratio percentage (`0..=100`), or `None` before turn 1.
+    #[must_use]
+    pub fn cache_hit_ratio_pct(&self) -> Option<u8> {
+        if self.turns == 0 {
+            return None;
+        }
+        let denom = if self.cache_write_tokens > 0 || self.cache_read_tokens > self.input_tokens {
+            self.input_tokens
+                .saturating_add(self.cache_read_tokens)
+                .saturating_add(self.cache_write_tokens)
+        } else {
+            self.input_tokens
+        };
+        if denom == 0 {
+            return None;
+        }
+        let pct = self
+            .cache_read_tokens
+            .saturating_mul(100)
+            .checked_div(denom)
+            .unwrap_or(0)
+            .min(100);
+        Some(pct as u8)
+    }
 }
 
 /// Persisted conversation session with independent connector switches and security profile.
@@ -181,11 +207,17 @@ pub struct Session {
     /// Active RE target paths staged in this session.
     #[serde(default)]
     pub staged_targets: Vec<String>,
+    /// User-pinned constraints or focus notes preserved verbatim across compactions & handoffs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_constraints: Vec<String>,
     /// Conversation message history.
     pub messages: Vec<ChatMessage>,
     /// Cumulative token usage.
     #[serde(default)]
     pub usage: TokenUsage,
+    /// Per-session prompt-injection taint & egress redaction audit ledger.
+    #[serde(default)]
+    pub taint: TaintLedger,
 }
 
 impl Session {
@@ -209,8 +241,10 @@ impl Session {
             enabled_connectors,
             approved_patterns: BTreeSet::new(),
             staged_targets: Vec::new(),
+            pinned_constraints: Vec::new(),
             messages: Vec::new(),
             usage: TokenUsage::default(),
+            taint: TaintLedger::default(),
         }
     }
 
@@ -271,15 +305,23 @@ impl Session {
         let _ = writeln!(out, "- **Session ID**: `{}`", self.id);
         let _ = writeln!(out, "- **Created**: {}", self.created_at.to_rfc3339());
         let _ = writeln!(out, "- **Provider / Model**: `{}` / `{}`", self.provider_id, self.model);
-        let _ = writeln!(out, "- **Security Profile**: `{}`", self.security_profile.label());
+        let _ = writeln!(
+            out,
+            "- **Security Profile / Shield**: `{}` / `{}`",
+            self.security_profile.label(),
+            self.taint.badge()
+        );
         let connectors: Vec<&str> = self.enabled_connectors.iter().map(String::as_str).collect();
         let _ = writeln!(out, "- **Enabled Connectors**: `{}`", connectors.join(", "));
         let _ = writeln!(
             out,
-            "- **Token Usage**: in={} out={} cache_read={} turns={}\n",
+            "- **Token Usage**: in={} out={} cache_read={} cache_hit={} turns={}\n",
             self.usage.input_tokens,
             self.usage.output_tokens,
             self.usage.cache_read_tokens,
+            self.usage
+                .cache_hit_ratio_pct()
+                .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%")),
             self.usage.turns
         );
         out.push_str("---\n\n");

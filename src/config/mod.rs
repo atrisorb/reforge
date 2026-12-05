@@ -376,6 +376,76 @@ impl Default for UiConfig {
     }
 }
 
+/// Prompt-injection defense level applied to tool outputs and untrusted artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptDefenseMode {
+    /// Disable spotlighting & injection scanning (not recommended).
+    Off,
+    /// Cryptographic spotlighting + stealth-Unicode stripping + taint interlock on high-risk / untrusted-network threats.
+    #[default]
+    Standard,
+    /// Strictest posture: also taints on Suspicious findings from local artifacts/workspace.
+    Paranoid,
+}
+
+impl PromptDefenseMode {
+    /// Cycle defense mode.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Standard,
+            Self::Standard => Self::Paranoid,
+            Self::Paranoid => Self::Off,
+        }
+    }
+
+    /// Short display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Standard => "standard",
+            Self::Paranoid => "paranoid",
+        }
+    }
+}
+
+/// Egress secret-redaction policy (DLP) before tool output is sent to an LLM provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRedactionMode {
+    /// Always redact active host env secrets, configured provider API keys, and PEM private keys (RE-friendly default).
+    #[default]
+    HostOnly,
+    /// Redact host secrets + generic cloud/SaaS API token formats (`sk-`, `ghp_`, `AKIA`, etc.).
+    Strict,
+    /// Disable redaction ONLY for localhost/Ollama providers; still applies `HostOnly` for cloud providers.
+    OffForLocal,
+}
+
+impl SecretRedactionMode {
+    /// Cycle redaction mode.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::HostOnly => Self::Strict,
+            Self::Strict => Self::OffForLocal,
+            Self::OffForLocal => Self::HostOnly,
+        }
+    }
+
+    /// Short display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HostOnly => "host-only",
+            Self::Strict => "strict",
+            Self::OffForLocal => "off-for-local",
+        }
+    }
+}
+
 /// Agent behavior, safety, and token budget settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -409,6 +479,21 @@ pub struct AgentConfig {
     /// Enable provider prompt-caching markers when supported.
     #[serde(default = "default_true")]
     pub prompt_caching: bool,
+    /// Prompt-injection defense & cryptographic spotlighting mode.
+    #[serde(default)]
+    pub prompt_injection_defense: PromptDefenseMode,
+    /// Egress secret redaction (DLP) policy.
+    #[serde(default)]
+    pub secret_redaction: SecretRedactionMode,
+    /// Automatically prune stale bulky tool outputs into sandbox pointers when context grows.
+    #[serde(default = "default_true")]
+    pub auto_prune_tool_outputs: bool,
+    /// Skip redundant identical read-only tool calls within a turn to save tokens & prevent loops.
+    #[serde(default = "default_true")]
+    pub duplicate_call_guard: bool,
+    /// Number of recent tool results kept verbatim during observation-masking micro-compaction.
+    #[serde(default = "default_keep_recent_tools")]
+    pub keep_recent_tool_results: usize,
 }
 
 impl Default for AgentConfig {
@@ -424,6 +509,11 @@ impl Default for AgentConfig {
             max_output_tokens: default_max_output_tokens(),
             reasoning_effort: ReasoningEffort::Medium,
             prompt_caching: true,
+            prompt_injection_defense: PromptDefenseMode::Standard,
+            secret_redaction: SecretRedactionMode::HostOnly,
+            auto_prune_tool_outputs: true,
+            duplicate_call_guard: true,
+            keep_recent_tool_results: default_keep_recent_tools(),
         }
     }
 }
@@ -643,6 +733,44 @@ impl AppConfig {
             }
             "agent.prompt_caching" => {
                 self.agent.prompt_caching = parse_bool(key, value)?;
+            }
+            "agent.prompt_injection_defense" => {
+                self.agent.prompt_injection_defense = match value.to_ascii_lowercase().as_str() {
+                    "off" => PromptDefenseMode::Off,
+                    "standard" => PromptDefenseMode::Standard,
+                    "paranoid" | "strict" => PromptDefenseMode::Paranoid,
+                    _ => {
+                        return Err(ReforgeError::Config(format!(
+                            "invalid prompt_injection_defense '{value}' (expected off|standard|paranoid)"
+                        )));
+                    }
+                };
+            }
+            "agent.secret_redaction" => {
+                self.agent.secret_redaction = match value.to_ascii_lowercase().as_str() {
+                    "host-only" | "host_only" | "host" => SecretRedactionMode::HostOnly,
+                    "strict" => SecretRedactionMode::Strict,
+                    "off-for-local" | "off_for_local" | "local-off" => {
+                        SecretRedactionMode::OffForLocal
+                    }
+                    _ => {
+                        return Err(ReforgeError::Config(format!(
+                            "invalid secret_redaction '{value}' (expected host-only|strict|off-for-local)"
+                        )));
+                    }
+                };
+            }
+            "agent.auto_prune_tool_outputs" => {
+                self.agent.auto_prune_tool_outputs = parse_bool(key, value)?;
+            }
+            "agent.duplicate_call_guard" => {
+                self.agent.duplicate_call_guard = parse_bool(key, value)?;
+            }
+            "agent.keep_recent_tool_results" => {
+                let n: usize = value.parse().map_err(|_| {
+                    ReforgeError::Config(format!("invalid usize for {key}: '{value}'"))
+                })?;
+                self.agent.keep_recent_tool_results = n.clamp(2, 24);
             }
             "re.min_string_len" => {
                 self.re.min_string_len = value.parse().map_err(|_| {
@@ -1140,6 +1268,9 @@ fn default_max_tool_bytes() -> usize {
 }
 fn default_compact_pct() -> u8 {
     75
+}
+fn default_keep_recent_tools() -> usize {
+    6
 }
 fn default_temperature() -> f32 {
     0.2

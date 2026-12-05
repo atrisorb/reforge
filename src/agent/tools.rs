@@ -1,11 +1,16 @@
 //! Built-in native RE & workspace tools plus dynamic Connector CLI/MCP tools.
 
+use crate::agent::defense::is_sensitive_host_path;
 use crate::agent::security::{ActionRisk, classify_shell_command};
+use crate::config::SecurityProfile;
 use crate::connectors::{ConnectorRegistry, mcp};
 use crate::error::{ReforgeError, Result};
 use crate::integrations::{Context7Client, DriftwatchBridge};
 use crate::llm::ToolDefinition;
-use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
+use crate::re::{
+    EnvironmentProbe, SandboxManager, StorageSnapshot, extract_strings, format_mb, hexdump_slice,
+    triage_file,
+};
 use crate::web::{parse_har_summary, playwright_capture, unpack_sourcemap, web_static_recon};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -39,10 +44,41 @@ pub async fn collect_tool_definitions(
     registry: &ConnectorRegistry,
     enabled_connectors: &std::collections::BTreeSet<String>,
 ) -> Vec<ToolDefinition> {
-    let mut defs = builtin_tool_definitions();
+    collect_tool_definitions_for_profile(registry, enabled_connectors, SecurityProfile::Assisted)
+        .await
+}
+
+/// Capability-aware, cache-stable `ToolDefinition` collector.
+///
+/// - In `SecurityProfile::ReadOnly`, hides write-only mutating tools (`write_file`,
+///   `re_sandbox_copy`, `re_unpack_sourcemap`, non-read-only connector CLI tools),
+///   saving schema tokens and preventing wasted denied calls.
+/// - Deterministically sorts tool definitions by `name` so the tool schema block
+///   stays byte-for-byte identical across turns for optimal prompt-cache hits.
+pub async fn collect_tool_definitions_for_profile(
+    registry: &ConnectorRegistry,
+    enabled_connectors: &std::collections::BTreeSet<String>,
+    profile: SecurityProfile,
+) -> Vec<ToolDefinition> {
+    let mut defs: Vec<ToolDefinition> = builtin_tool_definitions()
+        .into_iter()
+        .filter(|d| {
+            if profile == SecurityProfile::ReadOnly {
+                !matches!(
+                    d.name.as_str(),
+                    "write_file" | "re_sandbox_copy" | "re_unpack_sourcemap"
+                )
+            } else {
+                true
+            }
+        })
+        .collect();
 
     for conn in registry.active_for_session(enabled_connectors) {
         for cli_tool in &conn.cli_tools {
+            if profile == SecurityProfile::ReadOnly && !cli_tool.read_only {
+                continue;
+            }
             defs.push(ToolDefinition {
                 name: format!("conn__{}__{}", conn.id.replace('-', "_"), cli_tool.name),
                 description: format!("[Connector: {}] {}", conn.id, cli_tool.description),
@@ -56,6 +92,7 @@ pub async fn collect_tool_definitions(
         }
     }
 
+    defs.sort_by(|a, b| a.name.cmp(&b.name));
     defs
 }
 
@@ -68,8 +105,20 @@ pub fn classify_tool_call(
     registry: &ConnectorRegistry,
 ) -> (ActionRisk, String) {
     match tool_name {
-        "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har" | "read_slice"
-        | "search_files" | "list_dir" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har"
+        | "list_dir" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        "read_slice" | "search_files" => {
+            if let Some(raw) = args["path"].as_str() {
+                let resolved = resolve_path(raw, &ctx.cwd);
+                if is_sensitive_host_path(&resolved, &ctx.cwd, ctx.sandbox.root()).is_some() {
+                    return (
+                        ActionRisk::InstallOrDestructive,
+                        format!("{tool_name}:sensitive-host-path"),
+                    );
+                }
+            }
+            (ActionRisk::ReadOnly, tool_name.to_owned())
+        }
         "re_sandbox_copy" | "re_unpack_sourcemap" => {
             (ActionRisk::SandboxWrite, tool_name.to_owned())
         }
@@ -126,6 +175,7 @@ pub async fn execute_tool(
     registry: &ConnectorRegistry,
 ) -> Result<String> {
     let raw_output = match tool_name {
+        "env_inspect" => tool_env_inspect(args, ctx),
         "re_triage" => tool_re_triage(args, ctx)?,
         "re_strings" => tool_re_strings(args, ctx)?,
         "re_hexdump" => tool_re_hexdump(args, ctx)?,
@@ -157,6 +207,24 @@ pub async fn execute_tool(
 
 fn builtin_tool_definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition {
+            name: "env_inspect".to_owned(),
+            description: "Live host & environment introspection (0 mutation): query resolved paths & versions of installed/missing RE tools, live mounted disk free space, staged sandbox artifacts, active REFORGE_PIPELINE.md status, and git branch.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional focus: 'all' (default), 'tools', 'disks', 'sandbox', 'pipeline'"
+                    },
+                    "tool_filter": {
+                        "type": "string",
+                        "description": "Optional substring filter on tool IDs/categories (e.g. 'android', 'unity', 'radare2')"
+                    }
+                },
+                "required": []
+            }),
+        },
         ToolDefinition {
             name: "re_triage".to_owned(),
             description: "Instant zero-dependency native RE triage: magic bytes, format routing, PE/ELF/Mach-O/WASM/APK/ASAR/SQLite/PCAP detection, arch, entry point, section entropy, imports, exports, Rust/Go/.NET/Flutter/Hermes markers, and SHA-256.".to_owned(),
@@ -697,7 +765,8 @@ async fn execute_connector_tool(
                     .as_str()
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| v.to_string());
-                rendered = rendered.replace(&format!("{{{{{k}}}}}"), &val_str);
+                let safe_val = sanitize_connector_cli_arg(&val_str, full_name)?;
+                rendered = rendered.replace(&format!("{{{{{k}}}}}"), &safe_val);
             }
         }
         return tool_shell_exec(&json!({ "command": rendered }), ctx).await;
@@ -716,6 +785,125 @@ async fn execute_connector_tool(
 fn parse_connector_tool_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("conn__")?;
     rest.split_once("__")
+}
+
+/// Reject shell command-chaining / substitution metacharacters in declarative
+/// Connector CLI template arguments so indirect prompt injection cannot hijack
+/// a connector command.
+fn sanitize_connector_cli_arg(val: &str, tool_name: &str) -> Result<String> {
+    let forbidden = ['\n', '\r', ';', '|', '&', '`', '>', '<', '\0'];
+    if val.chars().any(|c| forbidden.contains(&c)) || val.contains("$(") {
+        return Err(ReforgeError::ToolExecution {
+            tool: tool_name.to_owned(),
+            message: "argument rejected by shell-injection guard (contains shell metacharacters)"
+                .to_owned(),
+        });
+    }
+    Ok(val.to_owned())
+}
+
+/// Live host & environment introspection tool for deep LLM-environment symbiosis.
+fn tool_env_inspect(args: &Value, ctx: &ToolContext) -> String {
+    let topic = args["topic"]
+        .as_str()
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let filter = args["tool_filter"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let mut out = String::with_capacity(1536);
+    let _ = writeln!(
+        out,
+        "### Live Environment Snapshot (`{}` {} | Shell: `{}`)",
+        ctx.env.os, ctx.env.arch, ctx.env.shell
+    );
+    let _ = writeln!(out, "- CWD: `{}`", ctx.cwd.display());
+    let _ = writeln!(out, "- RE Sandbox Root: `{}`", ctx.sandbox.root().display());
+
+    if topic == "all" || topic == "disks" {
+        let storage = StorageSnapshot::scan_live();
+        out.push_str("\n#### Mounted Storage (Live)\n");
+        for v in &storage.volumes {
+            let _ = writeln!(
+                out,
+                "- `{}` ({}): {} free / {} total",
+                v.mount_point.display(),
+                v.file_system,
+                format_mb(v.available_mb),
+                format_mb(v.total_mb)
+            );
+        }
+    }
+
+    if topic == "all" || topic == "tools" {
+        out.push_str("\n#### Toolchain Inventory (Resolved Paths & Versions)\n");
+        let mut shown = 0usize;
+        for t in &ctx.env.tools {
+            if !filter.is_empty()
+                && !t.id.to_ascii_lowercase().contains(&filter)
+                && !t.category.to_ascii_lowercase().contains(&filter)
+                && !t.name.to_ascii_lowercase().contains(&filter)
+            {
+                continue;
+            }
+            if t.is_installed() {
+                let ver = t
+                    .installed_version
+                    .as_deref()
+                    .map(|v| format!(" v{v}"))
+                    .unwrap_or_default();
+                let path = t
+                    .installed_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let _ = writeln!(out, "- [OK] `{}`{ver} ({}) -> `{path}`", t.id, t.category);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- [MISSING] `{}` ({}) — fallback: {}",
+                    t.id, t.category, t.fallback
+                );
+            }
+            shown += 1;
+            if filter.is_empty() && shown >= 50 {
+                break;
+            }
+        }
+        if shown == 0 {
+            let _ = writeln!(out, "- No tools matched filter `{filter}`.");
+        }
+    }
+
+    if topic == "all" || topic == "sandbox" {
+        let staged = ctx.sandbox.list_staged_dirs();
+        out.push_str("\n#### Staged Sandbox Directories\n");
+        if staged.is_empty() {
+            out.push_str("- (none yet)\n");
+        } else {
+            for d in staged.iter().take(20) {
+                let _ = writeln!(out, "- `{}`", d.display());
+            }
+        }
+    }
+
+    if topic == "all" || topic == "pipeline" {
+        out.push_str("\n#### Active Pipeline Handbook\n");
+        if let Some((path, body)) = crate::awareness::load_active_pipeline_handbook(&ctx.cwd) {
+            let _ = writeln!(
+                out,
+                "- Active: `{}` ({} bytes, auto-injected into system prompt)",
+                path.display(),
+                body.len()
+            );
+        } else {
+            out.push_str("- None active (run `reforge pipeline run <target>` or `/pipeline <target>` to generate `REFORGE_PIPELINE.md`).\n");
+        }
+    }
+
+    out
 }
 
 fn required_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str> {

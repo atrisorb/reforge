@@ -1,15 +1,29 @@
-//! Streaming agentic orchestrator with interactive tool approvals,
-//! mid-session connector hot-swapping, and evidence-preserving compaction.
+//! Streaming agentic orchestrator with:
+//! - Two-tier cache-stable system prompts + zero-invalidation `<reforge_env_delta>`
+//! - Capability-aware tool filtering & deterministic schema sorting
+//! - Cryptographic untrusted-data spotlighting, stealth-Unicode stripping, prompt-injection
+//!   detection, secret egress DLP, and taint-aware privilege escalation interlock
+//! - Automatic Stage-1 observation masking (micro-compaction) & anti-thrashing loop guard
+//! - Interactive tool approvals & mid-session connector hot-swapping
 
-use crate::agent::security::{ActionRisk, PolicyDecision, evaluate_policy};
-use crate::agent::tools::{ToolContext, classify_tool_call, collect_tool_definitions, execute_tool};
-use crate::awareness::build_system_prompt;
-use crate::config::AppConfig;
+use crate::agent::defense::{
+    InjectionRisk, derive_boundary_nonce, sanitize_and_spotlight_tool_output,
+};
+use crate::agent::hygiene::{
+    ContextHealth, HygieneCheck, TurnHygieneTracker, compact_session_structured,
+    evaluate_context_budget, prune_stale_tool_outputs,
+};
+use crate::agent::security::{ActionRisk, PolicyDecision, evaluate_policy_with_taint};
+use crate::agent::tools::{
+    ToolContext, classify_tool_call, collect_tool_definitions_for_profile, execute_tool,
+};
+use crate::awareness::{EnvironmentFingerprint, build_prompt_assembly};
+use crate::config::{AppConfig, ProviderProtocol};
 use crate::connectors::ConnectorRegistry;
 use crate::error::{ReforgeError, Result};
 use crate::llm::{LlmClient, LlmRequest, StreamEvent};
 use crate::re::{EnvironmentProbe, SandboxManager};
-use crate::session::{ChatMessage, MessageRole, Session, TokenUsage};
+use crate::session::{ChatMessage, Session, TokenUsage};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +40,8 @@ pub struct ApprovalRequest {
     pub reason: String,
     /// Reusable pattern key for "Allow Pattern in Session".
     pub pattern_key: String,
+    /// True when confirmation was forced by active prompt-injection taint interlock.
+    pub taint_escalated: bool,
     /// One-shot channel to deliver the user's decision.
     pub responder: oneshot::Sender<ApprovalResponse>,
 }
@@ -58,18 +74,24 @@ pub enum AgentEvent {
         ok: bool,
         preview: String,
     },
+    /// Prompt-injection defense alert raised while inspecting untrusted data.
+    SecurityAlert {
+        source: String,
+        risk: InjectionRisk,
+        summary: String,
+    },
     /// Updated session token usage.
     UsageUpdated(TokenUsage),
-    /// Informational banner (e.g. context threshold warning).
+    /// Informational banner (e.g. context threshold warning or micro-compaction).
     Notice(String),
     /// Agent finished all steps for the user turn.
-    TurnComplete(Session),
+    TurnComplete(Box<Session>),
     /// Unrecoverable error or cancellation.
     Error(String),
 }
 
-/// Stateful runner coordinating LLM calls, tool execution, security approvals,
-/// and live awareness/connector injection.
+/// Stateful runner coordinating LLM calls, tool execution, prompt-injection defense,
+/// context hygiene, security approvals, and live awareness/connector injection.
 #[derive(Debug, Clone)]
 pub struct AgentEngine {
     llm: LlmClient,
@@ -99,10 +121,6 @@ impl AgentEngine {
     /// Run a complete agentic turn (potentially spanning multiple tool-calling steps)
     /// for the latest user message already pushed into `session`.
     ///
-    /// Note: Every step re-reads `session.enabled_connectors` and rebuilds the
-    /// live system prompt & tool list so toggling Connectors or Security Profiles
-    /// takes effect immediately!
-    ///
     /// # Errors
     /// Returns an error if the provider is missing or the LLM call fails.
     #[allow(clippy::too_many_arguments)]
@@ -123,6 +141,11 @@ impl AgentEngine {
             .ok_or_else(|| ReforgeError::Config("no LLM provider configured".to_owned()))?
             .clone();
 
+        let is_local_provider = provider.protocol == ProviderProtocol::Ollama
+            || provider.base_url.contains("localhost")
+            || provider.base_url.contains("127.0.0.1")
+            || provider.base_url.contains("[::1]");
+
         let tool_ctx = ToolContext {
             cwd: env.cwd.clone(),
             env: env.clone(),
@@ -132,30 +155,113 @@ impl AgentEngine {
             min_string_len: cfg.re.min_string_len,
         };
 
+        let boundary_nonce = derive_boundary_nonce(&session.id);
+        let cache_key = format!("reforge:{}", session.id);
         let max_steps = cfg.agent.max_steps_per_turn.max(1);
-
-        // Emit context threshold warning if session approaches compaction threshold.
-        let est_tokens = session.estimated_history_tokens();
-        let pct = (est_tokens.saturating_mul(100)) / provider.context_window.max(1);
-        if pct >= usize::from(cfg.agent.auto_compact_threshold_pct) {
-            let _ = event_tx.send(AgentEvent::Notice(format!(
-                "Context occupancy ~{pct}% ({est_tokens}/{} tokens). Tip: run `/compact` to preserve evidence and save tokens.",
-                provider.context_window
-            )));
-        }
+        let mut hygiene_tracker = TurnHygieneTracker::new();
+        let mut last_env_fp: Option<EnvironmentFingerprint> = None;
 
         for step in 0..max_steps {
             if cancel.is_cancelled() {
                 return Err(ReforgeError::Cancelled);
             }
 
-            let system_prompt = build_system_prompt(cfg, env, sandbox, registry, &session);
-            let tools = collect_tool_definitions(registry, &session.enabled_connectors).await;
+            // 1. Build cache-stable two-tier system prompt & sorted capability-aware tools.
+            let assembly = build_prompt_assembly(cfg, env, sandbox, registry, &session);
+            let tools = collect_tool_definitions_for_profile(
+                registry,
+                &session.enabled_connectors,
+                session.security_profile,
+            )
+            .await;
+            let tool_schema_bytes: usize = tools
+                .iter()
+                .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
+                .sum();
+
+            // 2. Context Hygiene Guard: automatic Stage-1 observation masking before critical clamp.
+            let mut budget =
+                evaluate_context_budget(&session, cfg, assembly.total_bytes(), tool_schema_bytes);
+            if cfg.agent.auto_prune_tool_outputs
+                && budget.health >= ContextHealth::Advisory
+                && budget.prunable_tool_outputs > 0
+            {
+                let prune_rep = prune_stale_tool_outputs(
+                    &mut session,
+                    sandbox,
+                    cfg.agent.keep_recent_tool_results,
+                    700,
+                );
+                if prune_rep.pruned_messages > 0 {
+                    let _ = event_tx.send(AgentEvent::Notice(format!(
+                        "[Context Hygiene] Auto-pruned {} stale tool output(s) to sandbox pointers (~{} tokens saved, 0 LLM cost).",
+                        prune_rep.pruned_messages, prune_rep.estimated_tokens_saved
+                    )));
+                    budget = evaluate_context_budget(
+                        &session,
+                        cfg,
+                        assembly.total_bytes(),
+                        tool_schema_bytes,
+                    );
+                }
+            }
+
+            // 2B. Stage-3 Emergency Overflow Circuit Breaker (>= 90% occupancy or
+            // headroom < max_output_tokens): aggressively prune + structured compact
+            // so long multi-step RE turns NEVER crash with HTTP 400 context overflow!
+            let headroom_exhausted = budget
+                .total_estimated_tokens
+                .saturating_add(cfg.agent.max_output_tokens as usize)
+                >= budget.context_window;
+            if budget.occupancy_pct >= 90 || headroom_exhausted {
+                let _ = prune_stale_tool_outputs(&mut session, sandbox, 2, 300);
+                let after_prune = evaluate_context_budget(
+                    &session,
+                    cfg,
+                    assembly.total_bytes(),
+                    tool_schema_bytes,
+                );
+                if after_prune.occupancy_pct >= 86 && session.messages.len() > 6 {
+                    let note = compact_session_structured(&mut session, 4);
+                    let _ = event_tx.send(AgentEvent::Notice(format!(
+                        "[Context Circuit Breaker] Auto-compacted before overflow: {note}"
+                    )));
+                    budget = evaluate_context_budget(
+                        &session,
+                        cfg,
+                        assembly.total_bytes(),
+                        tool_schema_bytes,
+                    );
+                }
+            }
+
+            if step == 0 && budget.health == ContextHealth::Critical {
+                let _ = event_tx.send(AgentEvent::Notice(format!(
+                    "[Context Guard] Occupancy ~{}% ({}/{} tokens; effort={} threshold {}%). {}",
+                    budget.occupancy_pct,
+                    budget.total_estimated_tokens,
+                    budget.context_window,
+                    cfg.agent.reasoning_effort.label(),
+                    budget.effective_threshold_pct,
+                    budget.recommendation
+                )));
+            }
+
+            // 3. Live Environment Delta (zero cache-prefix invalidation!).
+            let cur_fp = EnvironmentFingerprint::capture(env, &session);
+            let mut wire_messages = session.messages.clone();
+            if let Some(delta_note) = cur_fp.diff_note(last_env_fp.as_ref()) {
+                wire_messages.push(ChatMessage::system(delta_note));
+            }
+            last_env_fp = Some(cur_fp);
 
             let req = LlmRequest {
                 model: session.model.clone(),
-                system_prompt,
-                messages: session.messages.clone(),
+                system_prompt: assembly.combined(),
+                system_static_prefix: Some(assembly.static_prefix),
+                system_env_block: Some(assembly.environment_block),
+                cache_key: Some(cache_key.clone()),
+                messages: wire_messages,
                 tools,
                 temperature: cfg.agent.temperature,
                 max_tokens: cfg.agent.max_output_tokens,
@@ -181,10 +287,48 @@ impl AgentEngine {
                 }
             });
 
-            let resp = self
+            let resp = match self
                 .llm
                 .complete(&provider, &req, Some(stream_tx), cancel.clone())
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(err) if is_context_overflow_error(&err) && session.messages.len() > 4 => {
+                    // Graceful 1-shot recovery from provider context_length_exceeded HTTP 400.
+                    let _ = prune_stale_tool_outputs(&mut session, sandbox, 2, 200);
+                    let note = compact_session_structured(&mut session, 4);
+                    let _ = event_tx.send(AgentEvent::Notice(format!(
+                        "[Context Recovery] Provider reported context overflow; ran emergency compaction ({note}) and retrying turn..."
+                    )));
+                    let mut retry_req = req;
+                    retry_req.messages = session.messages.clone();
+                    let (retry_tx, mut retry_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+                    let fwd2 = event_tx.clone();
+                    let retry_fwd = tokio::spawn(async move {
+                        while let Some(ev) = retry_rx.recv().await {
+                            match ev {
+                                StreamEvent::TextDelta(t) => {
+                                    let _ = fwd2.send(AgentEvent::TextDelta(t));
+                                }
+                                StreamEvent::ThinkingDelta(t) => {
+                                    let _ = fwd2.send(AgentEvent::ThinkingDelta(t));
+                                }
+                                StreamEvent::Usage(u) => {
+                                    let _ = fwd2.send(AgentEvent::UsageUpdated(u));
+                                }
+                            }
+                        }
+                    });
+                    let retry_res = self
+                        .llm
+                        .complete(&provider, &retry_req, Some(retry_tx), cancel.clone())
+                        .await?;
+                    let _ = retry_fwd.await;
+                    retry_res
+                }
+                Err(err) => return Err(err),
+            };
             let _ = forwarder.await;
 
             session.usage.add(&resp.usage);
@@ -208,13 +352,44 @@ impl AgentEngine {
                 let args_preview = tc.arguments.to_string();
                 let (risk, pattern_key) =
                     classify_tool_call(&tc.name, &tc.arguments, &tool_ctx, registry);
+                let is_readonly = risk == ActionRisk::ReadOnly;
 
-                let decision = evaluate_policy(
+                // 4. Anti-Thrashing Duplicate-Read & Stuck-Loop Guard.
+                match hygiene_tracker.check_before_call(
+                    &tc.name,
+                    &tc.arguments,
+                    is_readonly,
+                    cfg.agent.duplicate_call_guard,
+                ) {
+                    HygieneCheck::DuplicateReadNudge(nudge) => {
+                        let _ = event_tx.send(AgentEvent::ToolFinished {
+                            name: tc.name.clone(),
+                            ok: true,
+                            preview: "[hygiene cache hit — skipped duplicate read]".to_owned(),
+                        });
+                        session.push_message(ChatMessage::tool_result(tc.id, tc.name, nudge));
+                        continue;
+                    }
+                    HygieneCheck::StuckLoopBreaker(msg) => {
+                        let _ = event_tx.send(AgentEvent::ToolFinished {
+                            name: tc.name.clone(),
+                            ok: false,
+                            preview: "[hygiene loop guard triggered]".to_owned(),
+                        });
+                        session.push_message(ChatMessage::tool_result(tc.id, tc.name, msg));
+                        continue;
+                    }
+                    HygieneCheck::Proceed => {}
+                }
+
+                // 5. Taint-Aware Security Policy Evaluation.
+                let decision = evaluate_policy_with_taint(
                     session.security_profile,
                     risk,
                     &tc.name,
                     &pattern_key,
                     &session.approved_patterns,
+                    session.taint.tainted,
                 );
 
                 let permitted = match decision {
@@ -224,6 +399,7 @@ impl AgentEngine {
                         risk,
                         reason,
                         pattern_key,
+                        taint_escalated,
                     } => {
                         let (resp_tx, resp_rx) = oneshot::channel();
                         let _ = event_tx.send(AgentEvent::ApprovalNeeded(ApprovalRequest {
@@ -232,6 +408,7 @@ impl AgentEngine {
                             risk,
                             reason,
                             pattern_key: pattern_key.clone(),
+                            taint_escalated,
                             responder: resp_tx,
                         }));
 
@@ -243,7 +420,10 @@ impl AgentEngine {
                         match user_reply {
                             ApprovalResponse::AllowOnce => Ok(()),
                             ApprovalResponse::AllowPattern => {
-                                session.approved_patterns.insert(pattern_key);
+                                // Never persist broad pattern auto-approvals while tainted.
+                                if !taint_escalated {
+                                    session.approved_patterns.insert(pattern_key);
+                                }
                                 Ok(())
                             }
                             ApprovalResponse::Deny => {
@@ -253,7 +433,7 @@ impl AgentEngine {
                     }
                 };
 
-                let (ok, tool_output) = match permitted {
+                let (ok, raw_output) = match permitted {
                     Err(denied_msg) => (false, format!("[BLOCKED] {denied_msg}")),
                     Ok(()) => {
                         let short_args: String = args_preview.chars().take(120).collect();
@@ -276,7 +456,52 @@ impl AgentEngine {
                     }
                 };
 
-                let preview: String = tool_output
+                hygiene_tracker.record_after_call(&tc.name, &tc.arguments, step, is_readonly, ok);
+
+                // 6. Prompt-Injection Defense, DLP Secret Redaction & Cryptographic Spotlighting!
+                let sanitized = sanitize_and_spotlight_tool_output(
+                    &tc.name,
+                    &raw_output,
+                    &boundary_nonce,
+                    cfg.agent.prompt_injection_defense,
+                    cfg.agent.secret_redaction,
+                    cfg,
+                    is_local_provider,
+                );
+
+                if sanitized.redactions > 0 {
+                    session.taint.total_redactions = session
+                        .taint
+                        .total_redactions
+                        .saturating_add(sanitized.redactions as u32);
+                }
+                if sanitized.scan.invisible_chars_stripped > 0 {
+                    session.taint.total_invisible_stripped = session
+                        .taint
+                        .total_invisible_stripped
+                        .saturating_add(sanitized.scan.invisible_chars_stripped);
+                }
+                if sanitized.triggers_taint {
+                    session.taint.record_taint(&tc.name, &sanitized.scan);
+                    let cats: Vec<&str> = sanitized
+                        .scan
+                        .findings
+                        .iter()
+                        .map(|f| f.category.as_str())
+                        .collect();
+                    let _ = event_tx.send(AgentEvent::SecurityAlert {
+                        source: tc.name.clone(),
+                        risk: sanitized.scan.risk,
+                        summary: format!(
+                            "Possible prompt injection ({}) in `{}` output [{}]. Taint interlock ACTIVE: all non-read-only actions now require explicit confirmation.",
+                            sanitized.scan.risk.label(),
+                            tc.name,
+                            cats.join(", ")
+                        ),
+                    });
+                }
+
+                let preview: String = raw_output
                     .lines()
                     .take(4)
                     .collect::<Vec<_>>()
@@ -291,7 +516,11 @@ impl AgentEngine {
                     preview,
                 });
 
-                session.push_message(ChatMessage::tool_result(tc.id, tc.name, tool_output));
+                session.push_message(ChatMessage::tool_result(
+                    tc.id,
+                    tc.name,
+                    sanitized.content,
+                ));
             }
 
             if step + 1 == max_steps {
@@ -301,73 +530,26 @@ impl AgentEngine {
             }
         }
 
-        let _ = event_tx.send(AgentEvent::TurnComplete(session.clone()));
+        let _ = event_tx.send(AgentEvent::TurnComplete(Box::new(session.clone())));
         Ok(session)
     }
 }
 
 /// Deterministic zero-token-cost conversation compactor that preserves
-/// `[SEEN]` evidence lines, staged targets, recent turns, and key constraints.
+/// `[SEEN]` evidence lines, negative constraints, staged targets, and clean
+/// `tool_call`/`tool_result` boundaries.
 pub fn compact_session_deterministic(session: &mut Session, keep_recent: usize) -> String {
-    if session.messages.len() <= keep_recent.max(2) {
-        return "Conversation is already compact.".to_owned();
+    compact_session_structured(session, keep_recent)
+}
+
+fn is_context_overflow_error(err: &ReforgeError) -> bool {
+    if let ReforgeError::Llm { message, .. } = err {
+        let lower = message.to_ascii_lowercase();
+        return lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("prompt is too long")
+            || lower.contains("too many tokens")
+            || lower.contains("exceeds the maximum number of tokens");
     }
-    let split_idx = session.messages.len().saturating_sub(keep_recent.max(2));
-    let older = &session.messages[..split_idx];
-
-    let mut evidence_lines = Vec::new();
-    let mut user_goals = Vec::new();
-    for m in older {
-        if m.role == MessageRole::User {
-            let line = m.content.lines().next().unwrap_or("").trim();
-            if !line.is_empty() {
-                user_goals.push(line.chars().take(120).collect::<String>());
-            }
-        }
-        for line in m.content.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains("[SEEN]")
-                || trimmed.contains("SHA-256")
-                || trimmed.contains("Format [SEEN]")
-                || trimmed.contains("work_dir:")
-            {
-                evidence_lines.push(trimmed.chars().take(180).collect::<String>());
-            }
-        }
-    }
-
-    evidence_lines.truncate(30);
-    let summary = format!(
-        "### Compacted Session Checkpoint ({} earlier messages condensed)\n\
-         - **Earlier User Goals**: {}\n\
-         - **Staged Targets**: {}\n\
-         - **Preserved [SEEN] Evidence**:\n{}\n",
-        older.len(),
-        if user_goals.is_empty() {
-            "n/a".to_owned()
-        } else {
-            user_goals.join(" | ")
-        },
-        if session.staged_targets.is_empty() {
-            "none".to_owned()
-        } else {
-            session.staged_targets.join(", ")
-        },
-        if evidence_lines.is_empty() {
-            "  - (no explicit [SEEN] tags recorded yet)".to_owned()
-        } else {
-            evidence_lines
-                .iter()
-                .map(|l| format!("  - {l}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-    );
-
-    let mut kept = vec![ChatMessage::system(summary.clone())];
-    kept.extend_from_slice(&session.messages[split_idx..]);
-    let saved_msgs = older.len();
-    session.messages = kept;
-
-    format!("Compacted {saved_msgs} earlier messages into an evidence-preserving checkpoint.")
+    false
 }

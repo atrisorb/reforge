@@ -3,7 +3,7 @@
 pub mod render;
 pub mod state;
 
-use crate::agent::{AgentEvent, ApprovalResponse, compact_session_deterministic};
+use crate::agent::{AgentEvent, ApprovalResponse};
 use crate::awareness::format_awareness_summary;
 use crate::config::{
     AppConfig, ConfigManager, ConfigScope, ProviderConfig, ProviderProtocol, SecurityProfile,
@@ -153,6 +153,18 @@ fn handle_agent_event(app: &mut TuiApp, ev: AgentEvent) {
                 entry.summary = preview;
             }
         }
+        AgentEvent::SecurityAlert {
+            source,
+            risk,
+            summary,
+        } => {
+            app.session.push_message(ChatMessage::system(format!(
+                "[SECURITY ALERT — {} in `{source}`] {summary}",
+                risk.label()
+            )));
+            app.notify(format!("SECURITY ALERT [{}]: {source} — taint interlock active!", risk.label()));
+            app.auto_scroll = true;
+        }
         AgentEvent::UsageUpdated(usage) => {
             app.session.usage = usage;
         }
@@ -160,7 +172,7 @@ fn handle_agent_event(app: &mut TuiApp, ev: AgentEvent) {
             app.notify(msg);
         }
         AgentEvent::TurnComplete(updated_session) => {
-            app.session = updated_session;
+            app.session = *updated_session;
             app.is_busy = false;
             app.cancel_token = None;
             app.streaming_text.clear();
@@ -537,7 +549,7 @@ fn execute_slash_command(
                     {
                         Ok(()) => {
                             sess.push_message(ChatMessage::system(run.format_status()));
-                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                            let _ = tx.send(AgentEvent::TurnComplete(Box::new(sess)));
                         }
                         Err(e) => {
                             let _ = tx.send(AgentEvent::Error(e.to_string()));
@@ -559,7 +571,7 @@ fn execute_slash_command(
                     match crate::web::web_static_recon(&url).await {
                         Ok(rep) => {
                             sess.push_message(ChatMessage::system(rep.to_markdown()));
-                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                            let _ = tx.send(AgentEvent::TurnComplete(Box::new(sess)));
                         }
                         Err(e) => {
                             let _ = tx.send(AgentEvent::Error(e.to_string()));
@@ -583,7 +595,7 @@ fn execute_slash_command(
                 match dw.audit_target(&target, 15).await {
                     Ok(rep) => {
                         sess.push_message(ChatMessage::system(rep.to_markdown()));
-                        let _ = tx.send(AgentEvent::TurnComplete(sess));
+                        let _ = tx.send(AgentEvent::TurnComplete(Box::new(sess)));
                     }
                     Err(e) => {
                         let _ = tx.send(AgentEvent::Error(e.to_string()));
@@ -613,7 +625,7 @@ fn execute_slash_command(
                                 if res.from_cache { "cached" } else { "live" },
                                 res.content
                             )));
-                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                            let _ = tx.send(AgentEvent::TurnComplete(Box::new(sess)));
                         }
                         Err(e) => {
                             let _ = tx.send(AgentEvent::Error(e.to_string()));
@@ -637,9 +649,159 @@ fn execute_slash_command(
             }
         }
         "/compact" => {
-            let msg = compact_session_deterministic(&mut app.session, 4);
+            let focus = (!arg.is_empty()).then_some(arg);
+            let msg = crate::agent::compact_session_structured_with_focus(
+                &mut app.session,
+                4,
+                focus,
+            );
             app.persist_session();
             app.notify(msg);
+        }
+        "/pin" => {
+            match arg {
+                "" | "list" => {
+                    if app.session.pinned_constraints.is_empty() {
+                        app.notify("No pinned constraints yet. Usage: /pin <constraint> | /pin clear");
+                    } else {
+                        let list = app
+                            .session
+                            .pinned_constraints
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| format!("{}. {p}", i + 1))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        app.session.push_message(ChatMessage::system(format!(
+                            "### Pinned Session Constraints\n{list}"
+                        )));
+                        app.auto_scroll = true;
+                    }
+                }
+                "clear" => {
+                    app.session.pinned_constraints.clear();
+                    app.persist_session();
+                    app.notify("Cleared all pinned session constraints.");
+                }
+                rule => {
+                    app.session.pinned_constraints.push(rule.to_owned());
+                    app.persist_session();
+                    app.notify(format!(
+                        "Pinned constraint #{} (preserved across /compact & /handoff).",
+                        app.session.pinned_constraints.len()
+                    ));
+                }
+            }
+        }
+        "/prune" => {
+            let rep = crate::agent::prune_stale_tool_outputs(
+                &mut app.session,
+                &app.sandbox,
+                app.cfg.agent.keep_recent_tool_results,
+                700,
+            );
+            app.persist_session();
+            if rep.pruned_messages == 0 {
+                app.notify("No bulky stale tool outputs to prune (recent outputs kept verbatim).");
+            } else {
+                app.notify(format!(
+                    "Pruned {} stale tool output(s) to sandbox pointers (~{} tokens reclaimed, 0 LLM cost).",
+                    rep.pruned_messages, rep.estimated_tokens_saved
+                ));
+            }
+        }
+        "/hygiene" => {
+            let assembly = crate::awareness::build_prompt_assembly(
+                &app.cfg,
+                &app.env,
+                &app.sandbox,
+                &app.registry,
+                &app.session,
+            );
+            let report = crate::agent::evaluate_context_budget(
+                &app.session,
+                &app.cfg,
+                assembly.total_bytes(),
+                4_000,
+            );
+            let md = crate::agent::format_hygiene_report(&report, &app.session, &app.cfg);
+            app.session.push_message(ChatMessage::system(md));
+            app.auto_scroll = true;
+        }
+        "/handoff" => {
+            let dest = if arg.is_empty() {
+                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                app.cfg_mgr
+                    .project_dir
+                    .join(format!("HANDOFF-{ts}.md"))
+            } else {
+                PathBuf::from(arg)
+            };
+            let md = crate::agent::generate_handoff_markdown(&app.session, &app.cwd);
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&dest, md) {
+                Ok(()) => app.notify(format!("Saved Context Handoff to {}", dest.display())),
+                Err(e) => app.notify(format!("Failed to write handoff: {e}")),
+            }
+        }
+        "/defense" => {
+            match arg.to_ascii_lowercase().as_str() {
+                "" | "status" => {
+                    let mut info = format!(
+                        "### Prompt-Injection Defense & DLP Status\n- **Mode**: `{}`\n- **Secret DLP**: `{}`\n- **Session Shield**: `{}`\n- **Detections**: {} | **Redactions**: {} | **Stealth Unicode Stripped**: {}\n",
+                        app.cfg.agent.prompt_injection_defense.label(),
+                        app.cfg.agent.secret_redaction.label(),
+                        app.session.taint.badge(),
+                        app.session.taint.total_detections,
+                        app.session.taint.total_redactions,
+                        app.session.taint.total_invisible_stripped,
+                    );
+                    if !app.session.taint.events.is_empty() {
+                        info.push_str("\n**Recent Events**:\n");
+                        for ev in app.session.taint.events.iter().rev().take(8) {
+                            use std::fmt::Write as _;
+                            let _ = writeln!(
+                                info,
+                                "- [{}] `{}` ({}) — {}",
+                                ev.timestamp.format("%H:%M:%S UTC"),
+                                ev.source,
+                                ev.risk.label(),
+                                ev.summary
+                            );
+                        }
+                    }
+                    app.session.push_message(ChatMessage::system(info));
+                    app.auto_scroll = true;
+                }
+                "clear" => {
+                    app.session.taint.clear_active_taint();
+                    app.persist_session();
+                    app.notify("Cleared active prompt-injection taint interlock (audit log preserved).");
+                }
+                "off" => {
+                    app.cfg.agent.prompt_injection_defense = crate::config::PromptDefenseMode::Off;
+                    app.notify("Prompt-injection defense set to OFF (not recommended for untrusted RE targets).");
+                }
+                "standard" => {
+                    app.cfg.agent.prompt_injection_defense =
+                        crate::config::PromptDefenseMode::Standard;
+                    app.notify("Prompt-injection defense set to STANDARD.");
+                }
+                "paranoid" | "strict" => {
+                    app.cfg.agent.prompt_injection_defense =
+                        crate::config::PromptDefenseMode::Paranoid;
+                    app.notify("Prompt-injection defense set to PARANOID.");
+                }
+                other => {
+                    app.notify(format!(
+                        "Unknown /defense subcommand '{other}'. Use: status | clear | off | standard | paranoid"
+                    ));
+                }
+            }
         }
         "/export" => {
             let dest = if arg.is_empty() {
@@ -966,6 +1128,25 @@ fn activate_setting_row(app: &mut TuiApp) {
                 "Auto-Compact Threshold %",
                 "agent.auto_compact_threshold_pct",
                 app.cfg.agent.auto_compact_threshold_pct.to_string(),
+            ),
+            10 => {
+                app.cfg.agent.prompt_injection_defense =
+                    app.cfg.agent.prompt_injection_defense.next();
+            }
+            11 => {
+                app.cfg.agent.secret_redaction = app.cfg.agent.secret_redaction.next();
+            }
+            12 => {
+                app.cfg.agent.auto_prune_tool_outputs = !app.cfg.agent.auto_prune_tool_outputs;
+            }
+            13 => {
+                app.cfg.agent.duplicate_call_guard = !app.cfg.agent.duplicate_call_guard;
+            }
+            14 => open_edit_modal(
+                app,
+                "Keep Recent Tool Results (2-24)",
+                "agent.keep_recent_tool_results",
+                app.cfg.agent.keep_recent_tool_results.to_string(),
             ),
             _ => {}
         },

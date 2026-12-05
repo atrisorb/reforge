@@ -354,6 +354,14 @@ impl LlmClient {
             body["stream_options"] = json!({ "include_usage": true });
         }
 
+        if req.enable_prompt_caching
+            && provider.supports_prompt_caching
+            && base.contains("api.openai.com")
+            && let Some(ref key) = req.cache_key
+        {
+            body["prompt_cache_key"] = Value::String(key.clone());
+        }
+
         if provider.supports_tools && !req.tools.is_empty() {
             body["tools"] = Value::Array(req.tools.iter().map(openai_tool_schema).collect());
         }
@@ -585,6 +593,14 @@ impl LlmClient {
             );
         }
 
+        if req.enable_prompt_caching
+            && provider.supports_prompt_caching
+            && base.contains("api.openai.com")
+            && let Some(ref key) = req.cache_key
+        {
+            body["prompt_cache_key"] = Value::String(key.clone());
+        }
+
         let resp = self
             .http
             .post(&url)
@@ -729,19 +745,35 @@ impl LlmClient {
             ));
         }
 
+        let use_cache = req.enable_prompt_caching && provider.supports_prompt_caching;
         let mut system_blocks = Vec::new();
-        if !req.system_prompt.is_empty() {
+        if let (Some(static_pref), Some(env_blk)) = (&req.system_static_prefix, &req.system_env_block) {
+            if !static_pref.is_empty() {
+                let mut b1 = json!({ "type": "text", "text": static_pref });
+                if use_cache {
+                    b1["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                system_blocks.push(b1);
+            }
+            if !env_blk.is_empty() {
+                let mut b2 = json!({ "type": "text", "text": env_blk });
+                if use_cache {
+                    b2["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                system_blocks.push(b2);
+            }
+        } else if !req.system_prompt.is_empty() {
             let mut blk = json!({
                 "type": "text",
                 "text": req.system_prompt,
             });
-            if req.enable_prompt_caching && provider.supports_prompt_caching {
+            if use_cache {
                 blk["cache_control"] = json!({ "type": "ephemeral" });
             }
             system_blocks.push(blk);
         }
 
-        let messages = build_anthropic_messages(&req.messages);
+        let messages = build_anthropic_messages(&req.messages, use_cache);
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
@@ -1280,15 +1312,21 @@ fn parse_openai_non_streaming(
     })
 }
 
-fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
+fn build_anthropic_messages(messages: &[ChatMessage], enable_rolling_cache: bool) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         match m.role {
             MessageRole::System => {
-                out.push(json!({ "role": "user", "content": format!("[Context Summary]\n{}", m.content) }));
+                out.push(json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": format!("[Context Summary]\n{}", m.content) }]
+                }));
             }
             MessageRole::User => {
-                out.push(json!({ "role": "user", "content": m.content }));
+                out.push(json!({
+                    "role": "user",
+                    "content": [{ "type": "text", "text": m.content }]
+                }));
             }
             MessageRole::Assistant => {
                 let mut blocks = Vec::new();
@@ -1320,6 +1358,22 @@ fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
             }
         }
     }
+
+    // Place a rolling ephemeral cache breakpoint on the penultimate user/tool turn
+    // so multi-step RE loops reuse the cached KV prefix of all prior tool outputs!
+    if enable_rolling_cache && out.len() >= 4 {
+        let len = out.len();
+        if let Some(target) = out[..len - 1]
+            .iter_mut()
+            .rev()
+            .find(|m| m["role"].as_str() == Some("user"))
+            && let Some(blocks) = target["content"].as_array_mut()
+            && let Some(last_block) = blocks.last_mut()
+        {
+            last_block["cache_control"] = json!({ "type": "ephemeral" });
+        }
+    }
+
     out
 }
 

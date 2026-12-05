@@ -20,8 +20,15 @@ pub struct ToolDefinition {
 pub struct LlmRequest {
     /// Target model identifier.
     pub model: String,
-    /// Complete dynamic system prompt (static prefix + awareness + enabled connectors).
+    /// Complete dynamic system prompt (combined fallback for single-string protocols).
     pub system_prompt: String,
+    /// Optional Tier-1 immutable static system prefix (enables multi-breakpoint caching
+    /// on Anthropic so mid-session Connector/Profile toggles keep Tier 1 cached).
+    pub system_static_prefix: Option<String>,
+    /// Optional Tier-2 semi-stable environment & connectors block paired with `system_static_prefix`.
+    pub system_env_block: Option<String>,
+    /// Optional stable per-session prompt cache key (sent to OpenAI prompt-cache routing).
+    pub cache_key: Option<String>,
     /// Ordered conversation history.
     pub messages: Vec<ChatMessage>,
     /// Available tools for this turn.

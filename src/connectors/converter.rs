@@ -5,6 +5,7 @@
 //! `plugin.json`, or plain Markdown rules) into canonical `reforge` Connectors,
 //! eliminating duplicate competencies via deterministic fingerprinting.
 
+use crate::agent::defense::{InjectionRisk, scan_prompt_injection, strip_stealth_unicode};
 use crate::config::DedupStrategy;
 use crate::connectors::schema::{
     Connector, ConnectorOrigin, ConnectorScope, McpBridgeConfig, McpTransport, normalize_slug,
@@ -39,6 +40,8 @@ pub struct ConversionReport {
     pub actions: Vec<ConversionAction>,
     /// Normalized connectors ready to persist (created or updated).
     pub connectors_to_save: Vec<Connector>,
+    /// Deterministic prompt-injection / stealth-Unicode warnings detected in imported skills/rules.
+    pub security_warnings: Vec<String>,
 }
 
 /// Deterministically parse and convert a foreign file or directory at `path`
@@ -76,12 +79,35 @@ pub fn convert_foreign_path(
         source: path.display().to_string(),
         actions: Vec::new(),
         connectors_to_save: Vec::new(),
+        security_warnings: Vec::new(),
     };
 
     // Keep track of connectors accepted during this batch too so intra-batch duplicates collapse.
     let mut known: Vec<Connector> = existing.to_vec();
 
     for mut candidate in raw_candidates {
+        // Defense-in-depth: strip stealth Unicode & scan imported skill/rule instructions
+        // for indirect prompt-injection poisoning before saving as a Connector.
+        if let Some(ref instr) = candidate.instructions {
+            let scan = scan_prompt_injection(instr, None);
+            let (cleaned, stripped, _) = strip_stealth_unicode(instr);
+            if stripped > 0 {
+                candidate.instructions = Some(cleaned);
+                report.security_warnings.push(format!(
+                    "Connector `{}`: stripped {stripped} invisible/stealth Unicode char(s) during import.",
+                    candidate.id
+                ));
+            }
+            if scan.risk >= InjectionRisk::Suspicious {
+                let cats: Vec<&str> = scan.findings.iter().map(|f| f.category.as_str()).collect();
+                report.security_warnings.push(format!(
+                    "Connector `{}` flagged [{}] by prompt-injection scanner ({}). Review before enabling!",
+                    candidate.id,
+                    scan.risk.label(),
+                    cats.join(", ")
+                ));
+            }
+        }
         candidate.id = normalize_slug(&candidate.id);
         candidate.scope = scope;
         candidate.recompute_hash();

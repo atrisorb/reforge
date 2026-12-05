@@ -580,6 +580,9 @@ pub async fn ask_llm_to_choose_pipeline(
     let req = LlmRequest {
         model: cfg.current_model(),
         system_prompt,
+        system_static_prefix: None,
+        system_env_block: None,
+        cache_key: None,
         messages: vec![ChatMessage::user(user_msg)],
         tools: Vec::new(),
         temperature: 0.1,
