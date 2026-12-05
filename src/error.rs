@@ -67,7 +67,7 @@ pub enum ReforgeError {
     #[error("toml serialize error: {0}")]
     TomlSer(#[from] toml::ser::Error),
 
-    /// YAML serialization/deserialization error.
+    /// YAML deserialization error.
     #[error("yaml error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_saphyr::Error),
 }

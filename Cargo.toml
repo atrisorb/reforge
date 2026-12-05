@@ -2,7 +2,7 @@
 name = "reforge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering"
 license = "MIT OR Apache-2.0"
 keywords = ["cli", "tui", "llm", "agent", "reverse-engineering"]
@@ -17,34 +17,34 @@ name = "reforge"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
-dirs = "6.0"
-futures = "0.3"
-goblin = "0.9"
-ratatui = "0.29"
-regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-serde_yaml = "0.9"
-sha2 = "0.10"
-sysinfo = "0.33"
-thiserror = "2.0"
-tokio = { version = "1.43", features = ["full"] }
-tokio-util = "0.7"
-toml = "0.8"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-unicode-width = "0.2"
-uuid = { version = "1.12", features = ["v4", "serde"] }
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "7.0"
+futures = "0.3.34"
+goblin = "0.10"
+ratatui = "0.30"
+regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde-saphyr = "2.2"
+sha2 = "0.11"
+sysinfo = "0.40"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = "0.7.20"
+toml = "1.2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+unicode-width = "0.2.3"
+uuid = { version = "1.29", features = ["v4", "serde"] }
 walkdir = "2.5"
-which = "7.0"
+which = "8.0"
 
 [dev-dependencies]
-tempfile = "3.15"
+tempfile = "3.27"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1849,23 +1849,23 @@ fn handle_sessions_key(app: &mut TuiApp, key: KeyEvent) {
 }
 
 fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if let Some(ref mut m) = app.input_modal {
-            match key.code {
-                KeyCode::Char('a') => {
-                    m.move_home();
-                    return;
-                }
-                KeyCode::Char('e') => {
-                    m.move_end();
-                    return;
-                }
-                KeyCode::Char('u') => {
-                    m.clear();
-                    return;
-                }
-                _ => {}
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && let Some(ref mut m) = app.input_modal
+    {
+        match key.code {
+            KeyCode::Char('a') => {
+                m.move_home();
+                return;
             }
+            KeyCode::Char('e') => {
+                m.move_end();
+                return;
+            }
+            KeyCode::Char('u') => {
+                m.clear();
+                return;
+            }
+            _ => {}
         }
     }
 

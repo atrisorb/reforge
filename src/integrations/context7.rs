@@ -169,6 +169,14 @@ impl Context7Client {
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
         );
+        headers.insert(
+            "Mcp-Protocol-Version",
+            HeaderValue::from_static(crate::connectors::mcp::MCP_PROTOCOL_VERSION),
+        );
+        headers.insert("Mcp-Method", HeaderValue::from_static("tools/call"));
+        if let Ok(name_val) = HeaderValue::from_str(tool_name) {
+            headers.insert("Mcp-Name", name_val);
+        }
         if let Some(ref key) = self.api_key
             && let Ok(val) = HeaderValue::from_str(key)
         {

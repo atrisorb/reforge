@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
     long_about = None
 )]
 pub struct Cli {
-    /// Override active LLM provider ID (e.g. openai, anthropic, gemini, openrouter, ollama).
+    /// Override active LLM provider ID (e.g. openai, anthropic, gemini, xai, mistral, deepseek, openrouter, ollama).
     #[arg(long, global = true)]
     pub provider: Option<String>,
 
@@ -166,7 +166,7 @@ pub enum Commands {
     },
     /// Query live version-aware Context7 documentation (cached locally for RE & clean-room builds).
     Docs {
-        /// Library/framework name (e.g. 'tokio', 'electron', 'next.js 15').
+        /// Library/framework name (e.g. 'tokio', 'electron', 'next.js 16').
         library: String,
         /// Focused single-concept query.
         concept: String,

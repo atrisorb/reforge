@@ -7,11 +7,15 @@
 use crate::connectors::schema::{McpBridgeConfig, McpTransport};
 use crate::error::{ReforgeError, Result};
 use crate::llm::ToolDefinition;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+/// Latest Model Context Protocol specification revision (MCP 2.0 stateless Streamable HTTP).
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 
 /// Query `tools/list` from an MCP bridge connector (with tight timeout).
 ///
@@ -89,12 +93,23 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
                 .timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|e| ReforgeError::Connector(e.to_string()))?;
-            let mut req = client.post(url).json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params,
-            }));
+            let mut req = client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json, text/event-stream")
+                .header("Mcp-Protocol-Version", MCP_PROTOCOL_VERSION)
+                .header("Mcp-Method", method)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params,
+                }));
+            if method == "tools/call"
+                && let Some(tool_name) = params["name"].as_str()
+            {
+                req = req.header("Mcp-Name", tool_name);
+            }
             for (k, v) in &bridge.headers {
                 req = req.header(k, v);
             }
@@ -102,9 +117,19 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
                 .send()
                 .await
                 .map_err(|e| ReforgeError::Connector(format!("MCP HTTP request failed: {e}")))?;
-            resp.json::<Value>()
+            let status = resp.status();
+            let raw_body = resp
+                .text()
                 .await
-                .map_err(|e| ReforgeError::Connector(format!("MCP invalid JSON response: {e}")))
+                .map_err(|e| ReforgeError::Connector(format!("MCP body read failed: {e}")))?;
+            if !status.is_success() {
+                return Err(ReforgeError::Connector(format!(
+                    "MCP HTTP {status}: {raw_body}"
+                )));
+            }
+            parse_mcp_json_or_sse(&raw_body).ok_or_else(|| {
+                ReforgeError::Connector(format!("MCP invalid JSON/SSE response: {raw_body}"))
+            })
         }
         McpTransport::Stdio => {
             let cmd = bridge.command.as_deref().ok_or_else(|| {
@@ -131,16 +156,20 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
                 .take()
                 .ok_or_else(|| ReforgeError::Connector("failed to open MCP stdout".to_owned()))?;
 
-            // Send initialize + actual request as newline-delimited JSON-RPC.
+            // Send initialize + notifications/initialized + actual request as newline-delimited JSON-RPC.
             let init_msg = json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": { "name": "reforge", "version": env!("CARGO_PKG_VERSION") }
                 }
+            });
+            let initialized_note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
             });
             let req_msg = json!({
                 "jsonrpc": "2.0",
@@ -149,7 +178,7 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
                 "params": params,
             });
             stdin
-                .write_all(format!("{init_msg}\n{req_msg}\n").as_bytes())
+                .write_all(format!("{init_msg}\n{initialized_note}\n{req_msg}\n").as_bytes())
                 .await?;
             stdin.flush().await?;
 
@@ -178,4 +207,25 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
             Ok(result)
         }
     }
+}
+
+/// Parse either a direct JSON-RPC payload or an MCP Streamable HTTP `text/event-stream` response.
+fn parse_mcp_json_or_sse(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let mut last_json = None;
+    for line in trimmed.lines() {
+        if let Some(payload) = line.trim().strip_prefix("data:") {
+            let p = payload.trim();
+            if !p.is_empty()
+                && p != "[DONE]"
+                && let Ok(v) = serde_json::from_str::<Value>(p)
+            {
+                last_json = Some(v);
+            }
+        }
+    }
+    last_json
 }

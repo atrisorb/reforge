@@ -89,7 +89,7 @@ fn mid_session_connector_toggle_and_awareness_manifest() -> reforge::error::Resu
 
     let mut session = Session::new(
         "openai",
-        "gpt-4.1",
+        "gpt-6.2-sol",
         SecurityProfile::ReadOnly,
         BTreeSet::from(["leanrea-core".to_owned()]),
     );
@@ -153,7 +153,7 @@ fn native_triage_detects_flutter_snapshot_and_utf16_strings() -> reforge::error:
 fn deterministic_compaction_preserves_seen_evidence() {
     let mut session = Session::new(
         "anthropic",
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
         SecurityProfile::Assisted,
         BTreeSet::new(),
     );
@@ -260,7 +260,7 @@ fn pipeline_handbook_is_deterministically_generated_and_always_loaded_into_promp
     // Now verify `build_system_prompt` AUTOMATICALLY injects REFORGE_PIPELINE.md (CLAUDE.md style)!
     let session = Session::new(
         "openai",
-        "gpt-4.1",
+        "gpt-6.2-sol",
         SecurityProfile::Assisted,
         BTreeSet::from(["leanrea-core".to_owned()]),
     );
@@ -304,7 +304,7 @@ fn prompt_injection_defense_taint_interlock_and_poisoned_skill_import() -> refor
     // 2. Cryptographic spotlighting + taint interlock downgrades Autonomous + pre-approved patterns to AskUser.
     let mut session = Session::new(
         "anthropic",
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
         SecurityProfile::Autonomous,
         BTreeSet::new(),
     );
@@ -372,7 +372,7 @@ async fn context_hygiene_env_delta_and_capability_aware_tools() -> reforge::erro
     assert_eq!(names, sorted, "tool schemas must be deterministically sorted for prompt cache stability");
 
     // 2. Live EnvironmentFingerprint emits `<reforge_env_delta>` when session state changes without mutating static prompt prefix.
-    let mut session = Session::new("openai", "gpt-4.1", SecurityProfile::Assisted, BTreeSet::new());
+    let mut session = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
     let asm1 = reforge::awareness::build_prompt_assembly(&cfg, &env, &sandbox, &reg, &session);
     let fp1 = reforge::awareness::EnvironmentFingerprint::capture(&env, &session);
     session.security_profile = SecurityProfile::ReadOnly;
@@ -504,7 +504,7 @@ fn git_synergy_diff_handoff_and_markdown_diff_rendering() -> reforge::error::Res
     // Handoff embeds live Git context automatically
     let session = Session::new(
         "anthropic",
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
         SecurityProfile::Assisted,
         BTreeSet::new(),
     );
@@ -518,5 +518,43 @@ fn git_synergy_diff_handoff_and_markdown_diff_rendering() -> reforge::error::Res
     let md = "```diff\ndiff --git a/x.rs b/x.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;\n```";
     let lines = reforge::tui::markdown::render_markdown_lines(md, theme, glyphs);
     assert!(lines.len() >= 6);
+    Ok(())
+}
+
+#[test]
+fn dec_2026_frontier_providers_protocols_and_thought_signature_roundtrip() -> reforge::error::Result<()> {
+    use reforge::config::{ProviderProtocol, ReasoningEffort};
+    use reforge::connectors::mcp::MCP_PROTOCOL_VERSION;
+    use reforge::llm::client::ANTHROPIC_API_VERSION;
+    use reforge::session::ToolCall;
+
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.providers["openai"].protocol, ProviderProtocol::OpenAiResponses);
+    assert_eq!(cfg.providers["openai"].default_model, "gpt-6.2-sol");
+    assert_eq!(cfg.providers["anthropic"].default_model, "claude-sonnet-5-5");
+    assert_eq!(cfg.providers["gemini"].default_model, "gemini-4-neon");
+    assert_eq!(cfg.providers["deepseek"].default_model, "deepseek-v4-pro");
+    assert_eq!(cfg.providers["xai"].default_model, "grok-4.7");
+    assert_eq!(cfg.providers["mistral"].default_model, "mistral-large-latest");
+    assert_eq!(cfg.providers["ollama"].default_model, "qwen3-coder:30b");
+    assert_eq!(ANTHROPIC_API_VERSION, "2026-10-21");
+    assert_eq!(MCP_PROTOCOL_VERSION, "2026-07-28");
+
+    // ReasoningEffort cycles through all 5 tiers including None and XHigh
+    assert_eq!(ReasoningEffort::None.next(), ReasoningEffort::Low);
+    assert_eq!(ReasoningEffort::High.next(), ReasoningEffort::XHigh);
+    assert_eq!(ReasoningEffort::XHigh.next(), ReasoningEffort::None);
+
+    // Gemini 3/4 thought_signature round-trips cleanly via serde JSON
+    let tc = ToolCall {
+        id: "gemini_call_1".to_owned(),
+        name: "re_triage".to_owned(),
+        arguments: serde_json::json!({"path": "app.bin"}),
+        thought_signature: Some("enc_sig_abc123".to_owned()),
+    };
+    let json_str = serde_json::to_string(&tc)?;
+    assert!(json_str.contains("thought_signature"));
+    let back: ToolCall = serde_json::from_str(&json_str)?;
+    assert_eq!(back.thought_signature.as_deref(), Some("enc_sig_abc123"));
     Ok(())
 }

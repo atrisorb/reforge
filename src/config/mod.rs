@@ -219,10 +219,12 @@ impl SecurityProfile {
     }
 }
 
-/// Reasoning effort preference for models that support extended thinking.
+/// Reasoning effort preference for models that support extended/adaptive thinking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    /// Disable deep reasoning for minimum latency / cost.
+    None,
     /// Low latency / minimal reasoning tokens.
     Low,
     /// Balanced reasoning depth.
@@ -230,6 +232,8 @@ pub enum ReasoningEffort {
     Medium,
     /// Deep architectural / complex binary reasoning.
     High,
+    /// Maximum reasoning depth for frontier models (GPT-6 / Claude 5.5 / Gemini 4).
+    XHigh,
 }
 
 impl ReasoningEffort {
@@ -237,19 +241,23 @@ impl ReasoningEffort {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::None => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
-            Self::High => Self::Low,
+            Self::High => Self::XHigh,
+            Self::XHigh => Self::None,
         }
     }
 
-    /// Display label.
+    /// Display & API label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 }
@@ -638,7 +646,7 @@ impl AppConfig {
         }
         self.current_provider()
             .map(|p| p.default_model.clone())
-            .unwrap_or_else(|| "gpt-4.1".to_owned())
+            .unwrap_or_else(|| "gpt-6.2-sol".to_owned())
     }
 
     /// Apply a dot-path key/value assignment (used by `reforge config set`).
@@ -730,6 +738,20 @@ impl AppConfig {
                 self.agent.max_output_tokens = value.parse().map_err(|_| {
                     ReforgeError::Config(format!("invalid u32 for {key}: '{value}'"))
                 })?;
+            }
+            "agent.reasoning_effort" => {
+                self.agent.reasoning_effort = match value.to_ascii_lowercase().as_str() {
+                    "none" | "off" => ReasoningEffort::None,
+                    "low" => ReasoningEffort::Low,
+                    "medium" | "med" => ReasoningEffort::Medium,
+                    "high" => ReasoningEffort::High,
+                    "xhigh" | "extra" | "max" => ReasoningEffort::XHigh,
+                    _ => {
+                        return Err(ReforgeError::Config(format!(
+                            "invalid reasoning_effort '{value}' (expected none|low|medium|high|xhigh)"
+                        )));
+                    }
+                };
             }
             "agent.prompt_caching" => {
                 self.agent.prompt_caching = parse_bool(key, value)?;
@@ -960,23 +982,25 @@ impl ConfigManager {
     }
 }
 
-/// Curated universal provider presets ready out of the box.
+/// Curated universal provider presets ready out of the box (December 2026 frontier lineup).
 #[must_use]
 pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
     let presets = vec![
         ProviderConfig {
             id: "openai".to_owned(),
-            name: "OpenAI".to_owned(),
-            protocol: ProviderProtocol::OpenAiChat,
+            name: "OpenAI (Responses API)".to_owned(),
+            protocol: ProviderProtocol::OpenAiResponses,
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key_env: "OPENAI_API_KEY".to_owned(),
             api_key: None,
-            default_model: "gpt-4.1".to_owned(),
+            default_model: "gpt-6.2-sol".to_owned(),
             models: vec![
-                "gpt-4.1".to_owned(),
-                "gpt-4.1-mini".to_owned(),
-                "o4-mini".to_owned(),
-                "o3".to_owned(),
+                "gpt-6.2-sol".to_owned(),
+                "gpt-6.2-astra".to_owned(),
+                "gpt-6-luna".to_owned(),
+                "gpt-6.1-terra".to_owned(),
+                "gpt-5.4".to_owned(),
+                "gpt-5.4-mini".to_owned(),
             ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
@@ -984,7 +1008,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 128_000,
+            context_window: 1_000_000,
         },
         ProviderConfig {
             id: "anthropic".to_owned(),
@@ -993,11 +1017,12 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "https://api.anthropic.com".to_owned(),
             api_key_env: "ANTHROPIC_API_KEY".to_owned(),
             api_key: None,
-            default_model: "claude-sonnet-4-5".to_owned(),
+            default_model: "claude-sonnet-5-5".to_owned(),
             models: vec![
-                "claude-sonnet-4-5".to_owned(),
-                "claude-opus-4-1".to_owned(),
-                "claude-haiku-4-5".to_owned(),
+                "claude-sonnet-5-5".to_owned(),
+                "claude-opus-5-5".to_owned(),
+                "claude-haiku-5-5".to_owned(),
+                "claude-fable-5-2".to_owned(),
             ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
@@ -1005,7 +1030,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 200_000,
+            context_window: 1_000_000,
         },
         ProviderConfig {
             id: "gemini".to_owned(),
@@ -1014,10 +1039,12 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
             api_key_env: "GEMINI_API_KEY".to_owned(),
             api_key: None,
-            default_model: "gemini-2.5-pro".to_owned(),
+            default_model: "gemini-4-neon".to_owned(),
             models: vec![
-                "gemini-2.5-pro".to_owned(),
-                "gemini-2.5-flash".to_owned(),
+                "gemini-4-neon".to_owned(),
+                "gemini-4-carbon".to_owned(),
+                "gemini-4-hydrogen".to_owned(),
+                "gemini-3.8-flash".to_owned(),
             ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
@@ -1034,15 +1061,16 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "https://openrouter.ai/api/v1".to_owned(),
             api_key_env: "OPENROUTER_API_KEY".to_owned(),
             api_key: None,
-            default_model: "anthropic/claude-sonnet-4.5".to_owned(),
+            default_model: "anthropic/claude-sonnet-5.5".to_owned(),
             models: vec![
-                "anthropic/claude-sonnet-4.5".to_owned(),
-                "openai/gpt-4.1".to_owned(),
-                "google/gemini-2.5-pro".to_owned(),
-                "deepseek/deepseek-r1".to_owned(),
+                "anthropic/claude-sonnet-5.5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "google/gemini-4-neon".to_owned(),
+                "deepseek/deepseek-v4-pro".to_owned(),
+                "x-ai/grok-4.7".to_owned(),
             ],
             extra_headers: BTreeMap::from([
-                ("HTTP-Referer".to_owned(), "https://github.com/reforge-cli/reforge".to_owned()),
+                ("HTTP-Referer".to_owned(), "https://github.com/atrisorb/reforge".to_owned()),
                 ("X-Title".to_owned(), "reforge RE CLI".to_owned()),
             ]),
             timeout_secs: 120,
@@ -1050,24 +1078,67 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 200_000,
+            context_window: 1_000_000,
         },
         ProviderConfig {
             id: "deepseek".to_owned(),
             name: "DeepSeek".to_owned(),
             protocol: ProviderProtocol::OpenAiChat,
-            base_url: "https://api.deepseek.com/v1".to_owned(),
+            base_url: "https://api.deepseek.com".to_owned(),
             api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             api_key: None,
-            default_model: "deepseek-chat".to_owned(),
-            models: vec!["deepseek-chat".to_owned(), "deepseek-reasoner".to_owned()],
+            default_model: "deepseek-v4-pro".to_owned(),
+            models: vec!["deepseek-v4-pro".to_owned(), "deepseek-flash".to_owned()],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
             max_retries: 3,
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 128_000,
+            context_window: 1_000_000,
+        },
+        ProviderConfig {
+            id: "xai".to_owned(),
+            name: "xAI Grok".to_owned(),
+            protocol: ProviderProtocol::OpenAiChat,
+            base_url: "https://api.x.ai/v1".to_owned(),
+            api_key_env: "XAI_API_KEY".to_owned(),
+            api_key: None,
+            default_model: "grok-4.7".to_owned(),
+            models: vec![
+                "grok-4.7".to_owned(),
+                "grok-build-0.1".to_owned(),
+                "grok-4.3".to_owned(),
+            ],
+            extra_headers: BTreeMap::new(),
+            timeout_secs: 120,
+            max_retries: 3,
+            supports_tools: true,
+            supports_streaming: true,
+            supports_prompt_caching: true,
+            context_window: 500_000,
+        },
+        ProviderConfig {
+            id: "mistral".to_owned(),
+            name: "Mistral AI".to_owned(),
+            protocol: ProviderProtocol::OpenAiChat,
+            base_url: "https://api.mistral.ai/v1".to_owned(),
+            api_key_env: "MISTRAL_API_KEY".to_owned(),
+            api_key: None,
+            default_model: "mistral-large-latest".to_owned(),
+            models: vec![
+                "mistral-large-latest".to_owned(),
+                "devstral-latest".to_owned(),
+                "codestral-latest".to_owned(),
+                "mistral-small-latest".to_owned(),
+            ],
+            extra_headers: BTreeMap::new(),
+            timeout_secs: 120,
+            max_retries: 3,
+            supports_tools: true,
+            supports_streaming: true,
+            supports_prompt_caching: false,
+            context_window: 256_000,
         },
         ProviderConfig {
             id: "groq".to_owned(),
@@ -1076,15 +1147,20 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "https://api.groq.com/openai/v1".to_owned(),
             api_key_env: "GROQ_API_KEY".to_owned(),
             api_key: None,
-            default_model: "llama-3.3-70b-versatile".to_owned(),
-            models: vec!["llama-3.3-70b-versatile".to_owned()],
+            default_model: "openai/gpt-oss-120b".to_owned(),
+            models: vec![
+                "openai/gpt-oss-120b".to_owned(),
+                "openai/gpt-oss-20b".to_owned(),
+                "llama-3.3-70b-versatile".to_owned(),
+                "llama-3.1-8b-instant".to_owned(),
+            ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 90,
             max_retries: 3,
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: false,
-            context_window: 128_000,
+            context_window: 131_072,
         },
         ProviderConfig {
             id: "ollama".to_owned(),
@@ -1093,11 +1169,12 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "http://127.0.0.1:11434".to_owned(),
             api_key_env: String::new(),
             api_key: None,
-            default_model: "qwen2.5-coder:14b".to_owned(),
+            default_model: "qwen3-coder:30b".to_owned(),
             models: vec![
-                "qwen2.5-coder:14b".to_owned(),
+                "qwen3-coder:30b".to_owned(),
+                "qwen3.5:9b".to_owned(),
+                "devstral:24b".to_owned(),
                 "deepseek-r1:14b".to_owned(),
-                "llama3.1:8b".to_owned(),
             ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 300,
@@ -1105,7 +1182,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: false,
-            context_window: 64_000,
+            context_window: 128_000,
         },
         ProviderConfig {
             id: "lmstudio".to_owned(),
@@ -1122,7 +1199,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: false,
-            context_window: 64_000,
+            context_window: 128_000,
         },
         ProviderConfig {
             id: "tokencraft".to_owned(),
@@ -1131,11 +1208,11 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "http://127.0.0.1:4000/v1".to_owned(),
             api_key_env: "TOKENCRAFT_API_KEY".to_owned(),
             api_key: None,
-            default_model: "anthropic/claude-sonnet-4-5".to_owned(),
+            default_model: "anthropic/claude-sonnet-5-5".to_owned(),
             models: vec![
-                "anthropic/claude-sonnet-4-5".to_owned(),
-                "openai/gpt-4.1".to_owned(),
-                "google/gemini-2.5-pro".to_owned(),
+                "anthropic/claude-sonnet-5-5".to_owned(),
+                "openai/gpt-6.2-sol".to_owned(),
+                "google/gemini-4-neon".to_owned(),
             ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
@@ -1143,7 +1220,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 200_000,
+            context_window: 1_000_000,
         },
         ProviderConfig {
             id: "custom-openai".to_owned(),
@@ -1160,7 +1237,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: false,
-            context_window: 128_000,
+            context_window: 256_000,
         },
         ProviderConfig {
             id: "custom-anthropic".to_owned(),
@@ -1169,15 +1246,18 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             base_url: "http://127.0.0.1:8080".to_owned(),
             api_key_env: "CUSTOM_ANTHROPIC_API_KEY".to_owned(),
             api_key: None,
-            default_model: "claude-sonnet-4-5".to_owned(),
-            models: vec!["claude-sonnet-4-5".to_owned()],
+            default_model: "claude-sonnet-5-5".to_owned(),
+            models: vec![
+                "claude-sonnet-5-5".to_owned(),
+                "claude-opus-5-5".to_owned(),
+            ],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
             max_retries: 2,
             supports_tools: true,
             supports_streaming: true,
             supports_prompt_caching: true,
-            context_window: 200_000,
+            context_window: 1_000_000,
         },
     ];
 
@@ -1255,7 +1335,7 @@ fn default_max_retries() -> u32 {
     3
 }
 fn default_context_window() -> usize {
-    128_000
+    256_000
 }
 fn default_true() -> bool {
     true
@@ -1276,7 +1356,7 @@ fn default_temperature() -> f32 {
     0.2
 }
 fn default_max_output_tokens() -> u32 {
-    8_192
+    16_384
 }
 fn default_min_string_len() -> usize {
     6

@@ -1,7 +1,7 @@
 //! Streaming multi-protocol HTTP client with retries, cancellation,
 //! prompt caching, tool-call normalization, and live model discovery.
 
-use crate::config::{ProviderConfig, ProviderProtocol};
+use crate::config::{ProviderConfig, ProviderProtocol, ReasoningEffort};
 use crate::error::{ReforgeError, Result};
 use crate::llm::types::{LlmRequest, LlmResponse, StreamEvent, ToolDefinition};
 use crate::session::{ChatMessage, MessageRole, TokenUsage, ToolCall};
@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
+
+/// Latest Anthropic Messages API version (October 2026 — Adaptive Thinking & Bearer auth).
+pub const ANTHROPIC_API_VERSION: &str = "2026-10-21";
 
 /// Universal async LLM client.
 #[derive(Debug, Clone)]
@@ -211,16 +214,31 @@ impl LlmClient {
             ProviderProtocol::Anthropic => {
                 let mut headers = build_extra_headers(provider)?;
                 if let Some(key) = provider.resolve_api_key() {
+                    if base.contains("api.anthropic.com") {
+                        headers.insert(
+                            AUTHORIZATION,
+                            HeaderValue::from_str(&format!("Bearer {key}"))
+                                .map_err(|e| llm_err(provider, e.to_string()))?,
+                        );
+                    } else {
+                        headers.insert(
+                            HeaderName::from_static("x-api-key"),
+                            HeaderValue::from_str(&key)
+                                .map_err(|e| llm_err(provider, e.to_string()))?,
+                        );
+                        headers.insert(
+                            AUTHORIZATION,
+                            HeaderValue::from_str(&format!("Bearer {key}"))
+                                .map_err(|e| llm_err(provider, e.to_string()))?,
+                        );
+                    }
+                }
+                if !headers.contains_key("anthropic-version") {
                     headers.insert(
-                        HeaderName::from_static("x-api-key"),
-                        HeaderValue::from_str(&key)
-                            .map_err(|e| llm_err(provider, e.to_string()))?,
+                        HeaderName::from_static("anthropic-version"),
+                        HeaderValue::from_static(ANTHROPIC_API_VERSION),
                     );
                 }
-                headers.insert(
-                    HeaderName::from_static("anthropic-version"),
-                    HeaderValue::from_static("2023-06-01"),
-                );
                 let url = if base.ends_with("/v1") {
                     format!("{base}/models")
                 } else {
@@ -258,10 +276,16 @@ impl LlmClient {
                         format!("missing API key ({})", provider.api_key_env),
                     ));
                 };
-                let url = format!("{base}/models?key={key}");
+                let mut headers = build_extra_headers(provider)?;
+                headers.insert(
+                    HeaderName::from_static("x-goog-api-key"),
+                    HeaderValue::from_str(&key).map_err(|e| llm_err(provider, e.to_string()))?,
+                );
+                let url = format!("{base}/models");
                 let resp = self
                     .http
                     .get(&url)
+                    .headers(headers)
                     .timeout(timeout)
                     .send()
                     .await
@@ -342,13 +366,23 @@ impl LlmClient {
             msgs.push(openai_chat_message(m));
         }
 
+        let is_oai_reasoning = is_openai_reasoning_model(base, &req.model);
         let mut body = json!({
             "model": req.model,
             "messages": msgs,
-            "temperature": req.temperature,
-            "max_tokens": req.max_tokens,
             "stream": provider.supports_streaming,
         });
+
+        if is_oai_reasoning {
+            body["max_completion_tokens"] = json!(req.max_tokens);
+            body["reasoning_effort"] = json!(req.reasoning_effort.label());
+            if req.reasoning_effort == ReasoningEffort::None {
+                body["temperature"] = json!(req.temperature);
+            }
+        } else {
+            body["max_tokens"] = json!(req.max_tokens);
+            body["temperature"] = json!(req.temperature);
+        }
 
         if provider.supports_streaming {
             body["stream_options"] = json!({ "include_usage": true });
@@ -499,6 +533,7 @@ impl LlmClient {
                     },
                     name,
                     arguments,
+                    thought_signature: None,
                 }
             })
             .collect();
@@ -577,6 +612,16 @@ impl LlmClient {
             "stream": true,
         });
 
+        if req.reasoning_effort == ReasoningEffort::None {
+            body["reasoning"] = json!({ "effort": "none" });
+            body["temperature"] = json!(req.temperature);
+        } else {
+            body["reasoning"] = json!({
+                "effort": req.reasoning_effort.label(),
+                "summary": "auto",
+            });
+        }
+
         if provider.supports_tools && !req.tools.is_empty() {
             body["tools"] = Value::Array(
                 req.tools
@@ -618,6 +663,7 @@ impl LlmClient {
         }
 
         let mut content = String::new();
+        let mut thinking = String::new();
         let mut tool_calls = Vec::new();
         let mut usage = TokenUsage {
             turns: 1,
@@ -653,6 +699,16 @@ impl LlmClient {
                             content.push_str(delta);
                             if let Some(sender) = tx {
                                 let _ = sender.send(StreamEvent::TextDelta(delta.to_owned()));
+                            }
+                        }
+                    }
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                        if let Some(delta) = val["delta"].as_str()
+                            && !delta.is_empty()
+                        {
+                            thinking.push_str(delta);
+                            if let Some(sender) = tx {
+                                let _ = sender.send(StreamEvent::ThinkingDelta(delta.to_owned()));
                             }
                         }
                     }
@@ -697,13 +753,14 @@ impl LlmClient {
                     id: call_id,
                     name,
                     arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
+                    thought_signature: None,
                 });
             }
         }
 
         Ok(LlmResponse {
             content,
-            thinking: None,
+            thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls,
             usage,
             finish_reason: Some("completed".to_owned()),
@@ -729,15 +786,35 @@ impl LlmClient {
 
         let mut headers = build_extra_headers(provider)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            HeaderName::from_static("anthropic-version"),
-            HeaderValue::from_static("2023-06-01"),
-        );
+        let api_version = headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                headers.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static(ANTHROPIC_API_VERSION),
+                );
+                ANTHROPIC_API_VERSION.to_owned()
+            });
         if let Some(key) = provider.resolve_api_key() {
-            headers.insert(
-                HeaderName::from_static("x-api-key"),
-                HeaderValue::from_str(&key).map_err(|e| llm_err(provider, e.to_string()))?,
-            );
+            if base.contains("api.anthropic.com") {
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {key}"))
+                        .map_err(|e| llm_err(provider, e.to_string()))?,
+                );
+            } else {
+                headers.insert(
+                    HeaderName::from_static("x-api-key"),
+                    HeaderValue::from_str(&key).map_err(|e| llm_err(provider, e.to_string()))?,
+                );
+                headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {key}"))
+                        .map_err(|e| llm_err(provider, e.to_string()))?,
+                );
+            }
         } else if !is_local_url(base) {
             return Err(llm_err(
                 provider,
@@ -777,11 +854,22 @@ impl LlmClient {
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
             "system": system_blocks,
             "messages": messages,
             "stream": true,
         });
+
+        // Anthropic API `2026-10-21` removed sampling parameters (`temperature`, `top_p`, `top_k`).
+        // Only send `temperature` if user explicitly pinned legacy `2023-06-01` AND reasoning is off.
+        if api_version == "2023-06-01" && req.reasoning_effort == ReasoningEffort::None {
+            body["temperature"] = json!(req.temperature);
+        }
+
+        // Wire Adaptive Thinking + Effort Controls (Claude 5.5 / Messages API 2026-10-21).
+        if req.reasoning_effort != ReasoningEffort::None {
+            body["thinking"] = json!({ "type": "adaptive" });
+            body["output_config"] = json!({ "effort": req.reasoning_effort.label() });
+        }
 
         if provider.supports_tools && !req.tools.is_empty() {
             let mut tools_json: Vec<Value> = req
@@ -925,6 +1013,7 @@ impl LlmClient {
                 id,
                 name,
                 arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
+                thought_signature: None,
             })
             .collect();
 
@@ -954,19 +1043,34 @@ impl LlmClient {
             ));
         };
         let base = provider.base_url.trim_end_matches('/');
-        let url = format!(
-            "{base}/models/{}:streamGenerateContent?alt=sse&key={key}",
-            req.model
-        );
+        let url = format!("{base}/models/{}:streamGenerateContent?alt=sse", req.model);
         let mut headers = build_extra_headers(provider)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderValue::from_str(&key).map_err(|e| llm_err(provider, e.to_string()))?,
+        );
+
+        let mut gen_cfg = json!({
+            "temperature": req.temperature,
+            "maxOutputTokens": req.max_tokens,
+        });
+        if req.reasoning_effort != ReasoningEffort::None {
+            let level = match req.reasoning_effort {
+                ReasoningEffort::Low => "low",
+                ReasoningEffort::Medium => "medium",
+                ReasoningEffort::High | ReasoningEffort::XHigh => "high",
+                ReasoningEffort::None => unreachable!(),
+            };
+            gen_cfg["thinkingConfig"] = json!({
+                "thinkingLevel": level,
+                "includeThoughts": true,
+            });
+        }
 
         let mut body = json!({
             "contents": build_gemini_contents(&req.messages),
-            "generationConfig": {
-                "temperature": req.temperature,
-                "maxOutputTokens": req.max_tokens,
-            }
+            "generationConfig": gen_cfg,
         });
         if !req.system_prompt.is_empty() {
             body["systemInstruction"] = json!({
@@ -1000,6 +1104,7 @@ impl LlmClient {
         }
 
         let mut content = String::new();
+        let mut thinking = String::new();
         let mut tool_calls = Vec::new();
         let mut usage = TokenUsage {
             turns: 1,
@@ -1033,9 +1138,11 @@ impl LlmClient {
                 };
                 if let Some(u) = val.get("usageMetadata") {
                     usage.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
-                    usage.output_tokens = u["candidatesTokenCount"]
-                        .as_u64()
-                        .unwrap_or(usage.output_tokens);
+                    let cand_toks = u["candidatesTokenCount"].as_u64().unwrap_or(0);
+                    let thought_toks = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
+                    if cand_toks > 0 || thought_toks > 0 {
+                        usage.output_tokens = cand_toks.saturating_add(thought_toks);
+                    }
                     usage.cache_read_tokens = u["cachedContentTokenCount"]
                         .as_u64()
                         .unwrap_or(usage.cache_read_tokens);
@@ -1049,16 +1156,31 @@ impl LlmClient {
                     }
                     if let Some(parts) = cand["content"]["parts"].as_array() {
                         for part in parts {
-                            if let Some(txt) = part["text"].as_str() {
-                                content.push_str(txt);
-                                if let Some(sender) = tx {
-                                    let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                            let is_thought = part["thought"].as_bool() == Some(true);
+                            if let Some(txt) = part["text"].as_str()
+                                && !txt.is_empty()
+                            {
+                                if is_thought {
+                                    thinking.push_str(txt);
+                                    if let Some(sender) = tx {
+                                        let _ = sender
+                                            .send(StreamEvent::ThinkingDelta(txt.to_owned()));
+                                    }
+                                } else {
+                                    content.push_str(txt);
+                                    if let Some(sender) = tx {
+                                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                                    }
                                 }
                             }
                             if let Some(fc) = part.get("functionCall")
                                 && let Some(name) = fc["name"].as_str()
                             {
                                 call_counter += 1;
+                                let thought_sig = part["thoughtSignature"]
+                                    .as_str()
+                                    .or_else(|| part["thought_signature"].as_str())
+                                    .map(ToOwned::to_owned);
                                 tool_calls.push(ToolCall {
                                     id: format!("gemini_call_{call_counter}"),
                                     name: name.to_owned(),
@@ -1066,6 +1188,7 @@ impl LlmClient {
                                         .get("args")
                                         .cloned()
                                         .unwrap_or_else(|| json!({})),
+                                    thought_signature: thought_sig,
                                 });
                             }
                         }
@@ -1076,7 +1199,7 @@ impl LlmClient {
 
         Ok(LlmResponse {
             content,
-            thinking: None,
+            thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls,
             usage,
             finish_reason,
@@ -1115,6 +1238,14 @@ impl LlmClient {
                 "num_predict": req.max_tokens,
             }
         });
+        let model_lower = req.model.to_ascii_lowercase();
+        if model_lower.contains("qwen3")
+            || model_lower.contains("deepseek-r1")
+            || model_lower.contains("gpt-oss")
+            || model_lower.contains("qwq")
+        {
+            body["think"] = json!(req.reasoning_effort != ReasoningEffort::None);
+        }
         if provider.supports_tools && !req.tools.is_empty() {
             body["tools"] = Value::Array(req.tools.iter().map(openai_tool_schema).collect());
         }
@@ -1136,6 +1267,7 @@ impl LlmClient {
         }
 
         let mut content = String::new();
+        let mut thinking = String::new();
         let mut tool_calls = Vec::new();
         let mut usage = TokenUsage {
             turns: 1,
@@ -1165,6 +1297,14 @@ impl LlmClient {
                 let Ok(val) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if let Some(th) = val["message"]["thinking"].as_str()
+                    && !th.is_empty()
+                {
+                    thinking.push_str(th);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
+                    }
+                }
                 if let Some(txt) = val["message"]["content"].as_str()
                     && !txt.is_empty()
                 {
@@ -1184,6 +1324,7 @@ impl LlmClient {
                                     .get("arguments")
                                     .cloned()
                                     .unwrap_or_else(|| json!({})),
+                                thought_signature: None,
                             });
                         }
                     }
@@ -1200,7 +1341,7 @@ impl LlmClient {
 
         Ok(LlmResponse {
             content,
-            thinking: None,
+            thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls,
             usage,
             finish_reason: Some("stop".to_owned()),
@@ -1290,6 +1431,7 @@ fn parse_openai_non_streaming(
                     id,
                     name,
                     arguments,
+                    thought_signature: None,
                 });
             }
         }
@@ -1393,12 +1535,16 @@ fn build_gemini_contents(messages: &[ChatMessage]) -> Vec<Value> {
                     parts.push(json!({ "text": m.content }));
                 }
                 for tc in &m.tool_calls {
-                    parts.push(json!({
+                    let mut part = json!({
                         "functionCall": {
                             "name": tc.name,
                             "args": tc.arguments,
                         }
-                    }));
+                    });
+                    if let Some(ref sig) = tc.thought_signature {
+                        part["thoughtSignature"] = Value::String(sig.clone());
+                    }
+                    parts.push(part);
                 }
                 out.push(json!({ "role": "model", "parts": parts }));
             }
@@ -1428,6 +1574,18 @@ fn build_extra_headers(provider: &ProviderConfig) -> Result<HeaderMap> {
         headers.insert(name, val);
     }
     Ok(headers)
+}
+
+fn is_openai_reasoning_model(base_url: &str, model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    base_url.contains("api.openai.com")
+        || m.starts_with("gpt-6")
+        || m.starts_with("gpt-5")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("o1")
+        || m.contains("/gpt-6")
+        || m.contains("/gpt-5")
 }
 
 fn is_local_url(url: &str) -> bool {

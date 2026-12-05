@@ -544,7 +544,7 @@ mod tests {
             ConnectorRegistry::load(&cfg_mgr, false, crate::config::DedupStrategy::MergeOrSkip);
         let mut session = Session::new(
             "anthropic",
-            "claude-sonnet-4-20250514",
+            "claude-sonnet-5-5",
             SecurityProfile::Assisted,
             BTreeSet::from(["leanrea-core".to_owned()]),
         );

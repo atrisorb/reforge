@@ -73,20 +73,46 @@ pub struct ContextBudgetReport {
 #[must_use]
 pub fn resolve_effective_context_window(model: &str, provider_window: usize) -> (usize, usize) {
     let m = model.to_ascii_lowercase();
-    let inferred = if m.contains("gemini-2.5") || m.contains("gemini-2.0") || m.contains("gemini-1.5") {
+    let inferred = if m.contains("gemini-4")
+        || m.contains("gemini-3")
+        || m.contains("gemini-2.5")
+        || m.contains("gemini-2.0")
+        || m.contains("gpt-6")
+        || m.contains("gpt-5.4")
+        || m.contains("gpt-5.5")
+        || m.contains("claude-opus-5")
+        || m.contains("claude-sonnet-5")
+        || m.contains("claude-haiku-5")
+        || m.contains("claude-fable-5")
+        || m.contains("deepseek-v4")
+        || m.contains("deepseek-flash")
+        || m.contains("grok-4.3")
+        || m.contains("mistral-large")
+    {
         1_000_000
-    } else if m.contains("gpt-4.1") || m.contains("gpt-5") {
+    } else if m.contains("grok-4.7") || m.contains("grok-4.6") || m.contains("grok-4.5") {
+        500_000
+    } else if m.contains("gpt-5") || m.contains("gpt-4.1") {
         400_000
+    } else if m.contains("grok-build")
+        || m.contains("grok-code")
+        || m.contains("devstral")
+        || m.contains("codestral")
+    {
+        256_000
     } else if m.contains("claude") {
         200_000
-    } else if m.contains("deepseek") {
-        64_000
-    } else if m.contains("o1") || m.contains("o3") || m.contains("o4") || m.contains("gpt-4o") {
+    } else if m.contains("deepseek")
+        || m.contains("o1")
+        || m.contains("o3")
+        || m.contains("o4")
+        || m.contains("gpt-4o")
+    {
         128_000
     } else {
         provider_window
     };
-    let hard_window = if provider_window > 0 && provider_window != 128_000 {
+    let hard_window = if provider_window > 0 && provider_window != 128_000 && provider_window != 256_000 {
         // Respect explicit custom provider override (e.g. Ollama num_ctx or custom vLLM).
         provider_window
     } else {
@@ -115,11 +141,12 @@ pub fn evaluate_context_budget(
     let (_hard_window, context_window) =
         resolve_effective_context_window(&session.model, provider_window);
 
-    // High reasoning effort burns larger output/thinking budgets -> tighten pre-compact threshold by ~20%.
+    // High/XHigh reasoning effort burns larger output/thinking budgets -> tighten pre-compact threshold.
     let base_pct = cfg.agent.auto_compact_threshold_pct.clamp(35, 95);
     let effective_threshold_pct = match cfg.agent.reasoning_effort {
+        ReasoningEffort::XHigh => base_pct.saturating_sub(25).max(35),
         ReasoningEffort::High => base_pct.saturating_sub(15).max(35),
-        ReasoningEffort::Medium | ReasoningEffort::Low => base_pct,
+        ReasoningEffort::Medium | ReasoningEffort::Low | ReasoningEffort::None => base_pct,
     };
     let advisory_pct = effective_threshold_pct.saturating_sub(15).max(25);
 
@@ -847,7 +874,7 @@ mod tests {
     fn observation_masking_prunes_old_tool_outputs_preserving_recent() {
         let dir = tempdir().expect("tempdir");
         let sandbox = SandboxManager::new(Some(dir.path()));
-        let mut sess = Session::new("openai", "gpt-4.1", SecurityProfile::Assisted, BTreeSet::new());
+        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
 
         for i in 0..5 {
             sess.push_message(ChatMessage::assistant(
@@ -857,6 +884,7 @@ mod tests {
                     id: format!("c{i}"),
                     name: "re_strings".to_owned(),
                     arguments: json!({"path": "app.bin"}),
+                    thought_signature: None,
                 }],
             ));
             let bulky = format!("Format [SEEN]: PE64\n{}\n", "A".repeat(1200));
@@ -875,7 +903,7 @@ mod tests {
 
     #[test]
     fn structured_compaction_preserves_negative_constraints_and_tool_boundaries() {
-        let mut sess = Session::new("openai", "gpt-4.1", SecurityProfile::Assisted, BTreeSet::new());
+        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
         sess.push_message(ChatMessage::user(
             "Analyze target.bin.\nDO NOT touch craft-anything or modify original binary.",
         ));
@@ -886,6 +914,7 @@ mod tests {
                 id: "t1".to_owned(),
                 name: "re_triage".to_owned(),
                 arguments: json!({"path": "target.bin"}),
+                thought_signature: None,
             }],
         ));
         sess.push_message(ChatMessage::tool_result("t1", "re_triage", "Format [SEEN]: PE64"));
@@ -933,15 +962,28 @@ mod tests {
 
     #[test]
     fn model_context_window_pre_clamp_and_pinned_focus_compaction() {
-        let (hard, ceiling) = resolve_effective_context_window("gemini-2.5-pro", 128_000);
+        let (hard, ceiling) = resolve_effective_context_window("gemini-4-neon", 128_000);
         assert_eq!(hard, 1_000_000);
         assert_eq!(ceiling, 240_000);
 
-        let (ds_hard, ds_ceil) = resolve_effective_context_window("deepseek-chat", 64_000);
-        assert_eq!(ds_hard, 64_000);
-        assert_eq!(ds_ceil, 64_000);
+        let (c_hard, c_ceil) = resolve_effective_context_window("claude-sonnet-5-5", 128_000);
+        assert_eq!(c_hard, 1_000_000);
+        assert_eq!(c_ceil, 240_000);
 
-        let mut sess = Session::new("openai", "gpt-4.1", SecurityProfile::Assisted, BTreeSet::new());
+        let (ds_hard, ds_ceil) = resolve_effective_context_window("deepseek-v4-pro", 128_000);
+        assert_eq!(ds_hard, 1_000_000);
+        assert_eq!(ds_ceil, 240_000);
+
+        let (local_hard, local_ceil) = resolve_effective_context_window("local-model", 64_000);
+        assert_eq!(local_hard, 64_000);
+        assert_eq!(local_ceil, 64_000);
+
+        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
+        let mut cfg = AppConfig::default();
+        cfg.agent.reasoning_effort = ReasoningEffort::XHigh;
+        let rep = evaluate_context_budget(&sess, &cfg, 4000, 1000);
+        assert_eq!(rep.effective_threshold_pct, 50);
+
         sess.pinned_constraints
             .push("Never touch craft-anything or emit unsafe Rust.".to_owned());
         for i in 0..4 {

@@ -456,34 +456,42 @@ fn parse_skill_markdown(path: &Path, scope: ConnectorScope) -> Result<Connector>
     let mut version = "1.0.0".to_owned();
     let mut tags = vec!["skill".to_owned(), "converted".to_owned()];
 
+    #[derive(serde::Deserialize, Default)]
+    struct SkillFrontmatterMeta {
+        version: Option<String>,
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    struct SkillFrontmatter {
+        name: Option<String>,
+        description: Option<String>,
+        version: Option<String>,
+        metadata: Option<SkillFrontmatterMeta>,
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+
     if let Some(fm_str) = frontmatter
-        && let Ok(yaml_val) = serde_yaml::from_str::<serde_yaml::Value>(fm_str)
+        && let Ok(fm) = serde_saphyr::from_str::<SkillFrontmatter>(fm_str)
     {
-        if let Some(n) = yaml_val.get("name").and_then(serde_yaml::Value::as_str)
+        if let Some(n) = fm.name
             && !n.trim().is_empty()
         {
             name = n.trim().to_owned();
         }
-        if let Some(d) = yaml_val
-            .get("description")
-            .and_then(serde_yaml::Value::as_str)
+        if let Some(d) = fm.description
             && !d.trim().is_empty()
         {
             description = d.trim().to_owned();
         }
-        if let Some(v) = yaml_val
-            .get("metadata")
-            .and_then(|m| m.get("version"))
-            .and_then(serde_yaml::Value::as_str)
-            .or_else(|| yaml_val.get("version").and_then(serde_yaml::Value::as_str))
+        if let Some(v) = fm.metadata.and_then(|m| m.version).or(fm.version)
+            && !v.trim().is_empty()
         {
             version = v.trim().to_owned();
         }
-        if let Some(seq) = yaml_val.get("tags").and_then(serde_yaml::Value::as_sequence) {
-            for item in seq {
-                if let Some(s) = item.as_str() {
-                    tags.push(s.to_owned());
-                }
+        for item in fm.tags {
+            if !item.trim().is_empty() {
+                tags.push(item);
             }
         }
     }

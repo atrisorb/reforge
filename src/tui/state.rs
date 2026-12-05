@@ -844,7 +844,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/profile [mode]", "Switch security profile (read-only | assisted | autonomous)"),
     ("/theme [id]", "Cycle or select visual/accessibility theme (incl. forge-ember, tokyo-night)"),
     ("/logo", "Display the pixel-perfect REFORGE brand emblem & palette telemetry"),
-    ("/provider <id>", "Switch active LLM provider (incl. tokencraft, openai, anthropic, gemini, ollama)"),
+    ("/provider <id>", "Switch active LLM provider (openai, anthropic, gemini, xai, mistral, deepseek, tokencraft, ollama)"),
     ("/model <name>", "Switch active model"),
     ("/compact [focus]", "Condense earlier messages preserving [SEEN] evidence & negative constraints"),
     ("/pin <rule|list|clear>", "Pin a mandatory rule/constraint that survives every /compact & /handoff"),

@@ -34,6 +34,9 @@ pub struct ToolCall {
     pub name: String,
     /// JSON arguments object.
     pub arguments: serde_json::Value,
+    /// Optional encrypted reasoning signature required by Gemini 3/4 multi-turn tool calling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Single conversation message.
@@ -487,7 +490,7 @@ mod tests {
         let store = SessionStore::new(dir.path().to_path_buf());
         let mut sess = Session::new(
             "openai",
-            "gpt-4.1",
+            "gpt-6.2-sol",
             SecurityProfile::Assisted,
             BTreeSet::from(["leanrea-core".to_owned()]),
         );

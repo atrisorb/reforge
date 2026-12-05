@@ -18,7 +18,7 @@ use crate::tui::state::{
     char_to_byte_idx,
 };
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Direction, HorizontalAlignment, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -608,7 +608,7 @@ fn render_welcome_hero(
             .split(inner);
 
         let logo_card = Paragraph::new(logo_lines)
-            .alignment(Alignment::Center)
+            .alignment(HorizontalAlignment::Center)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
@@ -619,7 +619,7 @@ fn render_welcome_hero(
                             format!(" v{version} · Universal Reverse Engineering Agent "),
                             theme.muted_style(),
                         ))
-                        .alignment(Alignment::Center),
+                        .alignment(HorizontalAlignment::Center),
                     ),
             );
         frame.render_widget(logo_card, vert[0]);
@@ -897,7 +897,7 @@ fn render_chat_transcript(
                     .fg(theme.warning)
                     .add_modifier(Modifier::BOLD),
             ))
-            .alignment(Alignment::Right),
+            .alignment(HorizontalAlignment::Right),
         );
     }
 
@@ -2535,7 +2535,7 @@ fn render_logo_overlay(
     )));
 
     let card = Paragraph::new(lines)
-        .alignment(Alignment::Center)
+        .alignment(HorizontalAlignment::Center)
         .wrap(Wrap { trim: false })
         .block(
             Block::default()

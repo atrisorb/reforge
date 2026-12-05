@@ -413,7 +413,7 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "library": { "type": "string", "description": "Library/framework name (optionally version-tagged, e.g. 'tokio', 'electron', 'next.js 15')" },
+                    "library": { "type": "string", "description": "Library/framework name (optionally version-tagged, e.g. 'tokio', 'electron', 'next.js 16')" },
                     "concept": { "type": "string", "description": "Single focused concept or API question" }
                 },
                 "required": ["library", "concept"]

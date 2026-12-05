@@ -52,10 +52,11 @@ impl StorageSnapshot {
     /// Perform a fresh live OS query of all mounted disks and available space.
     #[must_use]
     pub fn scan_live() -> Self {
-        let disks = Disks::new_with_refreshed_list();
+        let Ok(disks) = Disks::new_with_refreshed_list() else {
+            return Self::default();
+        };
         let mut volumes: Vec<DiskVolume> = disks
-            .list()
-            .iter()
+            .into_iter()
             .filter(|d| d.total_space() > 0)
             .map(|d| {
                 let mount = d.mount_point().to_path_buf();

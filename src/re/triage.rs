@@ -878,15 +878,15 @@ fn detect_ecosystem_markers(bytes: &[u8]) -> Vec<String> {
     let mut markers = Vec::new();
 
     // Flutter AOT snapshot magic `f5 f5 dc dc` -> 32 hex chars at +20
-    if let Some(pos) = find_subslice(bytes, &[0xf5, 0xf5, 0xdc, 0xdc]) {
-        if pos + 52 <= bytes.len() {
-            let hash_slice = &bytes[pos + 20..pos + 52];
-            if hash_slice.iter().all(u8::is_ascii_hexdigit) {
-                let hash = String::from_utf8_lossy(hash_slice);
-                markers.push(format!("Flutter Dart AOT Snapshot hash={hash} @ 0x{pos:x}"));
-            } else {
-                markers.push(format!("Flutter Dart AOT magic @ 0x{pos:x}"));
-            }
+    if let Some(pos) = find_subslice(bytes, &[0xf5, 0xf5, 0xdc, 0xdc])
+        && pos + 52 <= bytes.len()
+    {
+        let hash_slice = &bytes[pos + 20..pos + 52];
+        if hash_slice.iter().all(u8::is_ascii_hexdigit) {
+            let hash = String::from_utf8_lossy(hash_slice);
+            markers.push(format!("Flutter Dart AOT Snapshot hash={hash} @ 0x{pos:x}"));
+        } else {
+            markers.push(format!("Flutter Dart AOT magic @ 0x{pos:x}"));
         }
     }
 
