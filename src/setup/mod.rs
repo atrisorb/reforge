@@ -36,22 +36,34 @@ pub fn run_interactive_setup(
     let stdin = io::stdin();
     let mut reader = stdin.lock();
 
-    writeln!(
-        stdout,
-        "\n=================================================================="
-    )?;
-    writeln!(
-        stdout,
-        "  REFORGE — Reverse Engineering Environment Setup Wizard"
-    )?;
+    let banner = crate::theme::logo::render_cli_session_banner(
+        env!("CARGO_PKG_VERSION"),
+        "Reverse Engineering Environment Setup Wizard",
+        &[
+            format!("Host: {} ({}) | Shell: {}", probe.os, probe.arch, probe.shell),
+            format!(
+                "Tools Ready: {}/{} | Detected PMs: {}",
+                probe.installed_count(),
+                probe.tools.len(),
+                if probe.package_managers.is_empty() {
+                    "none".to_owned()
+                } else {
+                    probe
+                        .package_managers
+                        .iter()
+                        .map(|p| p.binary())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+        ],
+        cfg.ui.ascii_only,
+    );
+    writeln!(stdout)?;
+    write!(stdout, "{banner}")?;
     writeln!(
         stdout,
         "=================================================================="
-    )?;
-    writeln!(
-        stdout,
-        "  Host: {} ({}) | Shell: {}",
-        probe.os, probe.arch, probe.shell
     )?;
     let pm_list: Vec<&str> = probe.package_managers.iter().map(|p| p.binary()).collect();
     writeln!(

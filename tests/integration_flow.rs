@@ -399,3 +399,27 @@ async fn context_hygiene_env_delta_and_capability_aware_tools() -> reforge::erro
     assert!(handoff.contains("SHA-256: deadbeef00112233"));
     Ok(())
 }
+
+#[test]
+fn committed_logo_assets_match_cli_tui_single_source_byte_for_byte() -> reforge::error::Result<()> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let svg_disk = std::fs::read_to_string(manifest_dir.join("assets/reforge-logo.svg"))?;
+    let png_disk = std::fs::read(manifest_dir.join("assets/reforge-logo.png"))?;
+
+    assert_eq!(
+        svg_disk,
+        reforge::theme::logo::render_logo_svg(16),
+        "assets/reforge-logo.svg must match canonical CLI/TUI logo 100%"
+    );
+    assert_eq!(
+        png_disk,
+        reforge::theme::logo::render_logo_png(16),
+        "assets/reforge-logo.png must match canonical CLI/TUI logo 100%"
+    );
+
+    // Verify all 10 themes resolve cleanly and official Forge Ember + Tokyo Night are present.
+    assert!(reforge::theme::ALL_THEMES.len() >= 10);
+    assert_eq!(reforge::theme::find_theme("forge-ember").id, "forge-ember");
+    assert_eq!(reforge::theme::find_theme("tokyo-night").id, "tokyo-night");
+    Ok(())
+}

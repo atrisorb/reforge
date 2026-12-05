@@ -17,6 +17,7 @@ use crate::re::{
 };
 use crate::session::{ChatMessage, Session};
 use crate::setup::{run_interactive_preflight, run_interactive_setup};
+use crate::theme::logo::{render_cli_session_banner, render_logo_png, render_logo_svg};
 use crate::theme::resolve_theme;
 use crate::tui::run_tui;
 use crate::web::{parse_har_summary, playwright_capture, unpack_sourcemap, web_static_recon};
@@ -43,7 +44,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub model: Option<String>,
 
-    /// Override theme slug (obsidian, catppuccin, nord, solarized, high-contrast-dark, high-contrast-light, colorblind-safe, monochrome).
+    /// Override theme slug (obsidian, forge-ember, tokyo-night, catppuccin, nord, solarized, high-contrast-dark, high-contrast-light, colorblind-safe, monochrome).
     #[arg(long, global = true)]
     pub theme: Option<String>,
 
@@ -174,6 +175,19 @@ pub enum Commands {
     Defense {
         #[command(subcommand)]
         action: DefenseCmd,
+    },
+    /// Render the pixel-perfect REFORGE CLI brand logo or export canonical SVG/PNG assets.
+    #[command(alias = "banner")]
+    Logo {
+        /// Optional destination path to export the canonical pixel-art SVG (`crispEdges`).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+        /// Optional destination path to export the lossless canonical RGBA PNG.
+        #[arg(long)]
+        png: Option<PathBuf>,
+        /// Integer pixel scale factor for SVG/PNG export (default: 16 -> 256x224 px).
+        #[arg(long, default_value_t = 16)]
+        scale: u32,
     },
 }
 
@@ -572,7 +586,40 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 cfg.agent.security_profile,
                 cfg.connectors.default_enabled.clone(),
             );
-            println!("=== REFORGE DOCTOR ===\n");
+            let meta = vec![
+                format!(
+                    "Host: {} ({}) | Shell: {} | RE Tools: {}/{}",
+                    deep_env.os,
+                    deep_env.arch,
+                    deep_env.shell,
+                    deep_env.installed_count(),
+                    deep_env.tools.len()
+                ),
+                format!(
+                    "Model: {}:{} | Profile: {} | Theme: {}",
+                    cfg.active_provider,
+                    cfg.current_model(),
+                    cfg.agent.security_profile.label(),
+                    cfg.ui.theme
+                ),
+                format!(
+                    "Defense: {} | DLP: {} | Prompt Cache: {}",
+                    cfg.agent.prompt_injection_defense.label(),
+                    cfg.agent.secret_redaction.label(),
+                    if cfg.agent.prompt_caching { "ON" } else { "OFF" }
+                ),
+            ];
+            println!();
+            print!(
+                "{}",
+                render_cli_session_banner(
+                    env!("CARGO_PKG_VERSION"),
+                    "Universal Reverse Engineering Agent — Host & Environment Doctor",
+                    &meta,
+                    cfg.ui.ascii_only,
+                )
+            );
+            println!();
             println!(
                 "{}",
                 format_awareness_summary(&cfg, &deep_env, &sandbox, &registry, &sess)
@@ -918,6 +965,55 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
             }
         },
+        Some(Commands::Logo { svg, png, scale }) => {
+            let meta = vec![
+                format!(
+                    "Host: {} ({}) | Shell: {} | RE Tools: {}/{}",
+                    env.os,
+                    env.arch,
+                    env.shell,
+                    env.installed_count(),
+                    env.tools.len()
+                ),
+                format!(
+                    "Active: {}:{} | Profile: {} | Theme: {}",
+                    cfg.active_provider,
+                    cfg.current_model(),
+                    cfg.agent.security_profile.label(),
+                    cfg.ui.theme
+                ),
+                "Parity: 16x14 canonical grid -> 100% pixel & RGB identical across CLI/TUI/SVG/PNG"
+                    .to_owned(),
+            ];
+            println!();
+            print!(
+                "{}",
+                render_cli_session_banner(
+                    env!("CARGO_PKG_VERSION"),
+                    "Universal Cross-Platform Reverse Engineering CLI Agent",
+                    &meta,
+                    cfg.ui.ascii_only,
+                )
+            );
+            if let Some(svg_path) = svg {
+                if let Some(parent) = svg_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&svg_path, render_logo_svg(scale))?;
+                println!("  Exported canonical SVG -> {}", svg_path.display());
+            }
+            if let Some(png_path) = png {
+                if let Some(parent) = png_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&png_path, render_logo_png(scale))?;
+                println!("  Exported canonical PNG -> {}", png_path.display());
+            }
+        }
     }
 
     Ok(())
@@ -946,6 +1042,34 @@ async fn run_headless_ask(
         cfg.agent.security_profile,
         enabled,
     );
+
+    if !json_output && std::io::IsTerminal::is_terminal(&io::stderr()) {
+        let meta = vec![
+            format!(
+                "Session: {}:{} | Profile: {}",
+                cfg.active_provider,
+                cfg.current_model(),
+                cfg.agent.security_profile.label()
+            ),
+            format!(
+                "Host: {} ({}) | Connectors: {} active",
+                env.os,
+                env.arch,
+                session.enabled_connectors.len()
+            ),
+        ];
+        eprintln!();
+        eprint!(
+            "{}",
+            render_cli_session_banner(
+                env!("CARGO_PKG_VERSION"),
+                "CLI Reverse Engineering Session",
+                &meta,
+                cfg.ui.ascii_only,
+            )
+        );
+        eprintln!();
+    }
 
     let full_prompt = if let Some(ref fpath) = file {
         let triage = triage_file(fpath, cfg.re.max_preview_items)?;

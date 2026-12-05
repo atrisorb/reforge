@@ -1,20 +1,34 @@
 //! Accessible, high-contrast-ready `ratatui` renderer for all `reforge` views.
 
 use crate::config::ConfigScope;
-use crate::theme::{GlyphSet, ThemePalette, resolve_theme, select_glyphs};
-use crate::tui::state::{ActiveTab, SLASH_COMMANDS, SettingsCategory, TuiApp};
+use crate::theme::logo::{
+    LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_FORGE_SLATE, PALETTE_ICE_GLINT, PALETTE_INNER_BEVEL,
+    PALETTE_MOLTEN_AMBER, PALETTE_REFORGE_CYAN, PALETTE_STEEL_RIM, PALETTE_WHITE_HOT_GOLD,
+    render_logo_ratatui, render_wordmark_line,
+};
+use crate::theme::{
+    AccessibilityMode, GlyphSet, ThemePalette, format_compact_count, resolve_theme,
+    select_border_type, select_glyphs,
+};
+use crate::tui::markdown::render_markdown_lines;
+use crate::tui::state::{
+    ActiveTab, CommandPalette, SLASH_COMMANDS, SettingsCategory, TuiApp, char_to_byte_idx,
+};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Tabs, Wrap,
+    Block, BorderType, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Table, Tabs, Wrap,
 };
+use unicode_width::UnicodeWidthStr;
 
 /// Render the entire `reforge` TUI frame.
-pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
+pub fn draw(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let theme = resolve_theme(&app.cfg.ui.theme, app.cfg.ui.accessibility_mode);
     let glyphs = select_glyphs(app.cfg.ui.ascii_only, app.cfg.ui.reduced_motion);
+    let border_type = select_border_type(app.cfg.ui.ascii_only);
 
     let root_area = frame.area();
     let mut constraints = vec![Constraint::Length(3)]; // Top bar + Tabs
@@ -31,14 +45,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
         .constraints(constraints)
         .split(root_area);
 
-    render_header(frame, chunks[0], app, theme, glyphs);
+    app.hitboxes.header = chunks[0];
+    app.hitboxes.main_area = chunks[1];
+    app.hitboxes.list_inner = Rect::default();
+
+    render_header(frame, chunks[0], app, theme, glyphs, border_type);
 
     match app.active_tab {
-        ActiveTab::Chat => render_chat_tab(frame, chunks[1], app, theme, glyphs),
-        ActiveTab::Connectors => render_connectors_tab(frame, chunks[1], app, theme, glyphs),
-        ActiveTab::Settings => render_settings_tab(frame, chunks[1], app, theme, glyphs),
-        ActiveTab::Environment => render_environment_tab(frame, chunks[1], app, theme, glyphs),
-        ActiveTab::Sessions => render_sessions_tab(frame, chunks[1], app, theme, glyphs),
+        ActiveTab::Chat => render_chat_tab(frame, chunks[1], app, theme, glyphs, border_type),
+        ActiveTab::Connectors => {
+            render_connectors_tab(frame, chunks[1], app, theme, glyphs, border_type);
+        }
+        ActiveTab::Settings => {
+            render_settings_tab(frame, chunks[1], app, theme, glyphs, border_type);
+        }
+        ActiveTab::Environment => {
+            render_environment_tab(frame, chunks[1], app, theme, glyphs, border_type);
+        }
+        ActiveTab::Sessions => {
+            render_sessions_tab(frame, chunks[1], app, theme, glyphs, border_type);
+        }
     }
 
     let mut next_chunk = 2usize;
@@ -52,14 +78,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
 
     // Overlays / Modals (highest Z-order)
     if app.show_help_overlay {
-        render_help_overlay(frame, root_area, theme);
+        render_help_overlay(frame, root_area, app, theme, border_type);
+    }
+    if app.show_logo_overlay {
+        render_logo_overlay(frame, root_area, app, theme, border_type);
+    }
+    if let Some(ref pal) = app.command_palette {
+        render_command_palette(frame, root_area, app, pal, theme, glyphs, border_type);
     }
     if let Some(ref modal) = app.input_modal {
-        render_input_modal(frame, root_area, modal, theme);
+        render_input_modal(frame, root_area, modal, theme, border_type);
     }
     if let Some(ref approval) = app.pending_approval {
-        render_approval_modal(frame, root_area, approval, theme, glyphs);
+        render_approval_modal(frame, root_area, approval, theme, glyphs, border_type);
     }
+}
+
+fn no_color_active(app: &TuiApp) -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+        || app.cfg.ui.accessibility_mode == AccessibilityMode::ScreenReader
+        || app.cfg.ui.theme.eq_ignore_ascii_case("monochrome")
 }
 
 fn render_header(
@@ -68,6 +106,7 @@ fn render_header(
     app: &TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
     let titles = vec![
         Line::from(" F1 Chat "),
@@ -95,7 +134,7 @@ fn render_header(
         let frame_ch = glyphs.spinner[app.spinner_tick % glyphs.spinner.len()];
         format!(" {frame_ch} WORKING ")
     } else {
-        " READY ".to_owned()
+        format!(" {} READY ", glyphs.ok)
     };
 
     let shield_badge = format!("[SHIELD:{}] ", app.session.taint.badge());
@@ -109,13 +148,23 @@ fn render_header(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(theme.border_active())
         .title(Line::from(vec![
-            Span::styled(" REFORGE ", theme.title()),
+            Span::styled(
+                if app.cfg.ui.ascii_only {
+                    " * REFORGE "
+                } else {
+                    " ◆ REFORGE "
+                },
+                theme.title(),
+            ),
             Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
             Span::styled(
                 format!("{}:{} ", app.session.provider_id, app.session.model),
-                Style::default().fg(theme.secondary),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
             Span::styled(
@@ -132,17 +181,20 @@ fn render_header(
             ),
             Span::styled(
                 busy_badge,
-                Style::default().fg(if app.is_busy {
-                    theme.warning
-                } else {
-                    theme.success
-                }),
+                Style::default()
+                    .fg(if app.is_busy {
+                        theme.warning
+                    } else {
+                        theme.success
+                    })
+                    .add_modifier(Modifier::BOLD),
             ),
         ]));
 
     let tabs = Tabs::new(titles)
         .block(block)
         .select(app.active_tab.index())
+        .divider(Span::styled(glyphs.sep, theme.muted_style()))
         .style(theme.muted_style())
         .highlight_style(
             Style::default()
@@ -156,167 +208,479 @@ fn render_header(
 fn render_chat_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
-    let show_autocomplete = app.input.starts_with('/') && !app.is_busy;
-    let ac_matches: Vec<(&str, &str)> = if show_autocomplete {
-        let prefix = app.input.split_whitespace().next().unwrap_or("/");
-        SLASH_COMMANDS
-            .iter()
-            .copied()
-            .filter(|(cmd, _)| cmd.starts_with(prefix))
-            .take(5)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let ac_matches = app.slash_autocomplete_matches();
     let ac_height = if ac_matches.is_empty() {
         0
     } else {
         (ac_matches.len() as u16) + 2
     };
 
+    // Auto-expand input box up to 6 lines for multiline prompts (Shift/Alt+Enter)
+    let input_line_count = app.input.split('\n').count().clamp(1, 4) as u16;
+    let input_height = input_line_count + 2;
+
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(5),
+            Constraint::Min(8),
             Constraint::Length(ac_height),
-            Constraint::Length(3),
+            Constraint::Length(input_height),
         ])
         .split(area);
 
-    // 1. Transcript lines
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    if app.session.messages.is_empty() && app.streaming_text.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Welcome to REFORGE — Universal Reverse Engineering CLI Agent",
-            theme.title(),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Host: {} ({}) | Shell: {} | RE Tools: {}/{} | Theme: {}",
-                app.env.os,
-                app.env.arch,
-                app.env.shell,
-                app.env.installed_count(),
-                app.env.tools.len(),
-                theme.name
-            ),
-            theme.muted_style(),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("Instant zero-token binary triage: ", theme.text()),
-            Span::styled("/triage <path-to-binary>", Style::default().fg(theme.success)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("Toggle Connectors live mid-session: ", theme.text()),
-            Span::styled("F2 or Ctrl+K", Style::default().fg(theme.secondary)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("Configure providers, keys, themes, scopes in UI: ", theme.text()),
-            Span::styled("F3 or Ctrl+O", Style::default().fg(theme.secondary)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("Import any Skill / MCP JSON / Plugin deterministically: ", theme.text()),
-            Span::styled("/import <path>", Style::default().fg(theme.warning)),
-        ]));
+    let is_empty_welcome = app.session.messages.is_empty()
+        && app.streaming_text.is_empty()
+        && app.live_tools.is_empty();
+
+    if is_empty_welcome {
+        render_welcome_hero(frame, layout[0], app, theme, glyphs, border_type);
+        app.chat_max_scroll = 0;
     } else {
-        for msg in &app.session.messages {
-            let ts = if app.cfg.ui.show_timestamps {
-                format!(" [{}]", msg.timestamp.format("%H:%M:%S"))
-            } else {
-                String::new()
-            };
-            match msg.role {
-                crate::session::MessageRole::User => {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} YOU{ts}", glyphs.prompt),
+        render_chat_transcript(frame, layout[0], app, theme, glyphs, border_type);
+    }
+
+    // 2. Slash command autocomplete popup (selectable with Up/Down/Tab)
+    if !ac_matches.is_empty() {
+        let sel = app.autocomplete_idx.min(ac_matches.len() - 1);
+        let items: Vec<ListItem<'_>> = ac_matches
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cmd, desc))| {
+                let row_style = if i == sel {
+                    theme.selected()
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        if i == sel { format!(" {} ", glyphs.prompt) } else { "   ".to_owned() },
+                        if i == sel {
+                            row_style
+                        } else {
+                            Style::default().fg(theme.accent)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{cmd:<20} "),
+                        if i == sel {
+                            row_style
+                        } else {
                             Style::default()
                                 .fg(theme.accent)
-                                .add_modifier(Modifier::BOLD),
+                                .add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(desc, if i == sel { row_style } else { theme.muted_style() }),
+                ]))
+                .style(row_style)
+            })
+            .collect();
+        let ac_list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(theme.border_active())
+                .title(" Slash Commands (Up/Down: pick | Tab/Enter: insert) "),
+        );
+        frame.render_widget(ac_list, layout[1]);
+    }
+
+    // 3. Prompt Input Box with live cursor
+    let prompt_title = if app.is_busy {
+        " Agent Running (Esc / Ctrl+C to cancel) "
+    } else {
+        " Prompt (Enter: send | Shift+Enter: newline | Ctrl+P: palette | /help) "
+    };
+
+    let input_lines: Vec<Line<'_>> = if app.input.is_empty() && !app.is_busy {
+        vec![Line::from(vec![
+            Span::styled(
+                format!("{} ", glyphs.prompt),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Ask REFORGE anything, or type /triage, /pipeline, /web, /drift...",
+                theme.muted_style().add_modifier(Modifier::ITALIC),
+            ),
+        ])]
+    } else {
+        app.input
+            .split('\n')
+            .enumerate()
+            .map(|(idx, seg)| {
+                let prefix = if idx == 0 {
+                    format!("{} ", glyphs.prompt)
+                } else {
+                    "  ".to_owned()
+                };
+                Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(seg.to_owned(), theme.text()),
+                ])
+            })
+            .collect()
+    };
+
+    let input_box = Paragraph::new(input_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(if app.is_busy {
+                Style::default().fg(theme.warning)
+            } else {
+                theme.border_active()
+            })
+            .title(Span::styled(prompt_title, theme.title())),
+    );
+    frame.render_widget(input_box, layout[2]);
+
+    // Position real terminal cursor inside prompt when Chat tab is active and no modal is open
+    if !app.is_busy
+        && app.pending_approval.is_none()
+        && app.input_modal.is_none()
+        && app.command_palette.is_none()
+        && !app.show_help_overlay
+        && !app.show_logo_overlay
+    {
+        let prefix_width = (glyphs.prompt.width() + 1) as u16;
+        let byte_pos = char_to_byte_idx(&app.input, app.input_cursor);
+        let before = &app.input[..byte_pos];
+        let cursor_row_rel = before.bytes().filter(|&b| b == b'\n').count() as u16;
+        let last_line = before.rsplit('\n').next().unwrap_or("");
+        let cursor_col_rel = last_line.width() as u16;
+
+        let cx = (layout[2].x + 1 + prefix_width + cursor_col_rel)
+            .min(layout[2].x + layout[2].width.saturating_sub(2));
+        let cy = (layout[2].y + 1 + cursor_row_rel)
+            .min(layout[2].y + layout[2].height.saturating_sub(2));
+        frame.set_cursor_position(Position::new(cx, cy));
+    }
+}
+
+/// Render the startup Session Hero Card featuring the 100% pixel-perfect `REFORGE` emblem.
+fn render_welcome_hero(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+    border_type: BorderType,
+) {
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_inactive())
+        .title(Span::styled(
+            format!(" Session: {} ", app.session.title),
+            theme.title(),
+        ));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let no_color = no_color_active(app);
+    let logo_lines = render_logo_ratatui(app.cfg.ui.ascii_only, no_color);
+    let version = env!("CARGO_PKG_VERSION");
+
+    let hb_active = crate::awareness::load_active_pipeline_handbook(&app.cwd).is_some();
+
+    let hero_info_lines = vec![
+        render_wordmark_line(version, app.cfg.ui.ascii_only, no_color),
+        Line::from(Span::styled(
+            "Universal Cross-Platform Reverse Engineering Agent Workbench",
+            Style::default()
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Host ", Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ({}) · {}   ", app.env.os, app.env.arch, app.env.shell),
+                theme.text(),
+            ),
+            Span::styled(" Tools ", Style::default().fg(theme.bg).bg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {}/{} ready", app.env.installed_count(), app.env.tools.len()),
+                theme.text(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Model ", Style::default().fg(theme.bg).bg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {}:{}   ", app.session.provider_id, app.session.model),
+                theme.text(),
+            ),
+            Span::styled(" Theme ", Style::default().fg(theme.bg).bg(theme.info).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ({})", theme.name, theme.wcag_grade()),
+                theme.muted_style(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Pipeline ", Style::default().fg(theme.bg).bg(theme.warning).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if hb_active {
+                    " REFORGE_PIPELINE.md ACTIVE   "
+                } else {
+                    " Ready (/pipeline <target>)   "
+                },
+                if hb_active {
+                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                } else {
+                    theme.muted_style()
+                },
+            ),
+            Span::styled(
+                format!("Shield: {}", app.session.taint.badge()),
+                Style::default()
+                    .fg(if app.session.taint.tainted {
+                        theme.danger
+                    } else {
+                        theme.success
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+
+    let quick_actions = vec![
+        Line::from(Span::styled(
+            "Quick-Start Commands & Shortcuts",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.success)),
+            Span::styled("/triage <file>      ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled("Zero-token binary/APK/ASAR/WASM/PCAP triage", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.accent)),
+            Span::styled("/pipeline <target>  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Auto-classify (14 archetypes) + REFORGE_PIPELINE.md", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.info)),
+            Span::styled("/web <url> | /drift ", Style::default().fg(theme.info).add_modifier(Modifier::BOLD)),
+            Span::styled("Playwright/HTTP Web RE & Driftwatch dependency audit", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.secondary)),
+            Span::styled("F2 / Ctrl+K         ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled("Live Connectors Switchboard (toggle ON/OFF mid-session)", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.warning)),
+            Span::styled("F3 / Ctrl+O         ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+            Span::styled("Settings Studio (10 themes, WCAG, User/Project scopes)", theme.text()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.accent)),
+            Span::styled("Ctrl+P | Ctrl+T     ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Command Palette | Instant Theme Cycle | /logo", theme.text()),
+        ]),
+    ];
+
+    if inner.width >= 72 && inner.height >= 12 {
+        let vert = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length((LOGO_TERM_ROWS as u16) + 2),
+                Constraint::Length(1),
+                Constraint::Min(6),
+            ])
+            .split(inner);
+
+        let hero_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length((LOGO_WIDTH as u16) + 6),
+                Constraint::Min(40),
+            ])
+            .split(vert[1]);
+
+        let logo_card = Paragraph::new(logo_lines)
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(theme.border_inactive()),
+            );
+        frame.render_widget(logo_card, hero_cols[0]);
+
+        let info_para = Paragraph::new(hero_info_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(theme.border_inactive())
+                    .title(Span::styled(" Environment & Session Telemetry ", theme.muted_style())),
+            );
+        frame.render_widget(info_para, hero_cols[1]);
+
+        let actions_card = Paragraph::new(quick_actions)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(theme.border_inactive()),
+            );
+        frame.render_widget(actions_card, vert[3]);
+    } else {
+        // Compact stacked fallback for small terminals (e.g. 60x20)
+        let mut stacked = Vec::new();
+        stacked.extend(logo_lines);
+        stacked.push(Line::from(""));
+        stacked.extend(hero_info_lines);
+        stacked.push(Line::from(""));
+        stacked.extend(quick_actions);
+        let para = Paragraph::new(stacked).wrap(Wrap { trim: false });
+        frame.render_widget(para, inner);
+    }
+}
+
+fn render_chat_transcript(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+    border_type: BorderType,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for msg in &app.session.messages {
+        let ts = if app.cfg.ui.show_timestamps {
+            format!(" {}", msg.timestamp.format("%H:%M:%S"))
+        } else {
+            String::new()
+        };
+        match msg.role {
+            crate::session::MessageRole::User => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} YOU ", glyphs.prompt),
+                        Style::default()
+                            .fg(theme.bg)
+                            .bg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ts, theme.muted_style()),
+                ]));
+                for l in msg.content.lines() {
+                    lines.push(Line::from(Span::styled(format!("  {l}"), theme.text())));
+                }
+                lines.push(Line::from(""));
+            }
+            crate::session::MessageRole::Assistant => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} REFORGE ", glyphs.bullet),
+                        Style::default()
+                            .fg(theme.bg)
+                            .bg(theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ts, theme.muted_style()),
+                ]));
+                if app.cfg.ui.show_thinking
+                    && let Some(ref th) = msg.thinking
+                    && !th.trim().is_empty()
+                {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+                        Span::styled(
+                            "reasoning",
+                            theme.muted_style().add_modifier(Modifier::ITALIC),
                         ),
                     ]));
-                    for l in msg.content.lines() {
-                        lines.push(Line::from(Span::styled(format!("  {l}"), theme.text())));
-                    }
-                    lines.push(Line::from(""));
-                }
-                crate::session::MessageRole::Assistant => {
-                    lines.push(Line::from(Span::styled(
-                        format!("{} REFORGE{ts}", glyphs.bullet),
-                        Style::default()
-                            .fg(theme.success)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    if app.cfg.ui.show_thinking
-                        && let Some(ref th) = msg.thinking
-                        && !th.trim().is_empty()
-                    {
-                        lines.push(Line::from(Span::styled(
-                            "  [thinking]",
-                            theme.muted_style().add_modifier(Modifier::ITALIC),
-                        )));
-                        for l in th.lines().take(12) {
-                            lines.push(Line::from(Span::styled(
-                                format!("    {l}"),
-                                theme.muted_style(),
-                            )));
-                        }
-                    }
-                    for l in msg.content.lines() {
-                        lines.push(style_markdown_line(l, theme));
-                    }
-                    for tc in &msg.tool_calls {
+                    for l in th.lines().take(12) {
                         lines.push(Line::from(vec![
-                            Span::styled("  [tool] ", Style::default().fg(theme.secondary)),
-                            Span::styled(tc.name.clone(), Style::default().fg(theme.info)),
-                            Span::styled(
-                                format!(" {}", tc.arguments),
-                                theme.muted_style(),
-                            ),
+                            Span::raw("  "),
+                            Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+                            Span::styled(l.to_owned(), theme.muted_style()),
                         ]));
                     }
-                    lines.push(Line::from(""));
                 }
-                crate::session::MessageRole::Tool => {
-                    let tname = msg.tool_name.as_deref().unwrap_or("tool");
-                    let preview: String = msg
-                        .content
-                        .lines()
-                        .take(5)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    lines.push(Line::from(Span::styled(
-                        format!("  <- {tname} ({} bytes)", msg.content.len()),
-                        Style::default().fg(theme.info),
-                    )));
-                    for l in preview.lines() {
-                        lines.push(Line::from(Span::styled(
-                            format!("     {l}"),
-                            theme.muted_style(),
-                        )));
-                    }
-                    lines.push(Line::from(""));
+                lines.extend(render_markdown_lines(&msg.content, theme, glyphs));
+                for tc in &msg.tool_calls {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            " TOOL ",
+                            Style::default()
+                                .fg(theme.bg)
+                                .bg(theme.secondary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {} ", tc.name),
+                            Style::default()
+                                .fg(theme.info)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(tc.arguments.to_string(), theme.muted_style()),
+                    ]));
                 }
-                crate::session::MessageRole::System => {
-                    lines.push(Line::from(Span::styled(
-                        format!("--- SYSTEM / NOTICE{ts} ---"),
-                        Style::default().fg(theme.warning),
-                    )));
-                    for l in msg.content.lines() {
-                        lines.push(style_markdown_line(l, theme));
-                    }
-                    lines.push(Line::from(""));
+                lines.push(Line::from(""));
+            }
+            crate::session::MessageRole::Tool => {
+                let tname = msg.tool_name.as_deref().unwrap_or("tool");
+                let preview: String = msg
+                    .content
+                    .lines()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(format!("{} ", glyphs.sep), Style::default().fg(theme.info)),
+                    Span::styled(
+                        format!("{tname} ({} bytes)", msg.content.len()),
+                        Style::default()
+                            .fg(theme.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                for l in preview.lines() {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(format!("{} ", glyphs.sep), theme.border_inactive()),
+                        Span::styled(l.to_owned(), theme.muted_style()),
+                    ]));
                 }
+                lines.push(Line::from(""));
+            }
+            crate::session::MessageRole::System => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        " NOTICE ",
+                        Style::default()
+                            .fg(theme.bg)
+                            .bg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(ts, theme.muted_style()),
+                ]));
+                lines.extend(render_markdown_lines(&msg.content, theme, glyphs));
+                lines.push(Line::from(""));
             }
         }
     }
@@ -340,231 +704,283 @@ fn render_chat_tab(
                     theme.danger
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {icon} {} ", t.name), Style::default().fg(color)),
+                    Span::styled(
+                        format!("  {icon} {} ", t.name),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(t.summary.clone(), theme.muted_style()),
                 ]));
             }
         }
         if app.cfg.ui.show_thinking && !app.streaming_thinking.is_empty() {
             lines.push(Line::from(Span::styled(
-                "  [thinking...]",
+                "  [reasoning...]",
                 theme.muted_style().add_modifier(Modifier::ITALIC),
             )));
-            for l in app.streaming_thinking.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                lines.push(Line::from(Span::styled(format!("    {l}"), theme.muted_style())));
+            for l in app
+                .streaming_thinking
+                .lines()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                lines.push(Line::from(Span::styled(
+                    format!("    {l}"),
+                    theme.muted_style(),
+                )));
             }
         }
         if !app.streaming_text.is_empty() {
+            let spin = glyphs.spinner[app.spinner_tick % glyphs.spinner.len()];
             lines.push(Line::from(Span::styled(
-                format!("{} REFORGE (streaming)", glyphs.bullet),
+                format!(" {spin} REFORGE (streaming) "),
                 Style::default()
-                    .fg(theme.success)
+                    .fg(theme.bg)
+                    .bg(theme.success)
                     .add_modifier(Modifier::BOLD),
             )));
-            for l in app.streaming_text.lines() {
-                lines.push(style_markdown_line(l, theme));
-            }
+            lines.extend(render_markdown_lines(&app.streaming_text, theme, glyphs));
         }
     }
 
-    let inner_height = layout[0].height.saturating_sub(2) as usize;
+    let inner_height = area.height.saturating_sub(2) as usize;
     let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(inner_height) as u16;
+    app.chat_max_scroll = max_scroll;
     let scroll = if app.auto_scroll {
         max_scroll
     } else {
         app.chat_scroll.min(max_scroll)
     };
 
-    let chat_block = Block::default()
+    let mut chat_block = Block::default()
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(theme.border_inactive())
         .title(Span::styled(
             format!(" Transcript: {} ", app.session.title),
             theme.title(),
         ));
+    if !app.auto_scroll && max_scroll > 0 {
+        chat_block = chat_block.title_bottom(
+            Line::from(Span::styled(
+                " ↓ Scrolled up — press End for latest ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
 
     let mut para = Paragraph::new(lines).block(chat_block).scroll((scroll, 0));
     if app.cfg.ui.word_wrap {
         para = para.wrap(Wrap { trim: false });
     }
-    frame.render_widget(para, layout[0]);
+    frame.render_widget(para, area);
 
-    // 2. Slash command autocomplete popup
-    if !ac_matches.is_empty() {
-        let items: Vec<ListItem<'_>> = ac_matches
-            .into_iter()
-            .map(|(cmd, desc)| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {cmd:<18} "), Style::default().fg(theme.accent)),
-                    Span::styled(desc, theme.muted_style()),
-                ]))
-            })
-            .collect();
-        let ac_list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme.border_active())
-                .title(" Slash Commands (Tab to complete) "),
-        );
-        frame.render_widget(ac_list, layout[1]);
+    if max_scroll > 0 {
+        let mut sb_state = ScrollbarState::new(total_lines).position(scroll as usize);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .style(theme.muted_style())
+            .thumb_style(Style::default().fg(theme.accent));
+        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
     }
-
-    // 3. Prompt Input Box
-    let prompt_title = if app.is_busy {
-        " Agent Running (Esc to cancel) "
-    } else {
-        " Prompt (Enter to send, /help for commands, PgUp/PgDn to scroll) "
-    };
-    let input_box = Paragraph::new(format!("{} {}", glyphs.prompt, app.input))
-        .style(theme.text())
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme.border_active())
-                .title(Span::styled(prompt_title, theme.title())),
-        );
-    frame.render_widget(input_box, layout[2]);
 }
 
 fn render_connectors_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
 
-    let all = app.registry.all();
-    let items: Vec<ListItem<'_>> = all
-        .iter()
-        .enumerate()
-        .map(|(idx, c)| {
-            let enabled = app.session.enabled_connectors.contains(&c.id);
-            let sw = if enabled {
-                glyphs.switch_on
-            } else {
-                glyphs.switch_off
-            };
-            let sw_style = if enabled {
-                Style::default()
-                    .fg(theme.success)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                theme.muted_style()
-            };
-            let line = Line::from(vec![
-                Span::styled(format!(" {sw} "), sw_style),
+    let total = app.filtered_connectors().len();
+    if total > 0 && app.connector_idx >= total {
+        app.connector_idx = total - 1;
+    }
+    app.connector_list_state
+        .select(if total == 0 { None } else { Some(app.connector_idx) });
+
+    let (items, detail_lines): (Vec<ListItem<'static>>, Vec<Line<'static>>) = {
+        let filtered = app.filtered_connectors();
+        let items: Vec<ListItem<'static>> = filtered
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let enabled = app.session.enabled_connectors.contains(&c.id);
+                let sw = if enabled {
+                    glyphs.switch_on
+                } else {
+                    glyphs.switch_off
+                };
+                let sw_style = if enabled {
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme.muted_style()
+                };
+                let line = Line::from(vec![
+                    Span::styled(format!(" {sw} "), sw_style),
+                    Span::styled(
+                        format!("{:<22} ", c.id),
+                        if idx == app.connector_idx {
+                            theme.selected()
+                        } else {
+                            theme.text()
+                        },
+                    ),
+                    Span::styled(
+                        format!("[{}] ", c.origin.badge()),
+                        Style::default().fg(theme.secondary),
+                    ),
+                    Span::styled(format!("~{}tok", c.estimated_tokens()), theme.muted_style()),
+                ]);
+                let mut item = ListItem::new(line);
+                if idx == app.connector_idx {
+                    item = item.style(theme.selected());
+                }
+                item
+            })
+            .collect();
+
+        let mut detail_lines = Vec::new();
+        if let Some(conn) = filtered.get(app.connector_idx) {
+            let enabled = app.session.enabled_connectors.contains(&conn.id);
+            detail_lines.push(Line::from(Span::styled(conn.name.clone(), theme.title())));
+            detail_lines.push(Line::from(vec![
+                Span::styled("Status   : ", theme.muted_style()),
                 Span::styled(
-                    format!("{:<22} ", c.id),
-                    if idx == app.connector_idx {
-                        theme.selected()
+                    if enabled {
+                        " ACTIVE in this conversation "
                     } else {
-                        theme.text()
+                        " DISABLED (0 tokens used) "
+                    },
+                    if enabled {
+                        Style::default()
+                            .fg(theme.bg)
+                            .bg(theme.success)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.muted_style()
                     },
                 ),
-                Span::styled(
-                    format!("[{}] ", c.origin.badge()),
-                    Style::default().fg(theme.secondary),
-                ),
-                Span::styled(
-                    format!("~{}tok", c.estimated_tokens()),
+            ]));
+            detail_lines.push(Line::from(format!(
+                "ID/Ver   : {} v{}",
+                conn.id, conn.version
+            )));
+            detail_lines.push(Line::from(format!(
+                "Scope    : {} | Origin: {}",
+                conn.scope.label(),
+                conn.origin.badge()
+            )));
+            detail_lines.push(Line::from(format!(
+                "Features : {} | Est. Cost: ~{} tokens",
+                conn.capability_badges().join(", "),
+                conn.estimated_tokens()
+            )));
+            if let Some(ref src) = conn.source_path {
+                detail_lines.push(Line::from(Span::styled(
+                    format!("Source   : {src}"),
                     theme.muted_style(),
-                ),
-            ]);
-            let mut item = ListItem::new(line);
-            if idx == app.connector_idx {
-                item = item.style(theme.selected());
+                )));
             }
-            item
-        })
-        .collect();
-
-    let scope_lbl = app.connector_import_scope.label();
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_active())
-            .title(Span::styled(
-                format!(
-                    " Unified Connectors Switchboard (Space: toggle | i: import to {scope_lbl} | s: scope) "
-                ),
-                theme.title(),
-            )),
-    );
-    frame.render_widget(list, cols[0]);
-
-    // Right inspector panel
-    let mut detail_lines = Vec::new();
-    if let Some(conn) = all.get(app.connector_idx) {
-        let enabled = app.session.enabled_connectors.contains(&conn.id);
-        detail_lines.push(Line::from(Span::styled(conn.name.clone(), theme.title())));
-        detail_lines.push(Line::from(vec![
-            Span::styled("Status   : ", theme.muted_style()),
-            Span::styled(
-                if enabled {
-                    "ACTIVE in this conversation"
-                } else {
-                    "DISABLED (0 tokens used)"
-                },
-                Style::default().fg(if enabled { theme.success } else { theme.muted }),
-            ),
-        ]));
-        detail_lines.push(Line::from(format!(
-            "ID/Ver   : {} v{}",
-            conn.id, conn.version
-        )));
-        detail_lines.push(Line::from(format!(
-            "Scope    : {} | Origin: {}",
-            conn.scope.label(),
-            conn.origin.badge()
-        )));
-        detail_lines.push(Line::from(format!(
-            "Features : {} | Est. Cost: ~{} tokens",
-            conn.capability_badges().join(", "),
-            conn.estimated_tokens()
-        )));
-        if let Some(ref src) = conn.source_path {
+            detail_lines.push(Line::from(""));
             detail_lines.push(Line::from(Span::styled(
-                format!("Source   : {src}"),
+                conn.description.clone(),
+                theme.text(),
+            )));
+            detail_lines.push(Line::from(""));
+            if let Some(ref mcp) = conn.mcp_bridge {
+                detail_lines.push(Line::from(Span::styled(
+                    format!("MCP Bridge: {}", mcp.endpoint_signature()),
+                    Style::default().fg(theme.secondary),
+                )));
+            }
+            if !conn.re_routes.is_empty() {
+                detail_lines.push(Line::from(Span::styled(
+                    "RE Format Routes:",
+                    Style::default().fg(theme.accent),
+                )));
+                for r in &conn.re_routes {
+                    detail_lines.push(Line::from(format!(
+                        "  {} {}: {}",
+                        glyphs.bullet, r.target, r.fast_path
+                    )));
+                }
+            }
+            if let Some(ref instr) = conn.instructions {
+                detail_lines.push(Line::from(""));
+                detail_lines.push(Line::from(Span::styled(
+                    "Prompt Preview:",
+                    Style::default().fg(theme.accent),
+                )));
+                for l in instr.lines().take(12) {
+                    detail_lines.push(Line::from(Span::styled(l.to_owned(), theme.muted_style())));
+                }
+            }
+        } else {
+            detail_lines.push(Line::from(Span::styled(
+                "No connectors match current filter. Press Esc to clear.",
                 theme.muted_style(),
             )));
         }
-        detail_lines.push(Line::from(""));
-        detail_lines.push(Line::from(Span::styled(
-            conn.description.clone(),
-            theme.text(),
+        (items, detail_lines)
+    };
+
+    let scope_lbl = app.connector_import_scope.label();
+    let filter_title = if app.connector_filter_active {
+        format!(" Filter: /{}_ (Enter: apply | Esc: clear) ", app.connector_filter)
+    } else if !app.connector_filter.is_empty() {
+        format!(" Filter: '{}' (/: edit | Esc: clear) ", app.connector_filter)
+    } else {
+        " /: search | Space/Click: toggle | i: import | s: scope ".to_owned()
+    };
+
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(Span::styled(
+            format!(" Unified Connectors Switchboard ({total} shown · import->{scope_lbl}) "),
+            theme.title(),
+        ))
+        .title_bottom(Line::from(Span::styled(
+            filter_title,
+            if app.connector_filter_active {
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style()
+            },
         )));
-        detail_lines.push(Line::from(""));
-        if let Some(ref mcp) = conn.mcp_bridge {
-            detail_lines.push(Line::from(Span::styled(
-                format!("MCP Bridge: {}", mcp.endpoint_signature()),
-                Style::default().fg(theme.secondary),
-            )));
-        }
-        if !conn.re_routes.is_empty() {
-            detail_lines.push(Line::from(Span::styled(
-                "RE Format Routes:",
-                Style::default().fg(theme.accent),
-            )));
-            for r in &conn.re_routes {
-                detail_lines.push(Line::from(format!("  • {}: {}", r.target, r.fast_path)));
-            }
-        }
-        if let Some(ref instr) = conn.instructions {
-            detail_lines.push(Line::from(""));
-            detail_lines.push(Line::from(Span::styled(
-                "Prompt Preview:",
-                Style::default().fg(theme.accent),
-            )));
-            for l in instr.lines().take(12) {
-                detail_lines.push(Line::from(Span::styled(l.to_owned(), theme.muted_style())));
-            }
-        }
+    app.hitboxes.list_inner = list_block.inner(cols[0]);
+    let list = List::new(items).block(list_block);
+    frame.render_stateful_widget(list, cols[0], &mut app.connector_list_state);
+
+    if total > 0 {
+        let mut sb = ScrollbarState::new(total).position(app.connector_idx);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            cols[0],
+            &mut sb,
+        );
     }
 
     let inspector = Paragraph::new(detail_lines)
@@ -572,6 +988,7 @@ fn render_connectors_tab(
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(border_type)
                 .border_style(theme.border_inactive())
                 .title(" Connector Inspector (d: delete user/project) "),
         );
@@ -581,13 +998,19 @@ fn render_connectors_tab(
 fn render_settings_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
+    let show_swatch = app.settings_cat == SettingsCategory::ThemeAndAccessibility;
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .constraints(if show_swatch {
+            vec![Constraint::Length(3), Constraint::Length(4), Constraint::Min(6)]
+        } else {
+            vec![Constraint::Length(3), Constraint::Min(6)]
+        })
         .split(area);
 
     let cat_titles: Vec<Line<'_>> = SettingsCategory::ALL
@@ -600,21 +1023,75 @@ fn render_settings_tab(
         .unwrap_or(0);
     let cat_tabs = Tabs::new(cat_titles)
         .select(cat_idx)
+        .divider(Span::styled(glyphs.sep, theme.muted_style()))
         .style(theme.muted_style())
         .highlight_style(
             Style::default()
                 .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         )
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(border_type)
                 .border_style(theme.border_inactive())
                 .title(" Universal Settings Studio (Tab: category | u: Save User | p: Save Project) "),
         );
     frame.render_widget(cat_tabs, layout[0]);
 
+    let list_area = if show_swatch {
+        // Live Theme Swatch & WCAG 2.1 Preview Strip
+        let contrast_txt = theme
+            .contrast_ratio()
+            .map_or_else(|| "Terminal Native".to_owned(), |r| format!("{r:.1}:1 ({})", theme.wcag_grade()));
+        let swatch_lines = vec![
+            Line::from(vec![
+                Span::styled(format!(" {} ", theme.name), theme.title()),
+                Span::styled(format!("— {}  ", theme.description), theme.muted_style()),
+                Span::styled(
+                    format!(" WCAG {contrast_txt} "),
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(" ACCENT ", Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(" SECOND ", Style::default().fg(theme.bg).bg(theme.secondary).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(" [SEEN] ", Style::default().fg(theme.bg).bg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(" [INFERRED] ", Style::default().fg(theme.bg).bg(theme.warning).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(" DANGER ", Style::default().fg(theme.bg).bg(theme.danger).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(" [UNKNOWN] ", Style::default().fg(theme.bg).bg(theme.info).add_modifier(Modifier::BOLD)),
+            ]),
+        ];
+        let swatch = Paragraph::new(swatch_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(theme.border_inactive())
+                .title(" Live Theme Swatch & Accessibility Grade "),
+        );
+        frame.render_widget(swatch, layout[1]);
+        layout[2]
+    } else {
+        layout[1]
+    };
+
     let rows: Vec<(String, String, String)> = build_settings_rows(app, glyphs);
+    let total = rows.len();
+    if total > 0 && app.settings_idx >= total {
+        app.settings_idx = total - 1;
+    }
+    app.settings_list_state
+        .select(if total == 0 { None } else { Some(app.settings_idx) });
+
     let items: Vec<ListItem<'_>> = rows
         .iter()
         .enumerate()
@@ -644,14 +1121,27 @@ fn render_settings_tab(
         app.cfg_mgr.config_path(ConfigScope::User).display(),
         app.cfg_mgr.config_path(ConfigScope::Project).display()
     );
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_active())
-            .title(" Enter/Space: edit or toggle | a: Add Custom Provider | t: Test Connection ")
-            .title_bottom(Line::from(Span::styled(scope_info, theme.muted_style()))),
-    );
-    frame.render_widget(list, layout[1]);
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(" Enter/Space/Click: edit or toggle | a: Add Custom Provider | t: Test Connection ")
+        .title_bottom(Line::from(Span::styled(scope_info, theme.muted_style())));
+    app.hitboxes.list_inner = list_block.inner(list_area);
+    let list = List::new(items).block(list_block);
+    frame.render_stateful_widget(list, list_area, &mut app.settings_list_state);
+
+    if total > 0 {
+        let mut sb = ScrollbarState::new(total).position(app.settings_idx);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            list_area,
+            &mut sb,
+        );
+    }
 }
 
 /// Build the flat editable row list for the currently selected Settings category.
@@ -914,9 +1404,10 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
 fn render_environment_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -927,9 +1418,10 @@ fn render_environment_tab(
     let dw_detected = crate::integrations::DriftwatchBridge::discover()
         .server_js_path
         .is_some();
-    let pipeline_count = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"))
-        .list()
-        .len();
+    let pipeline_count =
+        crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"))
+            .list()
+            .len();
     let hb_loaded = crate::awareness::load_active_pipeline_handbook(&app.cwd).is_some();
     let overview_lines = vec![
         Line::from(format!(
@@ -937,7 +1429,11 @@ fn render_environment_tab(
             app.env.os,
             app.env.arch,
             app.env.shell,
-            if pms.is_empty() { "none".to_owned() } else { pms.join(", ") }
+            if pms.is_empty() {
+                "none".to_owned()
+            } else {
+                pms.join(", ")
+            }
         )),
         Line::from(format!("CWD : {}", app.env.cwd.display())),
         Line::from(format!(
@@ -954,7 +1450,7 @@ fn render_environment_tab(
             app.session.security_profile.description()
         )),
         Line::from(Span::styled(
-            "Actions: [t] Quick Native Triage  [r] Re-Scan Tools  [w] Run One-by-One Setup Wizard",
+            "Actions: [/] Filter Tools (name/category/installed/missing)  [t] Triage  [r] Re-Scan  [w] Setup Wizard",
             Style::default().fg(theme.accent),
         )),
     ];
@@ -963,14 +1459,21 @@ fn render_environment_tab(
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(border_type)
                 .border_style(theme.border_inactive())
                 .title(" Agent Live Self-Awareness Manifest "),
         );
     frame.render_widget(overview, layout[0]);
 
-    let rows: Vec<Row<'_>> = app
-        .env
-        .tools
+    let total = app.filtered_env_tools().len();
+    if total > 0 && app.env_tool_idx >= total {
+        app.env_tool_idx = total - 1;
+    }
+    app.env_table_state
+        .select(if total == 0 { None } else { Some(app.env_tool_idx) });
+
+    let rows: Vec<Row<'static>> = app
+        .filtered_env_tools()
         .iter()
         .enumerate()
         .map(|(idx, t)| {
@@ -1001,6 +1504,39 @@ fn render_environment_tab(
         })
         .collect();
 
+    let filter_bar = if app.env_filter_active {
+        format!(" Filter: /{}_ (Enter: apply | Esc: clear) ", app.env_filter)
+    } else if !app.env_filter.is_empty() {
+        format!(
+            " Filter: '{}' ({total}/{} shown · /: edit | Esc: clear) ",
+            app.env_filter,
+            app.env.tools.len()
+        )
+    } else {
+        " Tip: press / to filter by name, category, 'installed', or 'missing' ".to_owned()
+    };
+
+    let table_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(format!(
+            " RE Toolchain Inventory ({}/{} installed · {total} shown) ",
+            app.env.installed_count(),
+            app.env.tools.len()
+        ))
+        .title_bottom(Line::from(Span::styled(
+            filter_bar,
+            if app.env_filter_active {
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.muted_style()
+            },
+        )));
+    app.hitboxes.list_inner = table_block.inner(layout[1]);
+
     let table = Table::new(
         rows,
         [
@@ -1011,66 +1547,103 @@ fn render_environment_tab(
         ],
     )
     .header(
-        Row::new(vec!["Status", "Tool", "Category", "Path / Install Command"])
-            .style(theme.title()),
+        Row::new(vec!["Status", "Tool", "Category", "Path / Install Command"]).style(theme.title()),
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_active())
-            .title(format!(
-                " RE Toolchain Inventory ({}/{} installed) ",
-                app.env.installed_count(),
-                app.env.tools.len()
-            )),
-    );
-    frame.render_widget(table, layout[1]);
+    .row_highlight_style(theme.selected())
+    .block(table_block);
+    frame.render_stateful_widget(table, layout[1], &mut app.env_table_state);
+
+    if total > 0 {
+        let mut sb = ScrollbarState::new(total).position(app.env_tool_idx);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            layout[1],
+            &mut sb,
+        );
+    }
 }
 
 fn render_sessions_tab(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     _glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
-    let items: Vec<ListItem<'_>> = app
-        .sessions_cache
-        .iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            let is_current = s.id == app.session.id;
-            let marker = if is_current { "* " } else { "  " };
-            let line = Line::from(vec![
-                Span::styled(
-                    format!("{marker}{:<42} ", s.title),
-                    if idx == app.session_list_idx {
-                        theme.selected()
-                    } else {
-                        theme.text()
-                    },
-                ),
-                Span::styled(format!("{:<20} ", s.model), Style::default().fg(theme.secondary)),
-                Span::styled(
-                    format!("{} msgs  {}", s.message_count, s.updated_at.format("%Y-%m-%d %H:%M")),
-                    theme.muted_style(),
-                ),
-            ]);
-            let mut item = ListItem::new(line);
-            if idx == app.session_list_idx {
-                item = item.style(theme.selected());
-            }
-            item
-        })
-        .collect();
+    let total = app.sessions_cache.len();
+    if total > 0 && app.session_list_idx >= total {
+        app.session_list_idx = total - 1;
+    }
+    app.session_list_state
+        .select(if total == 0 { None } else { Some(app.session_list_idx) });
 
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_active())
-            .title(" Saved Sessions (Enter: load | n: new | e: export Markdown | d: delete) "),
-    );
-    frame.render_widget(list, area);
+    let items: Vec<ListItem<'_>> = if total == 0 {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  No saved sessions yet. Start chatting in F1 Chat or press [n] for a new session.",
+            theme.muted_style(),
+        )))]
+    } else {
+        app.sessions_cache
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let is_current = s.id == app.session.id;
+                let marker = if is_current { "● " } else { "  " };
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{:<42} ", s.title),
+                        if idx == app.session_list_idx {
+                            theme.selected()
+                        } else {
+                            theme.text()
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<20} ", s.model),
+                        Style::default().fg(theme.secondary),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{} msgs  {}",
+                            s.message_count,
+                            s.updated_at.format("%Y-%m-%d %H:%M")
+                        ),
+                        theme.muted_style(),
+                    ),
+                ]);
+                let mut item = ListItem::new(line);
+                if idx == app.session_list_idx {
+                    item = item.style(theme.selected());
+                }
+                item
+            })
+            .collect()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(" Saved Sessions (Enter: load | n: new | e: export Markdown | d: delete) ");
+    app.hitboxes.list_inner = block.inner(area);
+    let list = List::new(items).block(block);
+    frame.render_stateful_widget(list, area, &mut app.session_list_state);
+
+    if total > 0 {
+        let mut sb = ScrollbarState::new(total).position(app.session_list_idx);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            area,
+            &mut sb,
+        );
+    }
 }
 
 fn render_status_bar(
@@ -1080,67 +1653,305 @@ fn render_status_bar(
     theme: ThemePalette,
     glyphs: GlyphSet,
 ) {
+    if let Some(ref toast) = app.status_toast {
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {toast}"),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let ctx_win = app
         .cfg
         .current_provider()
         .map_or(128_000, |p| p.context_window);
     let est = app.session.estimated_history_tokens();
-    let pct = (est.saturating_mul(100)) / ctx_win.max(1);
+    let pct = ((est.saturating_mul(100)) / ctx_win.max(1)).min(100);
     let cache_pct = app
         .session
         .usage
         .cache_hit_ratio_pct()
         .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%"));
 
-    let msg = if let Some(ref toast) = app.status_toast {
-        toast.clone()
+    // Visual 10-cell Context Budget progress meter
+    let filled = (pct / 10).min(10);
+    let empty = 10usize.saturating_sub(filled);
+    let (fill_ch, empty_ch) = if app.cfg.ui.ascii_only {
+        ('#', '-')
     } else {
-        format!(
-            "Tokens: in={} out={} cache={} ({}) {} Ctx: ~{est}/{ctx_win} ({pct}%) {} Shield: {} {} Theme: {}",
-            app.session.usage.input_tokens,
-            app.session.usage.output_tokens,
-            app.session.usage.cache_read_tokens,
-            cache_pct,
-            glyphs.sep,
-            glyphs.sep,
-            app.session.taint.badge(),
-            glyphs.sep,
-            theme.id
-        )
+        ('█', '░')
     };
-
-    let bar_color = if app.session.taint.tainted {
+    let meter = format!(
+        "[{}{}]",
+        fill_ch.to_string().repeat(filled),
+        empty_ch.to_string().repeat(empty)
+    );
+    let meter_color = if pct >= usize::from(app.cfg.agent.auto_compact_threshold_pct) {
         theme.danger
-    } else if app.status_toast.is_some() || pct >= usize::from(app.cfg.agent.auto_compact_threshold_pct) {
+    } else if pct >= 55 {
         theme.warning
     } else {
-        theme.muted
+        theme.success
     };
 
-    let bar = Paragraph::new(format!(" {msg}")).style(Style::default().fg(bar_color));
-    frame.render_widget(bar, area);
+    let shield_color = if app.session.taint.tainted {
+        theme.danger
+    } else {
+        theme.success
+    };
+
+    let line = Line::from(vec![
+        Span::styled(" Ctx ", theme.muted_style()),
+        Span::styled(meter, Style::default().fg(meter_color)),
+        Span::styled(
+            format!(" {pct}% (~{}/{}) ", format_compact_count(est), format_compact_count(ctx_win)),
+            Style::default().fg(meter_color),
+        ),
+        Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+        Span::styled(
+            format!(
+                "Tok in:{} out:{} ",
+                format_compact_count(app.session.usage.input_tokens as usize),
+                format_compact_count(app.session.usage.output_tokens as usize),
+            ),
+            theme.text(),
+        ),
+        Span::styled(
+            format!("Cache:{cache_pct} "),
+            Style::default().fg(theme.accent),
+        ),
+        Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+        Span::styled(
+            format!("Shield:{} ", app.session.taint.badge()),
+            Style::default()
+                .fg(shield_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{} ", glyphs.sep), theme.muted_style()),
+        Span::styled(format!("Theme:{}", theme.id), theme.muted_style()),
+    ]);
+
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_keybinds_bar(frame: &mut Frame<'_>, area: Rect, _app: &TuiApp, theme: ThemePalette) {
+    let key_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     let line = Line::from(vec![
-        Span::styled(" F1", Style::default().fg(theme.accent)),
+        Span::styled(" Ctrl+P", key_style),
+        Span::styled(":Palette ", theme.muted_style()),
+        Span::styled("F1", key_style),
         Span::styled(":Chat ", theme.muted_style()),
-        Span::styled("F2/Ctrl+K", Style::default().fg(theme.accent)),
+        Span::styled("F2/Ctrl+K", key_style),
         Span::styled(":Connectors ", theme.muted_style()),
-        Span::styled("F3/Ctrl+O", Style::default().fg(theme.accent)),
+        Span::styled("F3/Ctrl+O", key_style),
         Span::styled(":Settings ", theme.muted_style()),
-        Span::styled("F4/Ctrl+E", Style::default().fg(theme.accent)),
+        Span::styled("F4", key_style),
         Span::styled(":RE Env ", theme.muted_style()),
-        Span::styled("F5", Style::default().fg(theme.accent)),
+        Span::styled("F5", key_style),
         Span::styled(":Sessions ", theme.muted_style()),
-        Span::styled("Ctrl+T", Style::default().fg(theme.accent)),
+        Span::styled("Ctrl+T", key_style),
         Span::styled(":Theme ", theme.muted_style()),
-        Span::styled("Ctrl+H", Style::default().fg(theme.accent)),
+        Span::styled("Ctrl+H", key_style),
         Span::styled(":Help ", theme.muted_style()),
-        Span::styled("Ctrl+Q", Style::default().fg(theme.accent)),
+        Span::styled("Ctrl+Q", key_style),
         Span::styled(":Quit", theme.muted_style()),
     ]);
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_command_palette(
+    frame: &mut Frame<'_>,
+    root: Rect,
+    app: &TuiApp,
+    pal: &CommandPalette,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+    border_type: BorderType,
+) {
+    let area = centered_rect(72, 62, root);
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_active())
+        .title(Span::styled(
+            " Command Palette (Type to filter | Up/Down: select | Enter: run | Esc: close) ",
+            theme.title(),
+        ));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(4)])
+        .split(inner);
+
+    let search = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {} ", glyphs.prompt),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(pal.query.clone(), theme.text()),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(theme.border_inactive())
+            .title(" Search Actions "),
+    );
+    frame.render_widget(search, chunks[0]);
+
+    let cx = (chunks[0].x + 1 + (glyphs.prompt.width() as u16) + 2 + (pal.query.width() as u16))
+        .min(chunks[0].x + chunks[0].width.saturating_sub(2));
+    frame.set_cursor_position(Position::new(cx, chunks[0].y + 1));
+
+    let matches = app.filtered_palette_actions();
+    let sel = if matches.is_empty() {
+        0
+    } else {
+        pal.selected_idx.min(matches.len() - 1)
+    };
+    let items: Vec<ListItem<'_>> = if matches.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  No matching commands.",
+            theme.muted_style(),
+        )))]
+    } else {
+        matches
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| {
+                let is_sel = idx == sel;
+                let base = if is_sel { theme.selected() } else { theme.text() };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!(" [{:<6}] ", a.category),
+                        if is_sel {
+                            base
+                        } else {
+                            Style::default().fg(theme.secondary)
+                        },
+                    ),
+                    Span::styled(format!("{:<46} ", a.title), base),
+                    Span::styled(
+                        a.shortcut,
+                        if is_sel {
+                            base
+                        } else {
+                            Style::default().fg(theme.accent)
+                        },
+                    ),
+                ]))
+                .style(if is_sel { theme.selected() } else { Style::default() })
+            })
+            .collect()
+    };
+
+    let list = List::new(items);
+    frame.render_widget(list, chunks[1]);
+}
+
+fn render_logo_overlay(
+    frame: &mut Frame<'_>,
+    root: Rect,
+    app: &TuiApp,
+    theme: ThemePalette,
+    border_type: BorderType,
+) {
+    let area = centered_rect(64, 58, root);
+    frame.render_widget(Clear, area);
+
+    let no_color = no_color_active(app);
+    let mut lines: Vec<Line<'static>> = vec![Line::from("")];
+    lines.extend(render_logo_ratatui(app.cfg.ui.ascii_only, no_color));
+    lines.push(Line::from(""));
+    lines.push(render_wordmark_line(
+        env!("CARGO_PKG_VERSION"),
+        app.cfg.ui.ascii_only,
+        no_color,
+    ));
+    lines.push(Line::from(Span::styled(
+        "100% Pixel-Perfect Single-Source-of-Truth Emblem (16x14 px -> 16x7 half-blocks)",
+        theme.muted_style(),
+    )));
+    lines.push(Line::from(""));
+
+    if !app.cfg.ui.ascii_only && !no_color {
+        let swatch = |rgb: crate::theme::logo::Rgb, label: &'static str| -> Span<'static> {
+            Span::styled(
+                format!(" {label} {} ", rgb.to_hex()),
+                Style::default()
+                    .fg(Color::Rgb(15, 23, 42))
+                    .bg(rgb.to_ratatui())
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        let dark_swatch = |rgb: crate::theme::logo::Rgb, label: &'static str| -> Span<'static> {
+            Span::styled(
+                format!(" {label} {} ", rgb.to_hex()),
+                Style::default()
+                    .fg(Color::Rgb(241, 245, 249))
+                    .bg(rgb.to_ratatui())
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        lines.push(Line::from(vec![
+            dark_swatch(PALETTE_FORGE_SLATE, "SLATE"),
+            Span::raw(" "),
+            dark_swatch(PALETTE_INNER_BEVEL, "BEVEL"),
+            Span::raw(" "),
+            dark_swatch(PALETTE_STEEL_RIM, "STEEL"),
+        ]));
+        lines.push(Line::from(vec![
+            swatch(PALETTE_REFORGE_CYAN, "CYAN"),
+            Span::raw(" "),
+            swatch(PALETTE_ICE_GLINT, "ICE"),
+            Span::raw(" "),
+            swatch(PALETTE_MOLTEN_AMBER, "AMBER"),
+            Span::raw(" "),
+            swatch(PALETTE_WHITE_HOT_GOLD, "GOLD"),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "CLI Export: reforge logo --svg assets/reforge-logo.svg --png assets/reforge-logo.png",
+        Style::default().fg(theme.accent),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Press Esc or Enter to close",
+        theme.muted_style(),
+    )));
+
+    let card = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(theme.border_active())
+                .title(Span::styled(" REFORGE Brand Emblem & Palette ", theme.title())),
+        );
+    frame.render_widget(card, area);
 }
 
 fn render_approval_modal(
@@ -1149,6 +1960,7 @@ fn render_approval_modal(
     approval: &crate::agent::ApprovalRequest,
     theme: ThemePalette,
     glyphs: GlyphSet,
+    border_type: BorderType,
 ) {
     let area = centered_rect(72, 46, root);
     frame.render_widget(Clear, area);
@@ -1186,29 +1998,57 @@ fn render_approval_modal(
 
     if approval.taint_escalated {
         lines.push(Line::from(vec![
-            Span::styled("[y] Allow Once (careful!)   ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
-            Span::styled("[n] Deny (recommended)", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[y] Allow Once (careful!)   ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[n] Deny (recommended)",
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
     } else {
         lines.push(Line::from(vec![
-            Span::styled("[y] Allow Once   ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            Span::styled("[a] Allow Pattern in Session   ", Style::default().fg(theme.info).add_modifier(Modifier::BOLD)),
-            Span::styled("[n] Deny", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "[y] Allow Once   ",
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[a] Allow Pattern in Session   ",
+                Style::default()
+                    .fg(theme.info)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "[n] Deny",
+                Style::default()
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
     }
 
-    let modal = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(header_color).add_modifier(Modifier::BOLD))
-                .title(if approval.taint_escalated {
-                    " !! PROMPT-INJECTION TAINT CONFIRMATION !! "
-                } else {
-                    " Action Confirmation "
-                }),
-        );
+    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(
+                Style::default()
+                    .fg(header_color)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .title(if approval.taint_escalated {
+                " !! PROMPT-INJECTION TAINT CONFIRMATION !! "
+            } else {
+                " Action Confirmation "
+            }),
+    );
     frame.render_widget(modal, area);
 }
 
@@ -1217,6 +2057,7 @@ fn render_input_modal(
     root: Rect,
     modal: &crate::tui::state::InputModal,
     theme: ThemePalette,
+    border_type: BorderType,
 ) {
     let area = centered_rect(68, 28, root);
     frame.render_widget(Clear, area);
@@ -1224,15 +2065,18 @@ fn render_input_modal(
     let lines = vec![
         Line::from(Span::styled(modal.hint.clone(), theme.muted_style())),
         Line::from(""),
-        Line::from(Span::styled(
-            format!("> {}_", modal.value),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(modal.value.clone(), theme.text()),
+        ]),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter: Confirm | Esc: Cancel",
+            "Enter: Confirm | Left/Right/Home/End: Edit | Ctrl+U: Clear | Esc: Cancel",
             theme.muted_style(),
         )),
     ];
@@ -1240,75 +2084,91 @@ fn render_input_modal(
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(border_type)
             .border_style(theme.border_active())
             .title(Span::styled(format!(" {} ", modal.title), theme.title())),
     );
     frame.render_widget(widget, area);
+
+    let byte_pos = char_to_byte_idx(&modal.value, modal.cursor);
+    let col_offset = modal.value[..byte_pos].width() as u16;
+    let cx = (area.x + 1 + 2 + col_offset).min(area.x + area.width.saturating_sub(2));
+    let cy = (area.y + 1 + 2).min(area.y + area.height.saturating_sub(2));
+    frame.set_cursor_position(Position::new(cx, cy));
 }
 
-fn render_help_overlay(frame: &mut Frame<'_>, root: Rect, theme: ThemePalette) {
-    let area = centered_rect(76, 70, root);
+fn render_help_overlay(
+    frame: &mut Frame<'_>,
+    root: Rect,
+    app: &TuiApp,
+    theme: ThemePalette,
+    border_type: BorderType,
+) {
+    let area = centered_rect(78, 74, root);
     frame.render_widget(Clear, area);
 
     let mut lines = vec![
         Line::from(Span::styled(
-            "REFORGE Quick Reference (Esc or Ctrl+H to close)",
+            "REFORGE Quick Reference (Up/Down/PgUp/PgDn to scroll · Esc/Ctrl+H to close)",
             theme.title(),
         )),
         Line::from(""),
-        Line::from(Span::styled("Global Shortcuts:", Style::default().fg(theme.secondary))),
+        Line::from(Span::styled(
+            "Global Shortcuts & Usability:",
+            Style::default()
+                .fg(theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Ctrl+P            Open fuzzy Command Palette from any tab"),
         Line::from("  F1..F5            Switch tabs (Chat, Connectors, Settings, RE Env, Sessions)"),
         Line::from("  Ctrl+K / Ctrl+O   Jump to Connectors Switchboard / Settings Studio"),
-        Line::from("  Ctrl+E / Ctrl+T   Jump to RE Environment / Cycle Color & Accessibility Theme"),
+        Line::from("  Ctrl+S / Ctrl+T   Jump to Sessions / Cycle 10 Color & Accessibility Themes"),
         Line::from("  Ctrl+N / Ctrl+Q   New Session / Save & Quit"),
+        Line::from("  / (in F2 or F4)   Live filter Connectors or 42+ RE tools (incl. installed/missing)"),
+        Line::from("  Shift+Enter       Insert newline in chat prompt | Ctrl+A/E/W/U line editing"),
+        Line::from("  Mouse             Click tabs, click rows/switches, wheel-scroll active view"),
         Line::from(""),
-        Line::from(Span::styled("Slash Commands:", Style::default().fg(theme.secondary))),
+        Line::from(Span::styled(
+            "Slash Commands:",
+            Style::default()
+                .fg(theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        )),
     ];
     for (cmd, desc) in SLASH_COMMANDS {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {cmd:<18} "), Style::default().fg(theme.accent)),
+            Span::styled(format!("  {cmd:<20} "), Style::default().fg(theme.accent)),
             Span::styled(*desc, theme.text()),
         ]));
     }
 
-    let help = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme.border_active())
-            .title(" Help & Accessibility "),
-    );
-    frame.render_widget(help, area);
-}
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(area.height.saturating_sub(2) as usize) as u16;
+    let scroll = app.help_scroll.min(max_scroll);
 
-fn style_markdown_line(line: &str, theme: ThemePalette) -> Line<'_> {
-    if line.starts_with("### ") || line.starts_with("## ") || line.starts_with("# ") {
-        return Line::from(Span::styled(
-            format!("  {line}"),
-            theme.title(),
-        ));
+    let help = Paragraph::new(lines)
+        .scroll((scroll, 0))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(theme.border_active())
+                .title(" Help, Navigation & Accessibility "),
+        );
+    frame.render_widget(help, area);
+
+    if max_scroll > 0 {
+        let mut sb = ScrollbarState::new(total).position(scroll as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            area,
+            &mut sb,
+        );
     }
-    if line.trim_start().starts_with("```") {
-        return Line::from(Span::styled(format!("  {line}"), theme.muted_style()));
-    }
-    if line.contains("[SEEN]") {
-        return Line::from(Span::styled(
-            format!("  {line}"),
-            Style::default().fg(theme.success),
-        ));
-    }
-    if line.contains("[INFERRED]") {
-        return Line::from(Span::styled(
-            format!("  {line}"),
-            Style::default().fg(theme.warning),
-        ));
-    }
-    if line.contains("[UNKNOWN]") {
-        return Line::from(Span::styled(
-            format!("  {line}"),
-            Style::default().fg(theme.info),
-        ));
-    }
-    Line::from(Span::styled(format!("  {line}"), theme.text()))
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

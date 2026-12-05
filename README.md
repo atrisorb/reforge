@@ -1,8 +1,16 @@
-# Reforge (`reforge`)
+<p align="center">
+  <img src="assets/reforge-logo.svg" alt="REFORGE Logo" width="128" height="112" />
+</p>
 
-**Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering.**
+<h1 align="center">Reforge (<code>reforge</code>)</h1>
+
+<p align="center">
+  <strong>Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering.</strong>
+</p>
 
 Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast native binary for **Windows, macOS, and Linux** with zero runtime dependencies.
+
+> **100% Pixel-Perfect Brand Identity**: The official `16x14` REFORGE emblem (`assets/reforge-logo.svg` & `assets/reforge-logo.png`) and its 24-bit TrueColor half-block terminal rendering (`▀`/`▄`/`█`) are generated from the **exact same single-source pixel matrix and RGB palette** (`src/theme/logo.rs`), verified mathematically pixel-for-pixel by automated tests. Run `reforge logo` (or `/logo` inside TUI) to inspect or export it anytime.
 
 ## Highlights
 
@@ -41,9 +49,10 @@ Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast nati
 - **Supercharged `atrisorb/driftwatch` + `Context7` Harmony (`reforge drift`, `reforge docs`)**:
   - Auto-discovers local `atrisorb/driftwatch` MCP server (`get_digest`, `assess_update`, `add_platform`) AND provides a pure-Rust multi-registry auditor (npm, crates.io, PyPI, GitHub) that extracts exact dependency versions directly from compiled binaries or extracted bundles.
   - Native JSON-RPC/SSE Context7 client with local sandbox disk cache tuned for RE comprehension and clean-room rebuilds.
-- **Universal In-CLI Visual Configuration & Accessibility**:
-  - Edit providers, endpoints, masked API keys, models, themes, accessibility modes, safety profiles, and RE settings directly inside the TUI (`F3` / `Ctrl+O`) and persist to **User Scope** (`[u]`) or **Project Scope** (`[p]`).
-  - 8 curated themes including **WCAG AAA High-Contrast Dark/Light**, **Okabe-Ito Colorblind Safe**, and **Monochrome / `NO_COLOR`** plus `--ascii`, reduced motion, and full keyboard-only navigation.
+- **Universal In-CLI Visual Configuration, Ergonomics & Accessibility**:
+  - Edit providers, endpoints, masked API keys, models, themes, accessibility modes, safety profiles, and RE settings directly inside the TUI (`F3` / `Ctrl+O`) with a **live theme color swatch & WCAG 2.1 contrast grade**, and persist to **User Scope** (`[u]`) or **Project Scope** (`[p]`).
+  - **10 curated themes**: `Obsidian RE`, `Forge Ember` (official brand palette), `Tokyo Night RE`, `Catppuccin Mocha`, `Nord Arctic`, `Solarized Dark`, **WCAG AAA High-Contrast Dark/Light**, **Okabe-Ito Colorblind Safe**, and **Monochrome / `NO_COLOR`** plus `--ascii`, reduced motion, rounded modern borders, and vertical scrollbars on every panel.
+  - **State-of-the-Art TUI UX**: Startup Welcome Hero with the exact pixel-perfect logo, fuzzy **Command Palette (`Ctrl+P`)**, stateful Markdown + syntax-accented code blocks & inline `[SEEN]`/`[INFERRED]`/`[UNKNOWN]` badges, visual **Context Budget gauge**, UTF-8 cursor-aware multiline input (`Shift+Enter`, `Left`/`Right`/`Home`/`End`/`Ctrl+A`/`E`/`W`/`U`), live `/` search filters on Connectors & 42+ RE tools, selectable slash-command autocomplete, and full mouse support (click tabs, click rows/switches, wheel-scroll active panes).
 
 ## Quick Start
 
@@ -76,14 +85,13 @@ reforge ask "Summarize imported capabilities and embedded strings" --file ./app.
 
 | Key | Action |
 | --- | --- |
-| `F1` .. `F5` | Switch tabs: Chat, Connectors, Settings, RE Env, Sessions |
-| `Ctrl+K` | Open Connectors Switchboard (live ON/OFF toggles per conversation) |
-| `Ctrl+O` | Open Universal Settings Studio (`u` Save User / `p` Save Project) |
-| `Ctrl+E` | Open Host Self-Awareness & RE Toolchain Workbench |
-| `Ctrl+T` | Cycle Visual & Accessibility Themes |
-| `Ctrl+N` | Start New Session |
-| `Ctrl+H` | Toggle Help Overlay |
-| `Ctrl+Q` | Save Session & Quit |
+| `Ctrl+P` | Open fuzzy **Command Palette** from any tab |
+| `F1` .. `F5` | Switch tabs: Chat, Connectors, Settings, RE Env, Sessions (also mouse-clickable) |
+| `Ctrl+K` / `Ctrl+O` | Jump to Connectors Switchboard / Universal Settings Studio (`u` User / `p` Project) |
+| `/` (in `F2` / `F4`) | Live search/filter Connectors or 42+ RE tools (`installed`, `missing`, category, name) |
+| `Shift+Enter` | Insert newline in chat prompt (`Ctrl+A`/`E`/`W`/`U`, `Left`/`Right`/`Home`/`End`) |
+| `Ctrl+T` | Cycle 10 Visual & Accessibility Themes live |
+| `Ctrl+N` / `Ctrl+H` / `Ctrl+Q` | New Session / Scrollable Help Overlay / Save Session & Quit |
 
 ## LLM Context Hygiene, Prompt-Injection Defense & Environment Symbiosis
 

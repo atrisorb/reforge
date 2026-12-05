@@ -1,5 +1,6 @@
 //! Interactive full-screen TUI runner, keyboard/mouse dispatch, and slash-command router.
 
+pub mod markdown;
 pub mod render;
 pub mod state;
 
@@ -15,11 +16,11 @@ use crate::session::ChatMessage;
 use crate::theme::{next_theme_id, select_glyphs};
 use crate::tui::render::{build_settings_rows, draw};
 use crate::tui::state::{
-    ActiveTab, InputModal, LiveToolEntry, PromptPurpose, SLASH_COMMANDS, SettingsCategory, TuiApp,
+    ActiveTab, CommandPalette, InputModal, LiveToolEntry, PromptPurpose, SettingsCategory, TuiApp,
 };
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseEventKind,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -67,7 +68,7 @@ pub async fn run_tui(
     let mut tick = tokio::time::interval(Duration::from_millis(120));
 
     let loop_result: Result<()> = loop {
-        terminal.draw(|f| draw(f, &app))?;
+        terminal.draw(|f| draw(f, &mut app))?;
 
         if app.should_quit {
             break Ok(());
@@ -77,6 +78,12 @@ pub async fn run_tui(
             _ = tick.tick() => {
                 if app.is_busy {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                }
+                if app.toast_ticks > 0 {
+                    app.toast_ticks -= 1;
+                    if app.toast_ticks == 0 {
+                        app.status_toast = None;
+                    }
                 }
             }
             Some(note) = ui_note_rx.recv() => {
@@ -91,16 +98,7 @@ pub async fn run_tui(
                         handle_key_event(&mut app, key, &agent_tx, &ui_note_tx);
                     }
                     Some(Ok(Event::Mouse(mouse))) if app.cfg.ui.mouse_enabled => {
-                        match mouse.kind {
-                            MouseEventKind::ScrollUp => {
-                                app.auto_scroll = false;
-                                app.chat_scroll = app.chat_scroll.saturating_sub(3);
-                            }
-                            MouseEventKind::ScrollDown => {
-                                app.chat_scroll = app.chat_scroll.saturating_add(3);
-                            }
-                            _ => {}
-                        }
+                        handle_mouse_event(&mut app, mouse);
                     }
                     Some(Err(e)) => break Err(e.into()),
                     None => break Ok(()),
@@ -232,18 +230,47 @@ fn handle_key_event(
         return;
     }
 
-    // 3. Help overlay
-    if app.show_help_overlay {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
-            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('h'))
-        {
-            app.show_help_overlay = false;
+    // 2b. Interactive Command Palette (Ctrl+P)
+    if app.command_palette.is_some() {
+        handle_command_palette_key(app, key, agent_tx);
+        return;
+    }
+
+    // 2c. Pixel-Perfect Logo Showcase Overlay (/logo)
+    if app.show_logo_overlay {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+            app.show_logo_overlay = false;
         }
         return;
     }
 
-    // Clear stale status toast on normal navigation
-    app.status_toast = None;
+    // 3. Help overlay (scrollable)
+    if app.show_help_overlay {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                app.show_help_overlay = false;
+                app.help_scroll = 0;
+            }
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.show_help_overlay = false;
+                app.help_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.help_scroll = app.help_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.help_scroll = app.help_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                app.help_scroll = app.help_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                app.help_scroll = app.help_scroll.saturating_add(8);
+            }
+            _ => {}
+        }
+        return;
+    }
 
     // 4. Global shortcuts
     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -260,6 +287,10 @@ fn handle_key_event(
                 }
                 return;
             }
+            KeyCode::Char('p') => {
+                app.command_palette = Some(CommandPalette::default());
+                return;
+            }
             KeyCode::Char('k') => {
                 app.active_tab = ActiveTab::Connectors;
                 return;
@@ -268,7 +299,7 @@ fn handle_key_event(
                 app.active_tab = ActiveTab::Settings;
                 return;
             }
-            KeyCode::Char('e') => {
+            KeyCode::Char('e') if app.active_tab != ActiveTab::Chat => {
                 app.active_tab = ActiveTab::Environment;
                 return;
             }
@@ -285,6 +316,7 @@ fn handle_key_event(
             }
             KeyCode::Char('h') => {
                 app.show_help_overlay = true;
+                app.help_scroll = 0;
                 return;
             }
             KeyCode::Char('n') => {
@@ -339,28 +371,337 @@ fn handle_key_event(
     }
 }
 
+fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
+    // Scroll wheel adapts to active overlay or active tab
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if app.show_help_overlay {
+                app.help_scroll = app.help_scroll.saturating_sub(3);
+                return;
+            }
+            if let Some(ref mut pal) = app.command_palette {
+                pal.selected_idx = pal.selected_idx.saturating_sub(1);
+                return;
+            }
+            match app.active_tab {
+                ActiveTab::Chat => {
+                    app.auto_scroll = false;
+                    app.chat_scroll = app.chat_scroll.saturating_sub(3);
+                }
+                ActiveTab::Connectors => {
+                    app.connector_idx = app.connector_idx.saturating_sub(1);
+                }
+                ActiveTab::Settings => {
+                    app.settings_idx = app.settings_idx.saturating_sub(1);
+                }
+                ActiveTab::Environment => {
+                    app.env_tool_idx = app.env_tool_idx.saturating_sub(1);
+                }
+                ActiveTab::Sessions => {
+                    app.session_list_idx = app.session_list_idx.saturating_sub(1);
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if app.show_help_overlay {
+                app.help_scroll = app.help_scroll.saturating_add(3);
+                return;
+            }
+            if app.command_palette.is_some() {
+                let len = app.filtered_palette_actions().len();
+                if let Some(ref mut pal) = app.command_palette
+                    && len > 0
+                {
+                    pal.selected_idx = (pal.selected_idx + 1).min(len - 1);
+                }
+                return;
+            }
+            match app.active_tab {
+                ActiveTab::Chat => {
+                    let next = app.chat_scroll.saturating_add(3);
+                    if next >= app.chat_max_scroll {
+                        app.chat_scroll = app.chat_max_scroll;
+                        app.auto_scroll = true;
+                    } else {
+                        app.chat_scroll = next;
+                    }
+                }
+                ActiveTab::Connectors => {
+                    let len = app.filtered_connectors().len();
+                    if len > 0 {
+                        app.connector_idx = (app.connector_idx + 1).min(len - 1);
+                    }
+                }
+                ActiveTab::Settings => {
+                    let glyphs = select_glyphs(app.cfg.ui.ascii_only, app.cfg.ui.reduced_motion);
+                    let len = build_settings_rows(app, glyphs).len();
+                    if len > 0 {
+                        app.settings_idx = (app.settings_idx + 1).min(len - 1);
+                    }
+                }
+                ActiveTab::Environment => {
+                    let len = app.filtered_env_tools().len();
+                    if len > 0 {
+                        app.env_tool_idx = (app.env_tool_idx + 1).min(len - 1);
+                    }
+                }
+                ActiveTab::Sessions => {
+                    let len = app.sessions_cache.len();
+                    if len > 0 {
+                        app.session_list_idx = (app.session_list_idx + 1).min(len - 1);
+                    }
+                }
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.pending_approval.is_some()
+                || app.input_modal.is_some()
+                || app.command_palette.is_some()
+            {
+                return;
+            }
+            if app.show_help_overlay {
+                app.show_help_overlay = false;
+                return;
+            }
+            if app.show_logo_overlay {
+                app.show_logo_overlay = false;
+                return;
+            }
+
+            let col = mouse.column;
+            let row = mouse.row;
+
+            // Click on top tab bar switches tabs directly
+            let hdr = app.hitboxes.header;
+            if row >= hdr.y && row < hdr.y + hdr.height && hdr.width > 0 {
+                // Approximate tab spans inside the top bar
+                let rel_x = col.saturating_sub(hdr.x + 1);
+                let tab = if rel_x < 12 {
+                    ActiveTab::Chat
+                } else if rel_x < 34 {
+                    ActiveTab::Connectors
+                } else if rel_x < 48 {
+                    ActiveTab::Settings
+                } else if rel_x < 68 {
+                    ActiveTab::Environment
+                } else {
+                    ActiveTab::Sessions
+                };
+                if tab == ActiveTab::Sessions {
+                    app.sessions_cache = app.session_store.list();
+                }
+                app.active_tab = tab;
+                return;
+            }
+
+            // Click inside primary list/table area selects (or toggles connector switch)
+            let list = app.hitboxes.list_inner;
+            if col >= list.x
+                && col < list.x + list.width
+                && row >= list.y
+                && row < list.y + list.height
+            {
+                let rel_row = (row - list.y) as usize;
+                match app.active_tab {
+                    ActiveTab::Connectors => {
+                        let offset = app.connector_list_state.offset();
+                        let target = offset + rel_row;
+                        let filtered_ids: Vec<String> = app
+                            .filtered_connectors()
+                            .into_iter()
+                            .map(|c| c.id.clone())
+                            .collect();
+                        if let Some(id) = filtered_ids.get(target).cloned() {
+                            let clicked_switch = col.saturating_sub(list.x) <= 9;
+                            if clicked_switch || app.connector_idx == target {
+                                let on = app.session.toggle_connector(&id);
+                                app.persist_session();
+                                app.notify(format!(
+                                    "Connector '{id}' turned {} live.",
+                                    if on { "ON" } else { "OFF" }
+                                ));
+                            }
+                            app.connector_idx = target;
+                        }
+                    }
+                    ActiveTab::Settings => {
+                        let offset = app.settings_list_state.offset();
+                        let target = offset + rel_row;
+                        let glyphs =
+                            select_glyphs(app.cfg.ui.ascii_only, app.cfg.ui.reduced_motion);
+                        let len = build_settings_rows(app, glyphs).len();
+                        if target < len {
+                            if app.settings_idx == target {
+                                activate_setting_row(app);
+                            } else {
+                                app.settings_idx = target;
+                            }
+                        }
+                    }
+                    ActiveTab::Environment => {
+                        // Account for 1-row table header inside list_inner
+                        if rel_row >= 1 {
+                            let offset = app.env_table_state.offset();
+                            let target = offset + (rel_row - 1);
+                            let len = app.filtered_env_tools().len();
+                            if target < len {
+                                app.env_tool_idx = target;
+                            }
+                        }
+                    }
+                    ActiveTab::Sessions => {
+                        let offset = app.session_list_state.offset();
+                        let target = offset + rel_row;
+                        if target < app.sessions_cache.len() {
+                            app.session_list_idx = target;
+                        }
+                    }
+                    ActiveTab::Chat => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_command_palette_key(
+    app: &mut TuiApp,
+    key: KeyEvent,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    let matches = app.filtered_palette_actions();
+    let count = matches.len();
+    match key.code {
+        KeyCode::Esc => {
+            app.command_palette = None;
+        }
+        KeyCode::Up => {
+            if let Some(ref mut pal) = app.command_palette {
+                pal.selected_idx = pal.selected_idx.saturating_sub(1);
+            }
+        }
+        KeyCode::Down => {
+            if let Some(ref mut pal) = app.command_palette
+                && count > 0
+            {
+                pal.selected_idx = (pal.selected_idx + 1).min(count - 1);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(ref mut pal) = app.command_palette {
+                pal.query.pop();
+                pal.selected_idx = 0;
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(ref mut pal) = app.command_palette {
+                pal.query.push(c);
+                pal.selected_idx = 0;
+            }
+        }
+        KeyCode::Enter => {
+            let selected = app
+                .command_palette
+                .as_ref()
+                .and_then(|p| matches.get(p.selected_idx).copied());
+            app.command_palette = None;
+            if let Some(action) = selected {
+                match action.slash_cmd {
+                    "/env-tab" => app.active_tab = ActiveTab::Environment,
+                    "/sessions-tab" => {
+                        app.sessions_cache = app.session_store.list();
+                        app.active_tab = ActiveTab::Sessions;
+                    }
+                    "/import-modal" => {
+                        app.input_modal = Some(InputModal::new(
+                            "Import Foreign Skill / MCP / Plugin",
+                            "Path to SKILL.md, mcp_config.json, plugin dir, or .md rules:",
+                            "",
+                            PromptPurpose::ImportConnector {
+                                scope: app.connector_import_scope,
+                            },
+                        ));
+                    }
+                    cmd => execute_slash_command(app, cmd, agent_tx),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn handle_chat_key(
     app: &mut TuiApp,
     key: KeyEvent,
     agent_tx: &mpsc::UnboundedSender<AgentEvent>,
 ) {
+    // Ctrl editing shortcuts inside chat prompt
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('a') => {
+                app.input_move_home();
+                return;
+            }
+            KeyCode::Char('e') => {
+                app.input_move_end();
+                return;
+            }
+            KeyCode::Char('w') => {
+                app.input_delete_word();
+                return;
+            }
+            KeyCode::Char('u') => {
+                app.input_clear();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let ac_matches = app.slash_autocomplete_matches();
+    let ac_active = !ac_matches.is_empty();
+
     match key.code {
         KeyCode::PageUp => {
             app.auto_scroll = false;
             app.chat_scroll = app.chat_scroll.saturating_sub(8);
         }
         KeyCode::PageDown => {
-            app.chat_scroll = app.chat_scroll.saturating_add(8);
+            let next = app.chat_scroll.saturating_add(8);
+            if next >= app.chat_max_scroll {
+                app.chat_scroll = app.chat_max_scroll;
+                app.auto_scroll = true;
+            } else {
+                app.chat_scroll = next;
+            }
         }
-        KeyCode::End => {
+        KeyCode::End if app.input.is_empty() => {
             app.auto_scroll = true;
         }
-        KeyCode::Tab if app.input.starts_with('/') => {
-            let prefix = app.input.split_whitespace().next().unwrap_or("/");
-            if let Some((cmd, _)) = SLASH_COMMANDS.iter().find(|(c, _)| c.starts_with(prefix)) {
-                let first_word = cmd.split_whitespace().next().unwrap_or(cmd);
-                app.input = format!("{first_word} ");
-            }
+        KeyCode::Home => app.input_move_home(),
+        KeyCode::End => app.input_move_end(),
+        KeyCode::Left => app.input_move_left(),
+        KeyCode::Right => app.input_move_right(),
+        KeyCode::Delete => app.input_delete(),
+        KeyCode::Tab if ac_active => {
+            let idx = app.autocomplete_idx.min(ac_matches.len() - 1);
+            let cmd = ac_matches[idx].0;
+            let first_word = cmd.split_whitespace().next().unwrap_or(cmd);
+            app.set_input(format!("{first_word} "));
+        }
+        KeyCode::BackTab if ac_active => {
+            app.autocomplete_idx = if app.autocomplete_idx == 0 {
+                ac_matches.len() - 1
+            } else {
+                app.autocomplete_idx - 1
+            };
+        }
+        KeyCode::Up if ac_active => {
+            app.autocomplete_idx = app.autocomplete_idx.saturating_sub(1);
+        }
+        KeyCode::Down if ac_active => {
+            app.autocomplete_idx = (app.autocomplete_idx + 1).min(ac_matches.len() - 1);
         }
         KeyCode::Up => {
             if !app.input_history.is_empty() {
@@ -369,34 +710,54 @@ fn handle_chat_key(
                     Some(i) => i.saturating_sub(1),
                 };
                 app.history_idx = Some(next_idx);
-                app.input = app.input_history[next_idx].clone();
+                let val = app.input_history[next_idx].clone();
+                app.set_input(val);
             }
         }
         KeyCode::Down => {
             if let Some(i) = app.history_idx {
                 if i + 1 < app.input_history.len() {
                     app.history_idx = Some(i + 1);
-                    app.input = app.input_history[i + 1].clone();
+                    let val = app.input_history[i + 1].clone();
+                    app.set_input(val);
                 } else {
                     app.history_idx = None;
-                    app.input.clear();
+                    app.input_clear();
                 }
             }
         }
-        KeyCode::Backspace => {
-            app.input.pop();
+        KeyCode::Backspace => app.input_backspace(),
+        KeyCode::Enter
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            app.input_insert_char('\n');
         }
-        KeyCode::Char(c) => {
-            app.input.push(c);
-        }
+        KeyCode::Char(c) => app.input_insert_char(c),
         KeyCode::Enter if !app.is_busy => {
-            let text = app.input.trim().to_owned();
-            if text.is_empty() {
+            // If autocomplete is highlighted on a partial slash command, accept & run if parameterless
+            let raw_text = app.input.trim().to_owned();
+            if raw_text.is_empty() {
                 return;
             }
+            let text = if ac_active
+                && let Some((cmd, _)) = ac_matches.get(app.autocomplete_idx)
+                && !raw_text.contains(' ')
+            {
+                let first_word = cmd.split_whitespace().next().unwrap_or(cmd);
+                if raw_text != first_word && cmd.contains('<') {
+                    // Command needs arguments -> autocomplete into input box instead of failing
+                    app.set_input(format!("{first_word} "));
+                    return;
+                }
+                first_word.to_owned()
+            } else {
+                raw_text
+            };
+
             app.input_history.push(text.clone());
             app.history_idx = None;
-            app.input.clear();
+            app.input_clear();
 
             if text.starts_with('/') {
                 execute_slash_command(app, &text, agent_tx);
@@ -418,7 +779,13 @@ fn execute_slash_command(
     let arg = parts.next().unwrap_or("").trim();
 
     match cmd.as_str() {
-        "/help" => app.show_help_overlay = true,
+        "/help" => {
+            app.show_help_overlay = true;
+            app.help_scroll = 0;
+        }
+        "/logo" => {
+            app.show_logo_overlay = true;
+        }
         "/connectors" => app.active_tab = ActiveTab::Connectors,
         "/settings" => app.active_tab = ActiveTab::Settings,
         "/env" => {
@@ -484,12 +851,12 @@ fn execute_slash_command(
         }
         "/triage" => {
             if arg.is_empty() {
-                app.input_modal = Some(InputModal {
-                    title: "Quick Native RE Triage".to_owned(),
-                    hint: "Enter path to binary/APK/ASAR/WASM/SQLite/PCAP/firmware file:".to_owned(),
-                    value: String::new(),
-                    purpose: PromptPurpose::QuickTriage,
-                });
+                app.input_modal = Some(InputModal::new(
+                    "Quick Native RE Triage",
+                    "Enter path to binary/APK/ASAR/WASM/SQLite/PCAP/firmware file:",
+                    "",
+                    PromptPurpose::QuickTriage,
+                ));
             } else {
                 run_quick_triage_into_chat(app, Path::new(arg));
             }
@@ -636,14 +1003,14 @@ fn execute_slash_command(
         }
         "/import" => {
             if arg.is_empty() {
-                app.input_modal = Some(InputModal {
-                    title: "Import Foreign Skill / MCP / Plugin".to_owned(),
-                    hint: "Path to SKILL.md, mcp_config.json, plugin dir, or .md rules:".to_owned(),
-                    value: String::new(),
-                    purpose: PromptPurpose::ImportConnector {
+                app.input_modal = Some(InputModal::new(
+                    "Import Foreign Skill / MCP / Plugin",
+                    "Path to SKILL.md, mcp_config.json, plugin dir, or .md rules:",
+                    "",
+                    PromptPurpose::ImportConnector {
                         scope: app.connector_import_scope,
                     },
-                });
+                ));
             } else {
                 run_connector_import(app, Path::new(arg), app.connector_import_scope);
             }
@@ -860,8 +1227,44 @@ fn submit_user_prompt(
 }
 
 fn handle_connectors_key(app: &mut TuiApp, key: KeyEvent) {
-    let count = app.registry.all().len();
+    if app.connector_filter_active {
+        match key.code {
+            KeyCode::Esc => {
+                app.connector_filter.clear();
+                app.connector_filter_active = false;
+                app.connector_idx = 0;
+            }
+            KeyCode::Enter => {
+                app.connector_filter_active = false;
+            }
+            KeyCode::Backspace => {
+                app.connector_filter.pop();
+                app.connector_idx = 0;
+            }
+            KeyCode::Char(c) => {
+                app.connector_filter.push(c);
+                app.connector_idx = 0;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let filtered_ids: Vec<String> = app
+        .filtered_connectors()
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let count = filtered_ids.len();
+
     match key.code {
+        KeyCode::Char('/') => {
+            app.connector_filter_active = true;
+        }
+        KeyCode::Esc if !app.connector_filter.is_empty() => {
+            app.connector_filter.clear();
+            app.connector_idx = 0;
+        }
         KeyCode::Up | KeyCode::Char('k') => {
             app.connector_idx = app.connector_idx.saturating_sub(1);
         }
@@ -871,7 +1274,7 @@ fn handle_connectors_key(app: &mut TuiApp, key: KeyEvent) {
             }
         }
         KeyCode::Char(' ') | KeyCode::Enter => {
-            if let Some(id) = app.registry.all().get(app.connector_idx).map(|c| c.id.clone()) {
+            if let Some(id) = filtered_ids.get(app.connector_idx).cloned() {
                 let on = app.session.toggle_connector(&id);
                 app.persist_session();
                 app.notify(format!(
@@ -891,20 +1294,20 @@ fn handle_connectors_key(app: &mut TuiApp, key: KeyEvent) {
             ));
         }
         KeyCode::Char('i') => {
-            app.input_modal = Some(InputModal {
-                title: format!(
+            app.input_modal = Some(InputModal::new(
+                format!(
                     "Deterministic Connector Import ({} Scope)",
                     app.connector_import_scope.label()
                 ),
-                hint: "Enter path to SKILL.md, MCP JSON, plugin folder, or rules file:".to_owned(),
-                value: String::new(),
-                purpose: PromptPurpose::ImportConnector {
+                "Enter path to SKILL.md, MCP JSON, plugin folder, or rules file:",
+                "",
+                PromptPurpose::ImportConnector {
                     scope: app.connector_import_scope,
                 },
-            });
+            ));
         }
         KeyCode::Char('d') => {
-            if let Some(id) = app.registry.all().get(app.connector_idx).map(|c| c.id.clone()) {
+            if let Some(id) = filtered_ids.get(app.connector_idx).cloned() {
                 match app.registry.remove(&id) {
                     Ok(()) => {
                         app.session.enabled_connectors.remove(&id);
@@ -964,12 +1367,12 @@ fn handle_settings_key(
             Err(e) => app.notify(format!("Failed saving Project config: {e}")),
         },
         KeyCode::Char('a') if app.settings_cat == SettingsCategory::Providers => {
-            app.input_modal = Some(InputModal {
-                title: "Add Custom Provider".to_owned(),
-                hint: "Enter new provider ID slug (e.g. my-vllm, claude-proxy):".to_owned(),
-                value: String::new(),
-                purpose: PromptPurpose::AddCustomProvider,
-            });
+            app.input_modal = Some(InputModal::new(
+                "Add Custom Provider",
+                "Enter new provider ID slug (e.g. my-vllm, claude-proxy):",
+                "",
+                PromptPurpose::AddCustomProvider,
+            ));
         }
         KeyCode::Char('t') if app.settings_cat == SettingsCategory::Providers => {
             if let Some(pid) = app.focused_provider_id()
@@ -1173,19 +1576,49 @@ fn activate_setting_row(app: &mut TuiApp) {
 }
 
 fn open_edit_modal(app: &mut TuiApp, title: &str, field_key: &str, value: String) {
-    app.input_modal = Some(InputModal {
-        title: format!("Edit {title}"),
-        hint: format!("Key: {field_key}"),
+    app.input_modal = Some(InputModal::new(
+        format!("Edit {title}"),
+        format!("Key: {field_key}"),
         value,
-        purpose: PromptPurpose::EditSetting {
+        PromptPurpose::EditSetting {
             field_key: field_key.to_owned(),
         },
-    });
+    ));
 }
 
 fn handle_environment_key(app: &mut TuiApp, key: KeyEvent) {
-    let total = app.env.tools.len();
+    if app.env_filter_active {
+        match key.code {
+            KeyCode::Esc => {
+                app.env_filter.clear();
+                app.env_filter_active = false;
+                app.env_tool_idx = 0;
+            }
+            KeyCode::Enter => {
+                app.env_filter_active = false;
+            }
+            KeyCode::Backspace => {
+                app.env_filter.pop();
+                app.env_tool_idx = 0;
+            }
+            KeyCode::Char(c) => {
+                app.env_filter.push(c);
+                app.env_tool_idx = 0;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let total = app.filtered_env_tools().len();
     match key.code {
+        KeyCode::Char('/') => {
+            app.env_filter_active = true;
+        }
+        KeyCode::Esc if !app.env_filter.is_empty() => {
+            app.env_filter.clear();
+            app.env_tool_idx = 0;
+        }
         KeyCode::Up | KeyCode::Char('k') => {
             app.env_tool_idx = app.env_tool_idx.saturating_sub(1);
         }
@@ -1203,12 +1636,12 @@ fn handle_environment_key(app: &mut TuiApp, key: KeyEvent) {
             ));
         }
         KeyCode::Char('t') => {
-            app.input_modal = Some(InputModal {
-                title: "Instant Native RE Triage".to_owned(),
-                hint: "Enter file path to triage (0 LLM tokens used):".to_owned(),
-                value: String::new(),
-                purpose: PromptPurpose::QuickTriage,
-            });
+            app.input_modal = Some(InputModal::new(
+                "Instant Native RE Triage",
+                "Enter file path to triage (0 LLM tokens used):",
+                "",
+                PromptPurpose::QuickTriage,
+            ));
         }
         KeyCode::Char('w') => {
             app.launch_setup_after_exit = true;
@@ -1252,12 +1685,12 @@ fn handle_sessions_key(app: &mut TuiApp, key: KeyEvent) {
                 .join(format!("reforge-report-{}.md", &app.session.id[..8]))
                 .display()
                 .to_string();
-            app.input_modal = Some(InputModal {
-                title: "Export Session Markdown RE Report".to_owned(),
-                hint: "Destination file path:".to_owned(),
-                value: default_path,
-                purpose: PromptPurpose::ExportSession,
-            });
+            app.input_modal = Some(InputModal::new(
+                "Export Session Markdown RE Report",
+                "Destination file path:",
+                default_path,
+                PromptPurpose::ExportSession,
+            ));
         }
         KeyCode::Char('d') => {
             if let Some(summary) = app.sessions_cache.get(app.session_list_idx).cloned() {
@@ -1272,18 +1705,63 @@ fn handle_sessions_key(app: &mut TuiApp, key: KeyEvent) {
 }
 
 fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if let Some(ref mut m) = app.input_modal {
+            match key.code {
+                KeyCode::Char('a') => {
+                    m.move_home();
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    m.move_end();
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    m.clear();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
             app.input_modal = None;
         }
+        KeyCode::Left => {
+            if let Some(ref mut m) = app.input_modal {
+                m.move_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(ref mut m) = app.input_modal {
+                m.move_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(ref mut m) = app.input_modal {
+                m.move_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(ref mut m) = app.input_modal {
+                m.move_end();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(ref mut m) = app.input_modal {
+                m.delete();
+            }
+        }
         KeyCode::Backspace => {
             if let Some(ref mut m) = app.input_modal {
-                m.value.pop();
+                m.backspace();
             }
         }
         KeyCode::Char(c) => {
             if let Some(ref mut m) = app.input_modal {
-                m.value.push(c);
+                m.insert_char(c);
             }
         }
         KeyCode::Enter => {

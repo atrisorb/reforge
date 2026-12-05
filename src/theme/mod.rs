@@ -1,9 +1,12 @@
-//! Curated visual themes and accessibility glyph sets for `reforge`.
+//! Curated visual themes, pixel-perfect brand logo, and accessibility glyph sets for `reforge`.
 //!
-//! Includes standard dark themes, WCAG AAA high-contrast dark/light themes,
+//! Includes standard dark themes, Forge Ember, Tokyo Night, WCAG AAA high-contrast dark/light themes,
 //! an Okabe-Ito colorblind-safe theme, and a `NO_COLOR`/monochrome ASCII mode.
 
+pub mod logo;
+
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::BorderType;
 use serde::{Deserialize, Serialize};
 
 /// Semantic color palette used across all TUI widgets.
@@ -206,6 +209,30 @@ pub const fn select_glyphs(ascii_only: bool, reduced_motion: bool) -> GlyphSet {
     }
 }
 
+/// Select appropriate border style (modern rounded borders in Unicode mode, plain in ASCII).
+#[must_use]
+pub const fn select_border_type(ascii_only: bool) -> BorderType {
+    if ascii_only {
+        BorderType::Plain
+    } else {
+        BorderType::Rounded
+    }
+}
+
+/// Format token counts compactly for status bars (e.g. `842`, `12.4k`, `1.2M`).
+#[must_use]
+pub fn format_compact_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else if n >= 1_000 {
+        format!("{:.2}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// Built-in theme presets.
 pub const ALL_THEMES: &[ThemePalette] = &[
     ThemePalette {
@@ -226,6 +253,44 @@ pub const ALL_THEMES: &[ThemePalette] = &[
         border_focus: Color::Rgb(56, 211, 248),
         selection_bg: Color::Rgb(30, 58, 95),
         selection_fg: Color::Rgb(255, 255, 255),
+    },
+    ThemePalette {
+        id: "forge-ember",
+        name: "Forge Ember",
+        description: "Official REFORGE brand theme (deep forge slate, cyan steel & molten amber)",
+        bg: Color::Reset,
+        surface: Color::Rgb(15, 23, 42),
+        fg: Color::Rgb(241, 245, 249),
+        muted: Color::Rgb(148, 163, 184),
+        accent: Color::Rgb(56, 211, 248),
+        secondary: Color::Rgb(245, 158, 11),
+        success: Color::Rgb(52, 211, 153),
+        warning: Color::Rgb(254, 240, 138),
+        danger: Color::Rgb(251, 113, 133),
+        info: Color::Rgb(186, 230, 253),
+        border: Color::Rgb(71, 85, 105),
+        border_focus: Color::Rgb(245, 158, 11),
+        selection_bg: Color::Rgb(30, 41, 59),
+        selection_fg: Color::Rgb(186, 230, 253),
+    },
+    ThemePalette {
+        id: "tokyo-night",
+        name: "Tokyo Night RE",
+        description: "Crisp deep-indigo developer workbench with high-clarity syntax contrast",
+        bg: Color::Reset,
+        surface: Color::Rgb(26, 27, 38),
+        fg: Color::Rgb(192, 202, 245),
+        muted: Color::Rgb(120, 128, 164),
+        accent: Color::Rgb(122, 162, 247),
+        secondary: Color::Rgb(187, 154, 247),
+        success: Color::Rgb(158, 206, 106),
+        warning: Color::Rgb(224, 175, 104),
+        danger: Color::Rgb(247, 118, 142),
+        info: Color::Rgb(125, 207, 255),
+        border: Color::Rgb(59, 66, 97),
+        border_focus: Color::Rgb(125, 207, 255),
+        selection_bg: Color::Rgb(40, 52, 87),
+        selection_fg: Color::Rgb(235, 240, 255),
     },
     ThemePalette {
         id: "catppuccin",
