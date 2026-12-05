@@ -335,7 +335,7 @@ impl DriftwatchBridge {
             DepEcosystem::Cargo => self.fetch_crates_io_latest(&dep.name).await,
             DepEcosystem::Pypi => self.fetch_pypi_latest(&dep.name).await,
             DepEcosystem::Github => self.fetch_github_latest(&dep.name).await,
-            DepEcosystem::Go => None,
+            DepEcosystem::Go => self.fetch_go_latest(&dep.name).await,
         };
 
         let (severity, summary) = match (&dep.version, &latest) {
@@ -375,7 +375,10 @@ impl DriftwatchBridge {
         let ver = val["version"].as_str()?.to_owned();
         let deprecated = val["deprecated"].as_str();
         let note = match deprecated {
-            Some(msg) if !msg.is_empty() => format!("DEPRECATED: {}", &msg[..msg.len().min(80)]),
+            Some(msg) if !msg.is_empty() => {
+                let clipped: String = msg.chars().take(80).collect();
+                format!("DEPRECATED: {clipped}")
+            }
             _ => "npm latest".to_owned(),
         };
         Some((ver, note))
@@ -406,9 +409,32 @@ impl DriftwatchBridge {
         Some((ver, "PyPI latest".to_owned()))
     }
 
+    async fn fetch_go_latest(&self, module: &str) -> Option<(String, String)> {
+        let encoded = encode_go_module_path(module);
+        let url = format!("https://proxy.golang.org/{encoded}/@latest");
+        let resp = self.http.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        let ver = val["Version"]
+            .as_str()?
+            .trim_start_matches('v')
+            .to_owned();
+        Some((ver, "proxy.golang.org latest".to_owned()))
+    }
+
     async fn fetch_github_latest(&self, repo: &str) -> Option<(String, String)> {
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let resp = self.http.get(&url).send().await.ok()?;
+        let mut req = self.http.get(&url);
+        if let Some(tok) = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            req = req.bearer_auth(tok.trim());
+        }
+        let resp = req.send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -506,6 +532,31 @@ pub fn extract_dependencies_from_path(
             }
         }
 
+        // 3b. pyproject.toml (PEP 621 / uv)
+        let pyproject = target.join("pyproject.toml");
+        if pyproject.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&pyproject)
+            && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+            && let Some(arr) = val
+                .get("project")
+                .and_then(|p| p.get("dependencies"))
+                .and_then(toml::Value::as_array)
+        {
+            for item in arr {
+                if let Some(spec) = item.as_str() {
+                    let (name, ver) = split_py_req(spec.trim());
+                    if !name.is_empty() && seen.insert((DepEcosystem::Pypi, name.clone())) {
+                        deps.push(DiscoveredDependency {
+                            name,
+                            version: ver,
+                            ecosystem: DepEcosystem::Pypi,
+                            source: pyproject.display().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
         // 4. go.mod (Go)
         let go_mod = target.join("go.mod");
         if go_mod.is_file()
@@ -529,7 +580,10 @@ pub fn extract_dependencies_from_path(
         }
     } else if target.is_file() {
         let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if fname == "package.json" || fname == "Cargo.toml" || fname == "requirements.txt" || fname == "go.mod" {
+        if matches!(
+            fname,
+            "package.json" | "Cargo.toml" | "requirements.txt" | "pyproject.toml" | "go.mod"
+        ) {
             if let Some(parent) = target.parent() {
                 return extract_dependencies_from_path(parent, max_deps);
             }
@@ -576,15 +630,36 @@ fn clean_semver_prefix(raw: &str) -> String {
 }
 
 fn split_py_req(line: &str) -> (String, Option<String>) {
-    for sep in ["==", ">=", "~=", "<="] {
-        if let Some((n, v)) = line.split_once(sep) {
-            return (n.trim().to_owned(), Some(v.trim().to_owned()));
+    let without_marker = line.split(';').next().unwrap_or(line).trim();
+    for sep in ["==", ">=", "~=", "<=", "!=", ">", "<"] {
+        if let Some((n, v)) = without_marker.split_once(sep) {
+            let pkg = n.split('[').next().unwrap_or(n).trim().to_owned();
+            let ver = v.split(',').next().unwrap_or(v).trim().to_owned();
+            return (pkg, (!ver.is_empty()).then_some(ver));
         }
     }
-    (
-        line.split(';').next().unwrap_or(line).trim().to_owned(),
-        None,
-    )
+    let pkg = without_marker
+        .split('[')
+        .next()
+        .unwrap_or(without_marker)
+        .trim()
+        .to_owned();
+    (pkg, None)
+}
+
+/// Encode a Go module path for `proxy.golang.org` by escaping uppercase ASCII letters
+/// as `!<lowercase>` per the Go Module Proxy specification.
+fn encode_go_module_path(module: &str) -> String {
+    let mut out = String::with_capacity(module.len() + 8);
+    for ch in module.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('!');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn compare_semver_drift(observed: &str, latest: &str, note: &str) -> DriftSeverity {
@@ -659,5 +734,23 @@ mod tests {
             compare_semver_drift("1.2.3", "1.2.4", "DEPRECATED: migrate"),
             DriftSeverity::SecurityOrBreaking
         );
+    }
+
+    #[test]
+    fn extracts_pyproject_toml_and_encodes_go_module_paths() -> Result<()> {
+        let dir = tempdir()?;
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\ndependencies = [\"httpx[http2]>=0.28.0\", \"pydantic==2.11.0; python_version >= '3.11'\"]\n",
+        )?;
+        let deps = extract_dependencies_from_path(dir.path(), 20)?;
+        assert!(deps.iter().any(|d| d.name == "httpx" && d.version.as_deref() == Some("0.28.0")));
+        assert!(deps.iter().any(|d| d.name == "pydantic" && d.version.as_deref() == Some("2.11.0")));
+
+        assert_eq!(
+            encode_go_module_path("github.com/Azure/azure-sdk-for-go"),
+            "github.com/!azure/azure-sdk-for-go"
+        );
+        Ok(())
     }
 }

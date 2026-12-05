@@ -232,7 +232,7 @@ pub enum ReasoningEffort {
     Medium,
     /// Deep architectural / complex binary reasoning.
     High,
-    /// Maximum reasoning depth for frontier models (GPT-6 / Claude 5.5 / Gemini 4).
+    /// Maximum reasoning depth for frontier reasoning models.
     XHigh,
 }
 
@@ -863,6 +863,181 @@ impl AppConfig {
         }
         copy
     }
+
+    /// Audit the effective configuration for retired/legacy cloud models or stale
+    /// preset settings inherited from an older `config.toml` on disk.
+    ///
+    /// Strictly non-destructive: never mutates the user's configuration and skips
+    /// local/self-hosted providers (Ollama, LM Studio, localhost endpoints).
+    #[must_use]
+    pub fn audit_legacy_config(&self) -> Vec<ConfigMigrationWarning> {
+        let defaults = default_providers();
+        let mut warnings = Vec::new();
+
+        let is_local_provider = |p: &ProviderConfig| -> bool {
+            p.protocol == ProviderProtocol::Ollama
+                || p.base_url.contains("127.0.0.1")
+                || p.base_url.contains("localhost")
+        };
+
+        // 1. Check explicit active_model override when targeting a cloud (or TokenCraft) provider.
+        if let Some(ref active_m) = self.active_model {
+            let trimmed = active_m.trim();
+            let active_is_cloud_routed = self
+                .current_provider()
+                .is_none_or(|p| p.id == "tokencraft" || !is_local_provider(p));
+            if !trimmed.is_empty() && active_is_cloud_routed && is_legacy_or_retired_model(trimmed) {
+                warnings.push(ConfigMigrationWarning {
+                    target: "active_model".to_owned(),
+                    detail: format!(
+                        "Active model override `{trimmed}` is a legacy or retired cloud model."
+                    ),
+                    suggestion: "Run `reforge config set active_model \"\"` to use the provider default, or pick a current model in F3 Settings / `--model`.".to_owned(),
+                });
+            }
+        }
+
+        // 2. Check configured providers for retired defaults or stale built-in protocol/headers.
+        for (id, prov) in &self.providers {
+            if id != "tokencraft" && is_local_provider(prov) {
+                continue;
+            }
+
+            if is_legacy_or_retired_model(&prov.default_model) {
+                let suggestion = if let Some(preset) = defaults.get(id) {
+                    format!(
+                        "Run `reforge config set providers.{id}.default_model {}` (or edit in F3 Settings).",
+                        preset.default_model
+                    )
+                } else {
+                    format!("Update `providers.{id}.default_model` in F3 Settings.")
+                };
+                warnings.push(ConfigMigrationWarning {
+                    target: format!("providers.{id}.default_model"),
+                    detail: format!(
+                        "Provider `{id}` default model `{}` is a legacy or retired cloud model.",
+                        prov.default_model
+                    ),
+                    suggestion,
+                });
+            }
+
+            if id == "openai"
+                && prov.base_url == "https://api.openai.com/v1"
+                && prov.protocol == ProviderProtocol::OpenAiChat
+            {
+                warnings.push(ConfigMigrationWarning {
+                    target: "providers.openai.protocol".to_owned(),
+                    detail: "OpenAI preset still uses legacy Chat Completions protocol instead of OpenAI Responses API.".to_owned(),
+                    suggestion: "Switch `openai` protocol to OpenAI Responses API in F3 Settings, or run `reforge config reset --scope user` (keep keys in env vars).".to_owned(),
+                });
+            }
+
+            if id == "openrouter"
+                && prov
+                    .extra_headers
+                    .get("HTTP-Referer")
+                    .map(String::as_str)
+                    == Some("https://github.com/reforge-cli/reforge")
+            {
+                warnings.push(ConfigMigrationWarning {
+                    target: "providers.openrouter.extra_headers".to_owned(),
+                    detail: "OpenRouter preset retains a legacy `HTTP-Referer` header from an older config.toml.".to_owned(),
+                    suggestion: "Update `HTTP-Referer` to `https://github.com/atrisorb/reforge` or reset user defaults.".to_owned(),
+                });
+            }
+        }
+
+        warnings
+    }
+}
+
+/// Non-destructive advisory for legacy/retired models or stale provider
+/// settings inherited from an existing `config.toml` on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigMigrationWarning {
+    /// Affected provider ID or `"active_model"`.
+    pub target: String,
+    /// Concise description of the outdated setting.
+    pub detail: String,
+    /// Non-destructive actionable command or hint.
+    pub suggestion: String,
+}
+
+/// Returns `true` if `model` matches a known legacy or retired cloud LLM identifier
+/// (handling optional `provider/` prefixes such as `openai/...` or `anthropic/...`).
+#[must_use]
+pub fn is_legacy_or_retired_model(model: &str) -> bool {
+    let norm = model.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+
+    // OpenAI retired / legacy
+    if base == "gpt-4"
+        || base.starts_with("gpt-3.5")
+        || base.starts_with("gpt-4-")
+        || base.starts_with("gpt-4o")
+        || base.starts_with("gpt-4.1")
+        || base == "o1"
+        || base.starts_with("o1-")
+        || base == "o3"
+        || base.starts_with("o3-")
+        || base.starts_with("o4-mini")
+    {
+        return true;
+    }
+
+    // Anthropic retired / legacy (matches 2/3/3.5/3.7 and 4.x generations, not 5.x)
+    if base.starts_with("claude-2")
+        || base.starts_with("claude-3")
+        || base.starts_with("claude-sonnet-4")
+        || base.starts_with("claude-opus-4")
+        || base.starts_with("claude-haiku-4")
+    {
+        return true;
+    }
+
+    // Google Gemini retired / legacy
+    if base.starts_with("gemini-1.0")
+        || base.starts_with("gemini-1.5")
+        || base.starts_with("gemini-2.0")
+        || base.starts_with("gemini-2.5")
+    {
+        return true;
+    }
+
+    // DeepSeek legacy aliases (do not match deepseek-v4*, deepseek-flash*, deepseek-r1*)
+    if base == "deepseek-chat"
+        || base == "deepseek-reasoner"
+        || base == "deepseek-coder"
+        || base.starts_with("deepseek-v2")
+        || base.starts_with("deepseek-v3")
+    {
+        return true;
+    }
+
+    // xAI Grok legacy
+    if base == "grok-1"
+        || base == "grok-2"
+        || base == "grok-3"
+        || base.starts_with("grok-1-")
+        || base.starts_with("grok-2-")
+        || base.starts_with("grok-3-")
+    {
+        return true;
+    }
+
+    // Groq retired checkpoints
+    matches!(
+        base,
+        "llama3-70b-8192"
+            | "llama3-8b-8192"
+            | "mixtral-8x7b-32768"
+            | "gemma-7b-it"
+            | "gemma2-9b-it"
+    )
 }
 
 /// Manages User-scope and Project-scope directories and layered TOML loading/saving.
@@ -982,7 +1157,7 @@ impl ConfigManager {
     }
 }
 
-/// Curated universal provider presets ready out of the box (December 2026 frontier lineup).
+/// Curated universal provider presets ready out of the box.
 #[must_use]
 pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
     let presets = vec![
@@ -1414,5 +1589,77 @@ mod tests {
         assert!(cfg.set_by_key("agent.security_profile", "read-only").is_ok());
         assert_eq!(cfg.agent.security_profile, SecurityProfile::ReadOnly);
         assert!(cfg.set_by_key("nonexistent.key", "1").is_err());
+    }
+
+    #[test]
+    fn audit_legacy_config_is_clean_for_defaults_and_custom_local_providers() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.audit_legacy_config().is_empty());
+
+        // Custom remote vLLM and local Ollama models must not trigger false positives.
+        cfg.providers.insert(
+            "my-vllm".to_owned(),
+            ProviderConfig {
+                id: "my-vllm".to_owned(),
+                name: "My vLLM".to_owned(),
+                protocol: ProviderProtocol::OpenAiChat,
+                base_url: "http://10.0.0.5:8000/v1".to_owned(),
+                api_key_env: String::new(),
+                api_key: None,
+                default_model: "custom-model".to_owned(),
+                models: vec!["custom-model".to_owned()],
+                extra_headers: BTreeMap::new(),
+                timeout_secs: 120,
+                max_retries: 2,
+                supports_tools: true,
+                supports_streaming: true,
+                supports_prompt_caching: false,
+                context_window: 128_000,
+            },
+        );
+        if let Some(ollama) = cfg.providers.get_mut("ollama") {
+            ollama.default_model = "qwen2.5-coder:14b".to_owned();
+        }
+        assert!(cfg.audit_legacy_config().is_empty());
+    }
+
+    #[test]
+    fn audit_legacy_config_flags_retired_models_and_stale_openai_protocol() {
+        let mut cfg = AppConfig {
+            active_model: Some("o3".to_owned()),
+            ..AppConfig::default()
+        };
+        if let Some(openai) = cfg.providers.get_mut("openai") {
+            openai.protocol = ProviderProtocol::OpenAiChat;
+            openai.default_model = "gpt-4.1".to_owned();
+        }
+        if let Some(anthropic) = cfg.providers.get_mut("anthropic") {
+            anthropic.default_model = "claude-sonnet-4-5".to_owned();
+        }
+        if let Some(gemini) = cfg.providers.get_mut("gemini") {
+            gemini.default_model = "gemini-2.5-pro".to_owned();
+        }
+        if let Some(deepseek) = cfg.providers.get_mut("deepseek") {
+            deepseek.default_model = "deepseek-chat".to_owned();
+        }
+        if let Some(openrouter) = cfg.providers.get_mut("openrouter") {
+            openrouter.extra_headers.insert(
+                "HTTP-Referer".to_owned(),
+                "https://github.com/reforge-cli/reforge".to_owned(),
+            );
+        }
+
+        let warnings = cfg.audit_legacy_config();
+        let targets: Vec<&str> = warnings.iter().map(|w| w.target.as_str()).collect();
+        assert!(targets.contains(&"active_model"));
+        assert!(targets.contains(&"providers.openai.default_model"));
+        assert!(targets.contains(&"providers.openai.protocol"));
+        assert!(targets.contains(&"providers.anthropic.default_model"));
+        assert!(targets.contains(&"providers.gemini.default_model"));
+        assert!(targets.contains(&"providers.deepseek.default_model"));
+        assert!(targets.contains(&"providers.openrouter.extra_headers"));
+        // Non-destructive guarantee: config remains untouched.
+        assert_eq!(cfg.active_model.as_deref(), Some("o3"));
+        assert_eq!(cfg.providers["openai"].default_model, "gpt-4.1");
     }
 }

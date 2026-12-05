@@ -14,11 +14,11 @@ Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast nati
 
 ## Highlights
 
-- **Universal Multi-Protocol LLM Support (December 2026 Frontier Lineup)**:
-  - **OpenAI Responses API** (`/v1/responses`, default for OpenAI `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-luna`, `gpt-5.4`) + OpenAI Chat Completions (`/v1/chat/completions`) for xAI Grok (`grok-4.7`, `grok-build-0.1`), Mistral (`mistral-large-latest`, `devstral-latest`), DeepSeek V4 (`deepseek-v4-pro`, `deepseek-flash`), Groq (`openai/gpt-oss-120b`), OpenRouter, TokenCraft, LM Studio, vLLM, or any custom endpoint — with `reasoning.effort` (`none|low|medium|high|xhigh`) and reasoning summary streaming
-  - **Anthropic Messages API (`2026-10-21`)** (`/v1/messages` with `Authorization: Bearer` auth, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`) with **Adaptive Thinking** (`thinking: { type: "adaptive" }`, `output_config.effort`) and multi-breakpoint prompt caching (`cache_control: ephemeral`)
-  - **Google Gemini Native API** (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-3.8-flash`) with `x-goog-api-key` header auth, `thinkingConfig.thinkingLevel`, thought streaming, and multi-turn `thoughtSignature` preservation
-  - **Ollama Native API** (`/api/chat` + `/api/tags`, `qwen3-coder:30b`, `qwen3.5:9b`, `devstral:24b`) with native `think` / `message.thinking` streaming
+- **Universal Multi-Protocol LLM Support**:
+  - **OpenAI Responses API** (`/v1/responses`) + **OpenAI-Compatible Chat Completions** (`/v1/chat/completions`) for OpenAI, xAI, Mistral, DeepSeek, Groq, OpenRouter, TokenCraft, LM Studio, vLLM, or any custom endpoint — with 5-level `reasoning.effort` (`none|low|medium|high|xhigh`) and reasoning summary streaming
+  - **Anthropic Messages API (`2026-10-21`)** (`/v1/messages` with `Authorization: Bearer` auth) with **Adaptive Thinking** (`thinking: { type: "adaptive" }`, `output_config.effort`) and multi-breakpoint prompt caching (`cache_control: ephemeral`)
+  - **Google Gemini Native API** with `x-goog-api-key` header auth, `thinkingConfig.thinkingLevel`, thought streaming, and multi-turn `thoughtSignature` preservation
+  - **Ollama Native API** (`/api/chat` + `/api/tags`) with local model discovery and native `think` / `message.thinking` streaming
   - **MCP 2.0 (`2026-07-28`) Streamable HTTP & Stdio Bridge** (`Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, JSON + SSE response parsing)
 - **Built for Reverse Engineering (LeanREA-Native)**:
   - Zero-dependency pure-Rust triage (`re_triage`, `re_strings`, `re_hexdump`) for PE/ELF/Mach-O/Fat binaries, WebAssembly, Android APK/DEX, Electron ASAR, Flutter AOT snapshots (auto-extracts Dart snapshot hash), Hermes bytecode, SQLite3, PCAP/PCAPNG, SquashFS firmware, and minified JS bundles.

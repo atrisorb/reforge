@@ -179,8 +179,10 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
         "x-powered-by",
         "content-type",
         "x-vercel-id",
+        "x-vercel-cache",
         "cf-ray",
         "x-nextjs-cache",
+        "x-nextjs-prerender",
         "content-security-policy",
         "access-control-allow-origin",
         "strict-transport-security",
@@ -200,15 +202,24 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
         .await
         .map_err(|e| ReforgeError::ReEngine(format!("failed reading HTML body: {e}")))?;
 
+    Ok(parse_static_html(final_url, status, headers, &html))
+}
+
+fn parse_static_html(
+    final_url: String,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    html: &str,
+) -> WebReconReport {
     let title_re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("valid static regex");
     let title = title_re
-        .captures(&html)
+        .captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().chars().take(140).collect());
 
     let script_re = Regex::new(r#"(?i)<script[^>]+src=["']([^"']+)["']"#).expect("valid regex");
     let scripts: Vec<String> = script_re
-        .captures_iter(&html)
+        .captures_iter(html)
         .map(|c| c[1].to_owned())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -216,7 +227,7 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
 
     let link_re = Regex::new(r#"(?i)<link[^>]+href=["']([^"']+\.css[^"']*)["']"#).expect("valid regex");
     let stylesheets: Vec<String> = link_re
-        .captures_iter(&html)
+        .captures_iter(html)
         .map(|c| c[1].to_owned())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -225,7 +236,7 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
     let api_re = Regex::new(r#"["']((?:https?://[^"']+|)/(?:api|graphql|v[0-9]+|rpc|_next/data)[^"'\s]{0,120})["']"#)
         .expect("valid regex");
     let api_hints: Vec<String> = api_re
-        .captures_iter(&html)
+        .captures_iter(html)
         .map(|c| c[1].to_owned())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -235,15 +246,33 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
     let mut frameworks = Vec::new();
     let mut hydration_markers = Vec::new();
 
-    if html.contains("__NEXT_DATA__") || html.contains("/_next/static/") {
+    if html.contains("__NEXT_DATA__")
+        || html.contains("self.__next_f")
+        || html.contains("/_next/static/")
+    {
         frameworks.push("Next.js".to_owned());
         if html.contains("__NEXT_DATA__") {
             hydration_markers.push("__NEXT_DATA__".to_owned());
         }
+        if html.contains("self.__next_f") {
+            hydration_markers.push("self.__next_f (RSC)".to_owned());
+        }
     }
-    if html.contains("__NUXT__") || html.contains("/_nuxt/") {
+    if html.contains("__NUXT__") || html.contains("__NUXT_DATA__") || html.contains("/_nuxt/") {
         frameworks.push("Nuxt.js".to_owned());
-        hydration_markers.push("__NUXT__".to_owned());
+        if html.contains("__NUXT_DATA__") {
+            hydration_markers.push("__NUXT_DATA__".to_owned());
+        } else {
+            hydration_markers.push("__NUXT__".to_owned());
+        }
+    }
+    if html.contains("__remixContext") || html.contains("__reactRouterContext") {
+        frameworks.push("React Router / Remix".to_owned());
+        if html.contains("__reactRouterContext") {
+            hydration_markers.push("__reactRouterContext".to_owned());
+        } else {
+            hydration_markers.push("__remixContext".to_owned());
+        }
     }
     if html.contains("data-reactroot") || html.contains("__REACT") {
         frameworks.push("React".to_owned());
@@ -257,7 +286,10 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
     if html.contains("astro-island") {
         frameworks.push("Astro".to_owned());
     }
-    if html.contains("/@vite/") || html.contains("vite") {
+    if html.contains("q:container") {
+        frameworks.push("Qwik".to_owned());
+    }
+    if html.contains("/@vite/") || html.contains("vite/client") || html.contains("__vite_plugin") {
         frameworks.push("Vite".to_owned());
     }
     if html.contains("window.__INITIAL_STATE__") {
@@ -270,7 +302,7 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
         hydration_markers.push("sourceMappingURL present".to_owned());
     }
 
-    Ok(WebReconReport {
+    WebReconReport {
         url: final_url,
         status,
         headers,
@@ -280,7 +312,7 @@ pub async fn web_static_recon(url: &str) -> Result<WebReconReport> {
         api_hints,
         hydration_markers,
         title,
-    })
+    }
 }
 
 /// Drive native headless **Playwright** to capture rendered DOM, XHR/Fetch/GraphQL
@@ -303,18 +335,42 @@ pub async fn playwright_capture(
     let capture_script = r#"
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 
-let pw;
-try {
-  pw = await import('playwright');
-} catch {
-  try {
-    pw = await import('playwright-core');
-  } catch (err) {
-    console.error('Playwright module not found. Install via `npm i -g playwright` or `reforge setup`.');
-    process.exit(42);
+async function loadPlaywright() {
+  for (const name of ['playwright', 'playwright-core']) {
+    try {
+      return await import(name);
+    } catch {}
   }
+  const searchRoots = [];
+  if (process.env.NODE_PATH) {
+    for (const seg of process.env.NODE_PATH.split(path.delimiter)) {
+      if (seg.trim()) searchRoots.push(seg.trim());
+    }
+  }
+  try {
+    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const globalRoot = execFileSync(npmBin, ['root', '-g'], { encoding: 'utf8', timeout: 5000 }).trim();
+    if (globalRoot) searchRoots.push(globalRoot);
+  } catch {}
+  const req = createRequire(import.meta.url);
+  for (const root of searchRoots) {
+    for (const name of ['playwright', 'playwright-core']) {
+      const cand = path.join(root, name);
+      if (fs.existsSync(cand)) {
+        try {
+          return req(cand);
+        } catch {}
+      }
+    }
+  }
+  console.error('Playwright module not found. Install via `npm i -g playwright && npx playwright install chromium` or `reforge setup`.');
+  process.exit(42);
 }
+
+const pw = await loadPlaywright();
 
 const targetUrl = process.argv[2];
 const outDir = process.argv[3];
@@ -350,7 +406,8 @@ page.on('response', async (res) => {
   } catch {}
 });
 
-await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
+await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
 if (waitMs > 0) await page.waitForTimeout(waitMs);
 
 const finalUrl = page.url();
@@ -604,5 +661,24 @@ mod tests {
         assert!(report.contains("Unpacked `sourcesContent` files**: 1"));
         assert!(unpack_dir.join("escape/src/app.ts").is_file());
         Ok(())
+    }
+
+    #[test]
+    fn static_html_detects_nextjs_rsc_without_vite_false_positive() {
+        let html = r#"<!doctype html><html><head><title>Invite Portal</title></head>
+            <body><p>Accept your team invite and track activity.</p>
+            <script>self.__next_f.push([1,"0:[]\n"])</script></body></html>"#;
+        let rep = parse_static_html(
+            "https://example.test/invite".to_owned(),
+            200,
+            BTreeMap::new(),
+            html,
+        );
+        assert!(rep.frameworks.iter().any(|f| f == "Next.js"));
+        assert!(rep.hydration_markers.iter().any(|m| m.contains("__next_f")));
+        assert!(
+            !rep.frameworks.iter().any(|f| f == "Vite"),
+            "words like 'invite'/'activity' must not falsely trigger Vite detection"
+        );
     }
 }

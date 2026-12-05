@@ -900,6 +900,20 @@ async fn run_mechanical_build_checks(build_dir: &Path) -> Vec<(String, bool, Str
             );
             results.push(("npm test".to_owned(), o.status.success(), combined));
         }
+    } else if build_dir.join("go.mod").is_file() {
+        let out = tokio::process::Command::new("go")
+            .args(["test", "./..."])
+            .current_dir(build_dir)
+            .output()
+            .await;
+        if let Ok(o) = out {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            results.push(("go test ./...".to_owned(), o.status.success(), combined));
+        }
     }
     results
 }

@@ -166,7 +166,7 @@ pub enum Commands {
     },
     /// Query live version-aware Context7 documentation (cached locally for RE & clean-room builds).
     Docs {
-        /// Library/framework name (e.g. 'tokio', 'electron', 'next.js 16').
+        /// Library/framework name (optionally version-tagged, e.g. 'tokio', 'electron', 'next.js').
         library: String,
         /// Focused single-concept query.
         concept: String,
@@ -779,6 +779,21 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     p.protocol.label(),
                     p.auth_status_label()
                 );
+            }
+            let config_warnings = cfg.audit_legacy_config();
+            if !config_warnings.is_empty() {
+                println!(
+                    "\nConfig Migration Advisories (non-destructive — existing config.toml overrides defaults):"
+                );
+                for w in &config_warnings {
+                    println!("  [WARN] {}: {}", w.target, w.detail);
+                    println!("         -> {}", w.suggestion);
+                }
+                if config_warnings.len() >= 2 {
+                    println!(
+                        "  Tip: Keep API keys in env vars and run `reforge config reset --scope user` (or edit via F3) to refresh built-in presets."
+                    );
+                }
             }
             println!("\nIntegrations:");
             let dw = DriftwatchBridge::discover();

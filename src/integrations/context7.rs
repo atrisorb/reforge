@@ -6,7 +6,7 @@
 //! enforces single-concept RE-scoped queries.
 
 use crate::error::{ReforgeError, Result};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -177,10 +177,15 @@ impl Context7Client {
         if let Ok(name_val) = HeaderValue::from_str(tool_name) {
             headers.insert("Mcp-Name", name_val);
         }
-        if let Some(ref key) = self.api_key
-            && let Ok(val) = HeaderValue::from_str(key)
-        {
-            headers.insert("CONTEXT7_API_KEY", val);
+        if let Some(ref key) = self.api_key {
+            let bearer = if key.len() >= 7 && key[..7].eq_ignore_ascii_case("bearer ") {
+                key.clone()
+            } else {
+                format!("Bearer {key}")
+            };
+            if let Ok(val) = HeaderValue::from_str(&bearer) {
+                headers.insert(AUTHORIZATION, val);
+            }
         }
 
         let body = json!({
@@ -285,10 +290,14 @@ fn parse_json_or_sse(raw: &str) -> Option<Value> {
     // Streamable HTTP MCP often wraps JSON-RPC in `event: message\ndata: {...}`
     let mut last_json = None;
     for line in trimmed.lines() {
-        if let Some(data) = line.strip_prefix("data:")
-            && let Ok(v) = serde_json::from_str::<Value>(data.trim())
-        {
-            last_json = Some(v);
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            let payload = data.trim();
+            if !payload.is_empty()
+                && payload != "[DONE]"
+                && let Ok(v) = serde_json::from_str::<Value>(payload)
+            {
+                last_json = Some(v);
+            }
         }
     }
     last_json

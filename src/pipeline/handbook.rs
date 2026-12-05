@@ -206,7 +206,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 1. Inspect the game root directory / `*_Data/` folder to identify the scripting backend immediately:
    - **Mono backend** (`*_Data/Managed/Assembly-CSharp.dll` present): decompile directly with `ilspycmd -p -o <sandbox>/cs <Managed>/Assembly-CSharp.dll` -> search with `search_files`!
    - **IL2CPP backend** (`GameAssembly.dll` or `libil2cpp.so` + `*_Data/il2cpp_data/Metadata/global-metadata.dat` magic `af 1b b1 fa`): run `Il2CppDumper <GameAssembly> <global-metadata.dat> <sandbox>/il2cpp/` to generate `dump.cs` (all C# classes, fields, method RVAs!) and `script.json`.
-2. Run `re_triage` on `UnityPlayer.dll` / `global-metadata.dat` and inspect `*_Data/globalgamemanagers` or `data.unity3d` to identify the exact Unity Editor version (`2022.3.x`, `6000.0.x`, etc.).
+2. Run `re_triage` on `UnityPlayer.dll` / `global-metadata.dat` and inspect `*_Data/globalgamemanagers` or `data.unity3d` to identify the exact Unity Editor version (`2022.3.x`, `6000.x`, etc.).
 
 ### Phase B — Asset, Scene, Shader & 3D Extraction
 - Run `AssetRipper` into `<sandbox>/assets/` to inspect scenes, prefabs, ScriptableObjects, audio banks, and shaders.
@@ -221,7 +221,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 ### Phase A — Deterministic PCK & Project Recovery
 1. Verify `GDPC` magic bytes (`re_triage`) and Godot major/minor version (Godot 3.x vs Godot 4.x).
 2. Extract `.pck` or embedded executable cleanly into `<sandbox>/godot_proj/` via:
-   `gdre_tools --headless --recover=<staged_target> --output-dir=<sandbox>/godot_proj`
+   `gdre_tools --headless --recover=<staged_target> --output=<sandbox>/godot_proj`
 3. Inspect `project.godot` first: `run/main_scene`, `[autoload]` singletons, `[input]` action map, `[rendering]` pipeline (Forward+ / Mobile / Compatibility), and `[gdnative]` / `GDExtension` native libraries.
 
 ### Phase B — Script, Scene & 3D/Media Analysis
@@ -275,7 +275,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 
         PipelineKind::WebApplication => "\
 ### Phase A — Two-Tier Web Reconnaissance (Static -> Dynamic Playwright)
-1. Always execute `web_static_recon` first (zero browser cost): captures HTTP status, identifying headers, framework stack (Next.js/Nuxt/Vite/React/Angular/SvelteKit/Astro), `<script src>` list, hydration JSON (`__NEXT_DATA__`, `__NUXT__`), and inline API hints.
+1. Always execute `web_static_recon` first (zero browser cost): captures HTTP status, identifying headers, framework stack (Next.js/Nuxt/Vite/React/Angular/SvelteKit/Astro), `<script src>` list, hydration JSON (`__NEXT_DATA__`, `self.__next_f`, `__NUXT__`), and inline API hints.
 2. Execute `web_playwright_capture` into `<sandbox>/playwright/` for rendered DOM, complete XHR/Fetch/GraphQL/WebSocket endpoint log (`network.json`), redacted storage key inventory, console errors, and desktop (`1440x900`) + mobile (`390x844`) visual screenshots.
 3. If `.har` files exist, compress them with `re_parse_har`; if `.js.map` source maps exist, unpack them safely with `re_unpack_sourcemap` into `<sandbox>/sourcemaps/`.
 

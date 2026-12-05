@@ -34,7 +34,7 @@ pub struct ToolCall {
     pub name: String,
     /// JSON arguments object.
     pub arguments: serde_json::Value,
-    /// Optional encrypted reasoning signature required by Gemini 3/4 multi-turn tool calling.
+    /// Optional encrypted reasoning signature required by Gemini native multi-turn tool calling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
 }

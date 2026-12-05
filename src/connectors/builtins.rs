@@ -311,7 +311,7 @@ fn web_playwright_re() -> Connector {
         content_hash: String::new(),
         instructions: Some(
             "Web & Playwright Runtime RE Fast Path:\n\
-            1. Always start with zero-browser `web_static_recon` to inspect headers, stack (Next/Nuxt/Vite/React), `<script src>`, hydration JSON (`__NEXT_DATA__`), and API hints.\n\
+            1. Always start with zero-browser `web_static_recon` to inspect headers, stack (Next/Nuxt/Vite/React), `<script src>`, hydration JSON (`__NEXT_DATA__`, `self.__next_f`), and API hints.\n\
             2. When client-side rendering, dynamic XHR/Fetch/GraphQL/WebSocket flows, or visual viewports matter, invoke `web_playwright_capture` (writes DOM, network.json, and desktop+mobile screenshots into the isolated sandbox in ONE turn).\n\
             3. Compress `.har` captures via `re_parse_har` and unpack `.js.map` via `re_unpack_sourcemap` instead of reading raw minified files."
                 .to_owned(),
@@ -348,7 +348,7 @@ fn context7_docs() -> Connector {
         content_hash: String::new(),
         instructions: Some(
             "Context7 RE Documentation Protocol:\n\
-            - Whenever `re_triage`, `web_static_recon`, or `drift_target_audit` identifies a specific framework, SDK, or crate (e.g. Electron 33, Tokio 1.43, Next.js 15, Prisma), call `context7_lookup` with a SINGLE focused concept query (never combine unrelated topics in one query).\n\
+            - Whenever `re_triage`, `web_static_recon`, or `drift_target_audit` identifies a specific framework, SDK, or crate (e.g. Electron, Tokio, Next.js, Prisma — optionally version-tagged), call `context7_lookup` with a SINGLE focused concept query (never combine unrelated topics in one query).\n\
             - Prefer version-matched library IDs when reconstructing legacy behavior vs clean-room rebuilding on the latest API.\n\
             - Cached hits return instantaneously from `<sandbox>/context7-cache/` with zero network latency."
                 .to_owned(),

@@ -69,7 +69,7 @@ pub struct ContextBudgetReport {
 ///
 /// Prevents "lost-in-the-middle" context rot and runaway input costs on 1M-token
 /// models by applying a practical pre-clamp hygiene ceiling (240K) while respecting
-/// smaller windows (e.g. DeepSeek 64K, local Ollama 32K) accurately.
+/// smaller windows (e.g. local Ollama or custom self-hosted models) accurately.
 #[must_use]
 pub fn resolve_effective_context_window(model: &str, provider_window: usize) -> (usize, usize) {
     let m = model.to_ascii_lowercase();

@@ -435,7 +435,11 @@ fn classify_directory(dir: &Path) -> ClassificationResult {
         } else if name == "project.godot" || name.ends_with(".pck") {
             has_godot = true;
             hits.push(format!("found `{name}`"));
-        } else if name.ends_with(".utoc") || name.ends_with(".ucas") || name == "unrealengine" {
+        } else if name.ends_with(".utoc")
+            || name.ends_with(".ucas")
+            || name.ends_with(".uproject")
+            || name == "unrealengine"
+        {
             has_unreal = true;
             hits.push(format!("found `{name}`"));
         } else if name == "app.asar" {
@@ -447,7 +451,23 @@ fn classify_directory(dir: &Path) -> ClassificationResult {
         } else if name == "info.plist" || name.ends_with(".ipa") {
             has_ios = true;
             hits.push(format!("found `{name}`"));
-        } else if matches!(name.as_str(), "next.config.js" | "next.config.mjs" | "vite.config.ts" | "vite.config.js" | "index.html") {
+        } else if matches!(
+            name.as_str(),
+            "next.config.js"
+                | "next.config.mjs"
+                | "next.config.ts"
+                | "nuxt.config.ts"
+                | "nuxt.config.js"
+                | "svelte.config.js"
+                | "astro.config.mjs"
+                | "astro.config.ts"
+                | "vite.config.ts"
+                | "vite.config.mts"
+                | "vite.config.js"
+                | "vite.config.mjs"
+                | "angular.json"
+                | "index.html"
+        ) {
             has_web = true;
             hits.push(format!("found `{name}`"));
         } else if matches!(name.as_str(), "cargo.toml" | "go.mod") {

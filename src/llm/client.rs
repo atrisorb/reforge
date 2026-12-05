@@ -865,7 +865,7 @@ impl LlmClient {
             body["temperature"] = json!(req.temperature);
         }
 
-        // Wire Adaptive Thinking + Effort Controls (Claude 5.5 / Messages API 2026-10-21).
+        // Wire Adaptive Thinking + Effort Controls (Anthropic Messages API 2026-10-21).
         if req.reasoning_effort != ReasoningEffort::None {
             body["thinking"] = json!({ "type": "adaptive" });
             body["output_config"] = json!({ "effort": req.reasoning_effort.label() });

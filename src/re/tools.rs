@@ -8,6 +8,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Detected system or language package manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,7 +301,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "Built-in native binary triage (`re_triage`)",
             recommended: true,
             estimated_disk_mb: 850,
-            min_version: Some("1.75.0"),
+            min_version: Some("1.85.0"),
             is_visual: false,
             version_args: &["--version"],
         },
@@ -326,7 +327,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "Built-in `re_strings` + `re_triage` Go buildinfo marker",
             recommended: false,
             estimated_disk_mb: 480,
-            min_version: Some("1.21.0"),
+            min_version: Some("1.22.0"),
             is_visual: false,
             version_args: &["version"],
         },
@@ -339,7 +340,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "Built-in `re_triage` + `web_static_recon`",
             recommended: true,
             estimated_disk_mb: 140,
-            min_version: Some("18.0.0"),
+            min_version: Some("20.0.0"),
             is_visual: false,
             version_args: &["--version"],
         },
@@ -365,7 +366,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "Built-in native Rust tools",
             recommended: true,
             estimated_disk_mb: 180,
-            min_version: Some("3.10.0"),
+            min_version: Some("3.11.0"),
             is_visual: false,
             version_args: &["--version"],
         },
@@ -628,7 +629,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "Built-in `re_triage` glTF/Blend header & JSON inspection",
             recommended: false,
             estimated_disk_mb: 1100,
-            min_version: Some("3.6.0"),
+            min_version: Some("4.0.0"),
             is_visual: true,
             version_args: &["--version"],
         },
@@ -807,8 +808,9 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
 }
 
 /// Deep cross-platform path resolution: checks `PATH` first, then OS-standard
-/// application/SDK install paths (Android SDK, Blender, Unity Hub, Godot, RenderDoc,
-/// Homebrew, Cargo, Scoop, local Driftwatch).
+/// application/SDK install paths (Android SDK, Blender, Unity Hub/Editor, Godot,
+/// Ghidra, RenderDoc, LLVM, Wireshark, radare2/rizin, Homebrew, Cargo, Scoop,
+/// .NET tools, uv/npm global bins, local Driftwatch).
 fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Option<PathBuf> {
     if let Some(found) = entry.binaries.iter().find_map(|b| which::which(b).ok()) {
         return Some(found);
@@ -823,8 +825,44 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
     let mut extra_paths: Vec<PathBuf> = Vec::new();
     let home = dirs::home_dir();
 
+    // Cross-platform SDK environment variables (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `GHIDRA_INSTALL_DIR`).
+    match entry.id {
+        "adb" | "android-emulator" => {
+            let bin_rel = if entry.id == "adb" {
+                if cfg!(windows) {
+                    r"platform-tools\adb.exe"
+                } else {
+                    "platform-tools/adb"
+                }
+            } else if cfg!(windows) {
+                r"emulator\emulator.exe"
+            } else {
+                "emulator/emulator"
+            };
+            for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+                if let Some(sdk) = std::env::var_os(var) {
+                    extra_paths.push(PathBuf::from(sdk).join(bin_rel));
+                }
+            }
+        }
+        "ghidra" => {
+            if let Some(dir) = std::env::var_os("GHIDRA_INSTALL_DIR") {
+                let root = PathBuf::from(dir);
+                if cfg!(windows) {
+                    extra_paths.push(root.join(r"support\analyzeHeadless.bat"));
+                    extra_paths.push(root.join("ghidraRun.bat"));
+                } else {
+                    extra_paths.push(root.join("support/analyzeHeadless"));
+                    extra_paths.push(root.join("ghidraRun"));
+                }
+            }
+        }
+        _ => {}
+    }
+
     if cfg!(windows) {
         let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
         let prog_files = PathBuf::from(r"C:\Program Files");
 
         match entry.id {
@@ -839,17 +877,98 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
                 }
             }
             "unity" => {
+                if let Some(p) = latest_subdir_binary(
+                    &prog_files.join(r"Unity\Hub\Editor"),
+                    None,
+                    Path::new(r"Editor\Unity.exe"),
+                ) {
+                    return Some(p);
+                }
                 extra_paths.push(prog_files.join(r"Unity Hub\Unity Hub.exe"));
             }
             "blender" => {
-                let bf = prog_files.join("Blender Foundation");
-                if let Ok(rd) = std::fs::read_dir(bf) {
-                    for e in rd.flatten() {
-                        let cand = e.path().join("blender.exe");
-                        if cand.is_file() {
-                            return Some(cand);
+                if let Some(p) = latest_subdir_binary(
+                    &prog_files.join("Blender Foundation"),
+                    None,
+                    Path::new("blender.exe"),
+                ) {
+                    return Some(p);
+                }
+            }
+            "godot" => {
+                if let Some(ref la) = local_app {
+                    let wg_pkgs = la.join(r"Microsoft\WinGet\Packages");
+                    if let Ok(rd) = std::fs::read_dir(&wg_pkgs) {
+                        let mut dirs_found: Vec<PathBuf> = rd
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_dir()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| {
+                                            n.to_ascii_lowercase()
+                                                .starts_with("godotengine.godotengine")
+                                        })
+                            })
+                            .collect();
+                        dirs_found.sort();
+                        for pkg_dir in dirs_found.into_iter().rev() {
+                            if let Ok(inner) = std::fs::read_dir(&pkg_dir) {
+                                for f in inner.flatten() {
+                                    let fp = f.path();
+                                    if fp.is_file()
+                                        && fp.file_name().and_then(|n| n.to_str()).is_some_and(
+                                            |n| {
+                                                let nl = n.to_ascii_lowercase();
+                                                nl.starts_with("godot") && nl.ends_with(".exe")
+                                            },
+                                        )
+                                    {
+                                        return Some(fp);
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+                extra_paths.push(prog_files.join(r"Godot\godot.exe"));
+                if let Some(ref h) = home {
+                    extra_paths.push(h.join(r"scoop\apps\godot\current\godot.exe"));
+                }
+            }
+            "ghidra" => {
+                for root in [prog_files.as_path(), Path::new(r"C:\tools")] {
+                    if let Some(p) = latest_subdir_binary(
+                        root,
+                        Some("ghidra"),
+                        Path::new(r"support\analyzeHeadless.bat"),
+                    ) {
+                        return Some(p);
+                    }
+                }
+                if let Some(ref h) = home {
+                    extra_paths.push(
+                        h.join(r"scoop\apps\ghidra\current\support\analyzeHeadless.bat"),
+                    );
+                }
+            }
+            "llvm-objdump" => {
+                extra_paths.push(prog_files.join(r"LLVM\bin\llvm-objdump.exe"));
+            }
+            "tshark" => {
+                extra_paths.push(prog_files.join(r"Wireshark\tshark.exe"));
+            }
+            "radare2" => {
+                extra_paths.push(prog_files.join(r"radare2\bin\r2.exe"));
+                if let Some(ref la) = local_app {
+                    extra_paths.push(la.join(r"Programs\radare2\bin\r2.exe"));
+                }
+            }
+            "rizin" => {
+                extra_paths.push(prog_files.join(r"Rizin\bin\rizin.exe"));
+                if let Some(ref la) = local_app {
+                    extra_paths.push(la.join(r"Programs\rizin\bin\rizin.exe"));
                 }
             }
             "renderdoc" => {
@@ -859,6 +978,15 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
             "dolphin" => {
                 extra_paths.push(prog_files.join(r"Dolphin\Dolphin.exe"));
             }
+            "qemu" => {
+                extra_paths.push(prog_files.join(r"qemu\qemu-system-x86_64.exe"));
+            }
+            "retroarch" => {
+                extra_paths.push(PathBuf::from(r"C:\RetroArch-Win64\retroarch.exe"));
+                if let Some(ref ra) = roaming_app {
+                    extra_paths.push(ra.join(r"RetroArch\retroarch.exe"));
+                }
+            }
             _ => {}
         }
         if let Some(ref h) = home {
@@ -866,6 +994,21 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
                 extra_paths.push(h.join(".cargo").join("bin").join(format!("{bin}.exe")));
                 extra_paths.push(h.join("scoop").join("shims").join(format!("{bin}.exe")));
                 extra_paths.push(h.join("go").join("bin").join(format!("{bin}.exe")));
+                extra_paths.push(h.join(".local").join("bin").join(format!("{bin}.exe")));
+                extra_paths.push(h.join(".dotnet").join("tools").join(format!("{bin}.exe")));
+            }
+        }
+        if let Some(ref la) = local_app {
+            let wg_links = la.join(r"Microsoft\WinGet\Links");
+            for bin in entry.binaries {
+                extra_paths.push(wg_links.join(format!("{bin}.exe")));
+            }
+        }
+        if matches!(entry.id, "playwright" | "asar")
+            && let Some(ref ra) = roaming_app
+        {
+            for bin in entry.binaries {
+                extra_paths.push(ra.join("npm").join(format!("{bin}.cmd")));
             }
         }
     } else if cfg!(target_os = "macos") {
@@ -880,33 +1023,167 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
                     extra_paths.push(h.join("Library/Android/sdk/emulator/emulator"));
                 }
             }
-            "blender" => extra_paths.push(PathBuf::from("/Applications/Blender.app/Contents/MacOS/Blender")),
-            "unity" => extra_paths.push(PathBuf::from("/Applications/Unity Hub.app/Contents/MacOS/Unity Hub")),
-            "godot" => extra_paths.push(PathBuf::from("/Applications/Godot.app/Contents/MacOS/Godot")),
-            "dolphin" => extra_paths.push(PathBuf::from("/Applications/Dolphin.app/Contents/MacOS/Dolphin")),
+            "blender" => extra_paths.push(PathBuf::from(
+                "/Applications/Blender.app/Contents/MacOS/Blender",
+            )),
+            "unity" => {
+                if let Some(p) = latest_subdir_binary(
+                    Path::new("/Applications/Unity/Hub/Editor"),
+                    None,
+                    Path::new("Unity.app/Contents/MacOS/Unity"),
+                ) {
+                    return Some(p);
+                }
+                extra_paths.push(PathBuf::from(
+                    "/Applications/Unity Hub.app/Contents/MacOS/Unity Hub",
+                ));
+            }
+            "godot" => {
+                extra_paths.push(PathBuf::from("/Applications/Godot.app/Contents/MacOS/Godot"));
+            }
+            "dolphin" => extra_paths.push(PathBuf::from(
+                "/Applications/Dolphin.app/Contents/MacOS/Dolphin",
+            )),
+            "ghidra" => {
+                if let Some(p) = latest_subdir_binary(
+                    Path::new("/Applications"),
+                    Some("ghidra"),
+                    Path::new("support/analyzeHeadless"),
+                ) {
+                    return Some(p);
+                }
+                let cask_root = Path::new("/opt/homebrew/Caskroom/ghidra");
+                if let Ok(rd) = std::fs::read_dir(cask_root) {
+                    let mut vers: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    vers.sort();
+                    for vdir in vers.into_iter().rev() {
+                        if let Some(p) = latest_subdir_binary(
+                            &vdir,
+                            Some("ghidra"),
+                            Path::new("support/analyzeHeadless"),
+                        ) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+            "llvm-objdump" => {
+                extra_paths.push(PathBuf::from("/opt/homebrew/opt/llvm/bin/llvm-objdump"));
+                extra_paths.push(PathBuf::from("/usr/local/opt/llvm/bin/llvm-objdump"));
+            }
+            "tshark" => {
+                extra_paths.push(PathBuf::from(
+                    "/Applications/Wireshark.app/Contents/MacOS/tshark",
+                ));
+            }
             _ => {}
         }
         for bin in entry.binaries {
             extra_paths.push(PathBuf::from("/opt/homebrew/bin").join(bin));
             extra_paths.push(PathBuf::from("/usr/local/bin").join(bin));
         }
+        if let Some(ref h) = home {
+            for bin in entry.binaries {
+                extra_paths.push(h.join(".local/bin").join(bin));
+                extra_paths.push(h.join(".cargo/bin").join(bin));
+                extra_paths.push(h.join("go/bin").join(bin));
+                extra_paths.push(h.join(".dotnet/tools").join(bin));
+            }
+        }
     } else {
         // Linux / BSD
+        match entry.id {
+            "ghidra" => {
+                extra_paths.push(PathBuf::from("/opt/ghidra/support/analyzeHeadless"));
+                extra_paths.push(PathBuf::from("/usr/share/ghidra/support/analyzeHeadless"));
+                if let Some(p) = latest_subdir_binary(
+                    Path::new("/opt"),
+                    Some("ghidra"),
+                    Path::new("support/analyzeHeadless"),
+                ) {
+                    return Some(p);
+                }
+            }
+            "unity" => {
+                extra_paths.push(PathBuf::from("/opt/unityhub/unityhub"));
+            }
+            "blender" => {
+                extra_paths.push(PathBuf::from("/snap/bin/blender"));
+                extra_paths.push(PathBuf::from(
+                    "/var/lib/flatpak/exports/bin/org.blender.Blender",
+                ));
+            }
+            "godot" => {
+                extra_paths.push(PathBuf::from("/usr/bin/godot4"));
+                extra_paths.push(PathBuf::from("/snap/bin/godot4"));
+            }
+            _ => {}
+        }
         if let Some(ref h) = home {
             match entry.id {
                 "adb" => extra_paths.push(h.join("Android/Sdk/platform-tools/adb")),
                 "android-emulator" => extra_paths.push(h.join("Android/Sdk/emulator/emulator")),
+                "unity" => {
+                    if let Some(p) = latest_subdir_binary(
+                        &h.join("Unity/Hub/Editor"),
+                        None,
+                        Path::new("Editor/Unity"),
+                    ) {
+                        return Some(p);
+                    }
+                }
                 _ => {}
             }
             for bin in entry.binaries {
                 extra_paths.push(h.join(".local/bin").join(bin));
                 extra_paths.push(h.join(".cargo/bin").join(bin));
                 extra_paths.push(h.join("go/bin").join(bin));
+                extra_paths.push(h.join(".dotnet/tools").join(bin));
+                extra_paths.push(h.join(".npm-global/bin").join(bin));
             }
         }
     }
 
     extra_paths.into_iter().find(|p| p.is_file())
+}
+
+/// Scan subdirectories of `parent` (optionally filtered by case-insensitive prefix)
+/// in reverse lexicographical order so newer version folders (e.g. `Blender 5.3` over
+/// `Blender 3.6`, `6000.x` over `2022.3.x`) are preferred.
+fn latest_subdir_binary(
+    parent: &Path,
+    prefix_ci: Option<&str>,
+    rel_subpath: &Path,
+) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(parent).ok()?;
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_dir() {
+                return false;
+            }
+            match prefix_ci {
+                Some(pref) => p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(pref)),
+                None => true,
+            }
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs.into_iter().rev() {
+        let cand = dir.join(rel_subpath);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 /// Extract the first `X.Y` or `X.Y.Z` semantic version emitted by `binary version_args`.
@@ -926,7 +1203,9 @@ fn probe_tool_version(binary: &Path, args: &[&str]) -> Option<String> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let ver_re = Regex::new(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)").ok()?;
+    static VER_RE: OnceLock<Regex> = OnceLock::new();
+    let ver_re = VER_RE
+        .get_or_init(|| Regex::new(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)").expect("valid version regex"));
     ver_re.captures(&combined).map(|c| c[1].to_owned())
 }
 
@@ -1018,13 +1297,22 @@ pub fn resolve_install_command(
             return Some("npm install -g playwright && npx playwright install chromium".to_owned());
         }
         "driftwatch" if has(PackageManager::Npm) => {
+            if os == "windows" {
+                return Some("git clone https://github.com/atrisorb/driftwatch \"$HOME/.driftwatch\" && npm --prefix \"$HOME/.driftwatch\" install".to_owned());
+            }
             return Some("git clone https://github.com/atrisorb/driftwatch ~/.driftwatch && npm --prefix ~/.driftwatch install".to_owned());
         }
         "tokencraft" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/tokencraft tokencraft".to_owned());
         }
         "autocraft" if has(PackageManager::Npm) => {
+            if os == "windows" {
+                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && npm --prefix \"$HOME/.autocraft\" install".to_owned());
+            }
             return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && npm --prefix ~/.autocraft install".to_owned());
+        }
+        "python" if has(PackageManager::Uv) => {
+            return Some("uv python install --default".to_owned());
         }
         "frida" if has(PackageManager::Uv) => {
             return Some("uv tool install frida-tools".to_owned());
@@ -1044,8 +1332,9 @@ pub fn resolve_install_command(
         _ => {}
     }
 
-    match os {
+    let os_recipe = match os {
         "windows" => {
+            let mut found = None;
             if has(PackageManager::Winget) {
                 let pkg = match tool_id {
                     "rg" => Some("BurntSushi.ripgrep.MSVC"),
@@ -1056,9 +1345,13 @@ pub fn resolve_install_command(
                     "node" => Some("OpenJS.NodeJS.LTS"),
                     "sqlite3" => Some("SQLite.SQLite"),
                     "tshark" => Some("WiresharkFoundation.Wireshark"),
-                    "python" => Some("astral-sh.uv"),
+                    "python" => Some("Python.Python.3.14"),
                     "llvm-objdump" => Some("LLVM.LLVM"),
-                    "radare2" => Some("Radare.radare2"),
+                    "rizin" => Some("Rizin.Rizin"),
+                    "jadx" => Some("Skylot.jadx"),
+                    "wabt" => Some("WebAssembly.wabt"),
+                    "ipsw" => Some("blacktop.ipsw"),
+                    "mitmproxy" => Some("mitmproxy.mitmproxy"),
                     "adb" => Some("Google.PlatformTools"),
                     "scrcpy" => Some("Genymobile.scrcpy"),
                     "unity" => Some("Unity.UnityHub"),
@@ -1073,10 +1366,10 @@ pub fn resolve_install_command(
                     _ => None,
                 };
                 if let Some(id) = pkg {
-                    return Some(format!("winget install --id {id} -e"));
+                    found = Some(format!("winget install --id {id} -e"));
                 }
             }
-            if has(PackageManager::Scoop) {
+            if found.is_none() && has(PackageManager::Scoop) {
                 let pkg = match tool_id {
                     "rg" => Some("ripgrep"),
                     "jq" => Some("jq"),
@@ -1091,6 +1384,7 @@ pub fn resolve_install_command(
                     "adb" => Some("adb"),
                     "scrcpy" => Some("scrcpy"),
                     "ipsw" => Some("ipsw"),
+                    "mitmproxy" => Some("mitmproxy"),
                     "godot" => Some("godot"),
                     "blender" => Some("blender"),
                     "ffmpeg" => Some("ffmpeg"),
@@ -1098,17 +1392,14 @@ pub fn resolve_install_command(
                     "wabt" => Some("wabt"),
                     "llvm-objdump" => Some("llvm"),
                     "ghidra" => Some("ghidra"),
-                    "python" => Some("uv"),
+                    "python" => Some("python"),
                     _ => None,
                 };
                 if let Some(name) = pkg {
-                    return Some(format!("scoop install {name}"));
+                    found = Some(format!("scoop install {name}"));
                 }
             }
-            if tool_id == "binwalk" && has(PackageManager::Cargo) {
-                return Some("cargo install binwalk".to_owned());
-            }
-            None
+            found
         }
         "macos" => {
             if has(PackageManager::Brew) {
@@ -1128,6 +1419,7 @@ pub fn resolve_install_command(
                     "android-emulator" => Some("--cask android-studio"),
                     "scrcpy" => Some("scrcpy"),
                     "ipsw" => Some("blacktop/tap/ipsw"),
+                    "mitmproxy" => Some("mitmproxy"),
                     "unity" => Some("--cask unity-hub"),
                     "godot" => Some("--cask godot"),
                     "blender" => Some("--cask blender"),
@@ -1141,16 +1433,16 @@ pub fn resolve_install_command(
                     "tshark" => Some("wireshark"),
                     "binwalk" => Some("binwalk"),
                     "ghidra" => Some("--cask ghidra"),
-                    "python" => Some("uv"),
+                    "python" => Some("python"),
                     _ => None,
                 };
-                if let Some(name) = pkg {
-                    return Some(format!("brew install {name}"));
-                }
+                pkg.map(|name| format!("brew install {name}"))
+            } else {
+                None
             }
-            None
         }
         _ => {
+            let mut found = None;
             if has(PackageManager::Apt) {
                 let pkg = match tool_id {
                     "rg" => Some("ripgrep"),
@@ -1159,12 +1451,14 @@ pub fn resolve_install_command(
                     "go" => Some("golang"),
                     "node" => Some("nodejs npm"),
                     "radare2" => Some("radare2"),
+                    "rizin" => Some("rizin"),
                     "llvm-objdump" => Some("llvm"),
                     "apktool" => Some("apktool"),
                     "adb" => Some("adb"),
                     "scrcpy" => Some("scrcpy"),
+                    "mitmproxy" => Some("mitmproxy"),
                     "blender" => Some("blender"),
-                    "godot" => Some("godot3"),
+                    "godot" => Some("godot4"),
                     "renderdoc" => Some("renderdoc"),
                     "ffmpeg" => Some("ffmpeg"),
                     "qemu" => Some("qemu-system qemu-user"),
@@ -1178,10 +1472,42 @@ pub fn resolve_install_command(
                     _ => None,
                 };
                 if let Some(name) = pkg {
-                    return Some(format!("sudo apt-get install -y {name}"));
+                    found = Some(format!("sudo apt-get install -y {name}"));
                 }
             }
-            if has(PackageManager::Pacman) {
+            if found.is_none() && has(PackageManager::Dnf) {
+                let pkg = match tool_id {
+                    "rg" => Some("ripgrep"),
+                    "jq" => Some("jq"),
+                    "fd" => Some("fd-find"),
+                    "cargo" => Some("rustup"),
+                    "go" => Some("golang"),
+                    "node" => Some("nodejs npm"),
+                    "radare2" => Some("radare2"),
+                    "rizin" => Some("rizin"),
+                    "llvm-objdump" => Some("llvm"),
+                    "adb" => Some("android-tools"),
+                    "scrcpy" => Some("scrcpy"),
+                    "mitmproxy" => Some("mitmproxy"),
+                    "godot" => Some("godot"),
+                    "blender" => Some("blender"),
+                    "renderdoc" => Some("renderdoc"),
+                    "ffmpeg" => Some("ffmpeg"),
+                    "qemu" => Some("qemu-system-x86 qemu-user"),
+                    "retroarch" => Some("retroarch"),
+                    "dolphin" => Some("dolphin-emu"),
+                    "wabt" => Some("wabt"),
+                    "sqlite3" => Some("sqlite"),
+                    "tshark" => Some("wireshark-cli"),
+                    "binwalk" => Some("binwalk"),
+                    "python" => Some("python3"),
+                    _ => None,
+                };
+                if let Some(name) = pkg {
+                    found = Some(format!("sudo dnf install -y {name}"));
+                }
+            }
+            if found.is_none() && has(PackageManager::Pacman) {
                 let pkg = match tool_id {
                     "rg" => Some("ripgrep"),
                     "jq" => Some("jq"),
@@ -1196,6 +1522,7 @@ pub fn resolve_install_command(
                     "apktool" => Some("android-apktool"),
                     "adb" => Some("android-tools"),
                     "scrcpy" => Some("scrcpy"),
+                    "mitmproxy" => Some("mitmproxy"),
                     "godot" => Some("godot"),
                     "blender" => Some("blender"),
                     "renderdoc" => Some("renderdoc"),
@@ -1208,19 +1535,30 @@ pub fn resolve_install_command(
                     "tshark" => Some("wireshark-cli"),
                     "binwalk" => Some("binwalk"),
                     "ghidra" => Some("ghidra"),
-                    "python" => Some("uv"),
+                    "python" => Some("python"),
                     _ => None,
                 };
                 if let Some(name) = pkg {
-                    return Some(format!("sudo pacman -S --needed {name}"));
+                    found = Some(format!("sudo pacman -S --needed {name}"));
                 }
             }
-            if has(PackageManager::Brew) {
-                return resolve_install_command(tool_id, "macos", pms);
+            if found.is_none() && has(PackageManager::Brew) {
+                found = resolve_install_command(tool_id, "macos", pms);
             }
-            None
+            found
         }
+    };
+
+    if os_recipe.is_some() {
+        return os_recipe;
     }
+
+    // Cross-platform Rust fallback for Binwalk v3 when no system package manager matched.
+    if tool_id == "binwalk" && has(PackageManager::Cargo) {
+        return Some("cargo install binwalk".to_owned());
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1229,10 +1567,78 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_major_minor_patch() {
-        assert!(semver_ge("1.99.1", "1.75.0"));
-        assert!(semver_ge("v20.11.0", "18.0.0"));
+        assert!(semver_ge("1.99.1", "1.85.0"));
+        assert!(semver_ge("v22.14.0", "20.0.0"));
         assert!(semver_ge("4.3", "4.0.0"));
-        assert!(!semver_ge("3.9.12", "3.10.0"));
+        assert!(!semver_ge("3.10.12", "3.11.0"));
         assert!(semver_ge("14.0.0", "14.0.0"));
+    }
+
+    #[test]
+    fn resolve_install_commands_cover_winget_dnf_godot4_and_python() {
+        let win_winget = [PackageManager::Winget];
+        assert_eq!(
+            resolve_install_command("rizin", "windows", &win_winget).as_deref(),
+            Some("winget install --id Rizin.Rizin -e")
+        );
+        assert_eq!(
+            resolve_install_command("jadx", "windows", &win_winget).as_deref(),
+            Some("winget install --id Skylot.jadx -e")
+        );
+        assert_eq!(
+            resolve_install_command("wabt", "windows", &win_winget).as_deref(),
+            Some("winget install --id WebAssembly.wabt -e")
+        );
+        assert_eq!(
+            resolve_install_command("ipsw", "windows", &win_winget).as_deref(),
+            Some("winget install --id blacktop.ipsw -e")
+        );
+        assert_eq!(
+            resolve_install_command("mitmproxy", "windows", &win_winget).as_deref(),
+            Some("winget install --id mitmproxy.mitmproxy -e")
+        );
+        // Radare2 has no official winget-pkgs ID; must fall through cleanly to Scoop.
+        assert_eq!(resolve_install_command("radare2", "windows", &win_winget), None);
+        assert_eq!(
+            resolve_install_command(
+                "radare2",
+                "windows",
+                &[PackageManager::Winget, PackageManager::Scoop]
+            )
+            .as_deref(),
+            Some("scoop install radare2")
+        );
+
+        // Windows npm driftwatch clone uses $HOME (not unexpanded ~)
+        let dw_win = resolve_install_command("driftwatch", "windows", &[PackageManager::Npm])
+            .expect("driftwatch windows recipe");
+        assert!(dw_win.contains("$HOME/.driftwatch"));
+        assert!(!dw_win.contains("~/.driftwatch"));
+
+        // Linux APT installs godot4 (consistent with min_version 4.0.0)
+        assert_eq!(
+            resolve_install_command("godot", "linux", &[PackageManager::Apt]).as_deref(),
+            Some("sudo apt-get install -y godot4")
+        );
+
+        // Linux DNF is supported on Fedora/RHEL
+        assert_eq!(
+            resolve_install_command("rg", "linux", &[PackageManager::Dnf]).as_deref(),
+            Some("sudo dnf install -y ripgrep")
+        );
+        assert_eq!(
+            resolve_install_command("godot", "linux", &[PackageManager::Dnf]).as_deref(),
+            Some("sudo dnf install -y godot")
+        );
+
+        // Python recipes install an actual python/python3 binary
+        assert_eq!(
+            resolve_install_command("python", "linux", &[PackageManager::Uv]).as_deref(),
+            Some("uv python install --default")
+        );
+        assert_eq!(
+            resolve_install_command("python", "macos", &[PackageManager::Brew]).as_deref(),
+            Some("brew install python")
+        );
     }
 }
