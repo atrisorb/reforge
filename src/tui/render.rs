@@ -89,8 +89,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut TuiApp) {
     if app.show_logo_overlay {
         render_logo_overlay(frame, root_area, app, theme, border_type);
     }
-    if let Some(ref pal) = app.command_palette {
-        render_command_palette(frame, root_area, app, pal, theme, glyphs, border_type);
+    if let Some(pal) = app.command_palette.clone() {
+        render_command_palette(frame, root_area, app, &pal, theme, glyphs, border_type);
     }
     if let Some(ref modal) = app.input_modal {
         render_input_modal(frame, root_area, modal, theme, border_type);
@@ -109,36 +109,97 @@ fn no_color_active(app: &TuiApp) -> bool {
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     theme: ThemePalette,
     glyphs: GlyphSet,
     border_type: BorderType,
 ) {
-    let titles = vec![
-        Line::from(" F1 Chat "),
-        Line::from(format!(
-            " F2 Connectors ({}/{}) ",
-            app.session.enabled_connectors.len(),
-            app.registry.all().len()
-        )),
-        Line::from(" F3 Settings "),
-        Line::from(format!(
-            " F4 RE Env ({}/{}) ",
-            app.env.installed_count(),
-            app.env.tools.len()
-        )),
-        Line::from(format!(" F5 Sessions ({}) ", app.sessions_cache.len())),
-        Line::from(if app.git_snapshot.is_repo {
-            let dirty = app.git_snapshot.dirty_files_count();
-            if dirty > 0 {
-                format!(" F6 Git ({}:{dirty}) ", app.git_snapshot.branch)
-            } else {
-                format!(" F6 Git ({}) ", app.git_snapshot.branch)
-            }
-        } else {
-            " F6 Git ".to_owned()
-        }),
-    ];
+    let compact = area.width < 112;
+    let tab_specs: [(ActiveTab, String); 6] = if compact {
+        [
+            (ActiveTab::Chat, " F1 Chat ".to_owned()),
+            (
+                ActiveTab::Connectors,
+                format!(" F2 Conn({}) ", app.session.enabled_connectors.len()),
+            ),
+            (ActiveTab::Settings, " F3 Cfg ".to_owned()),
+            (
+                ActiveTab::Environment,
+                format!(" F4 Env({}) ", app.env.installed_count()),
+            ),
+            (
+                ActiveTab::Sessions,
+                format!(" F5 Sess({}) ", app.sessions_cache.len()),
+            ),
+            (
+                ActiveTab::Git,
+                if app.git_snapshot.is_repo && app.git_snapshot.dirty_files_count() > 0 {
+                    format!(" F6 Git({}) ", app.git_snapshot.dirty_files_count())
+                } else {
+                    " F6 Git ".to_owned()
+                },
+            ),
+        ]
+    } else {
+        [
+            (ActiveTab::Chat, " F1 Chat ".to_owned()),
+            (
+                ActiveTab::Connectors,
+                format!(
+                    " F2 Connectors ({}/{}) ",
+                    app.session.enabled_connectors.len(),
+                    app.registry.all().len()
+                ),
+            ),
+            (ActiveTab::Settings, " F3 Settings ".to_owned()),
+            (
+                ActiveTab::Environment,
+                format!(
+                    " F4 RE Env ({}/{}) ",
+                    app.env.installed_count(),
+                    app.env.tools.len()
+                ),
+            ),
+            (
+                ActiveTab::Sessions,
+                format!(" F5 Sessions ({}) ", app.sessions_cache.len()),
+            ),
+            (
+                ActiveTab::Git,
+                if app.git_snapshot.is_repo {
+                    let dirty = app.git_snapshot.dirty_files_count();
+                    let br = truncate_display(&app.git_snapshot.branch, 14, app.cfg.ui.ascii_only);
+                    if dirty > 0 {
+                        format!(" F6 Git ({br}:{dirty}) ")
+                    } else {
+                        format!(" F6 Git ({br}) ")
+                    }
+                } else {
+                    " F6 Git ".to_owned()
+                },
+            ),
+        ]
+    };
+
+    // Compute exact dynamic mouse hitboxes from rendered tab widths + divider width
+    // (Ratatui `Tabs` adds 1-space padding on each side of every tab title plus the divider).
+    let div_w = glyphs.sep.width() as u16;
+    app.hitboxes.tab_rects.clear();
+    let mut cursor_x = area.x.saturating_add(1);
+    for (idx, (tab, label)) in tab_specs.iter().enumerate() {
+        let w = (label.width() as u16).saturating_add(2);
+        let end_x = cursor_x.saturating_add(w);
+        app.hitboxes.tab_rects.push((*tab, cursor_x, end_x));
+        cursor_x = end_x;
+        if idx + 1 < tab_specs.len() {
+            cursor_x = cursor_x.saturating_add(div_w);
+        }
+    }
+
+    let titles: Vec<Line<'_>> = tab_specs
+        .into_iter()
+        .map(|(_, label)| Line::from(label))
+        .collect();
 
     let profile_color = match app.session.security_profile {
         crate::config::SecurityProfile::ReadOnly => theme.info,
@@ -230,23 +291,16 @@ fn render_chat_tab(
     border_type: BorderType,
 ) {
     let ac_matches = app.slash_autocomplete_matches();
-    let ac_height = if ac_matches.is_empty() {
-        0
-    } else {
-        (ac_matches.len() as u16) + 2
-    };
 
-    // Auto-expand input box up to 6 lines for multiline prompts (Shift/Alt+Enter)
-    let input_line_count = app.input.split('\n').count().clamp(1, 4) as u16;
-    let input_height = input_line_count + 2;
+    // Auto-expand input box up to 4 visible text lines for multiline prompts (Shift/Alt+Enter)
+    let total_input_lines = app.input.split('\n').count();
+    let visible_input_lines = total_input_lines.clamp(1, 4) as u16;
+    let input_height = visible_input_lines + 2;
 
+    // Strictly 2 stable panes -> ZERO layout shift when slash autocomplete opens/closes!
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(8),
-            Constraint::Length(ac_height),
-            Constraint::Length(input_height),
-        ])
+        .constraints([Constraint::Min(8), Constraint::Length(input_height)])
         .split(area);
 
     let is_empty_welcome = app.session.messages.is_empty()
@@ -256,13 +310,21 @@ fn render_chat_tab(
     if is_empty_welcome {
         render_welcome_hero(frame, layout[0], app, theme, glyphs, border_type);
         app.chat_max_scroll = 0;
+        app.chat_scroll = 0;
     } else {
         render_chat_transcript(frame, layout[0], app, theme, glyphs, border_type);
     }
 
-    // 2. Slash command autocomplete popup (selectable with Up/Down/Tab)
-    if !ac_matches.is_empty() {
+    // 2. Floating Slash Autocomplete Overlay anchored directly above prompt (0 layout shift!)
+    if !ac_matches.is_empty() && layout[0].height >= 4 {
+        let popup_h = ((ac_matches.len() as u16) + 2).min(layout[0].height);
+        let popup_y = layout[1].y.saturating_sub(popup_h);
+        let popup_w = layout[1].width.min(92);
+        let popup_area = Rect::new(layout[1].x, popup_y, popup_w, popup_h);
+        frame.render_widget(Clear, popup_area);
+
         let sel = app.autocomplete_idx.min(ac_matches.len() - 1);
+        let desc_budget = popup_w.saturating_sub(28) as usize;
         let items: Vec<ListItem<'_>> = ac_matches
             .into_iter()
             .enumerate()
@@ -272,9 +334,14 @@ fn render_chat_tab(
                 } else {
                     Style::default()
                 };
+                let short_desc = truncate_display(desc, desc_budget, app.cfg.ui.ascii_only);
                 ListItem::new(Line::from(vec![
                     Span::styled(
-                        if i == sel { format!(" {} ", glyphs.prompt) } else { "   ".to_owned() },
+                        if i == sel {
+                            format!(" {} ", glyphs.prompt)
+                        } else {
+                            "   ".to_owned()
+                        },
                         if i == sel {
                             row_style
                         } else {
@@ -291,7 +358,14 @@ fn render_chat_tab(
                                 .add_modifier(Modifier::BOLD)
                         },
                     ),
-                    Span::styled(desc, if i == sel { row_style } else { theme.muted_style() }),
+                    Span::styled(
+                        short_desc,
+                        if i == sel {
+                            row_style
+                        } else {
+                            theme.muted_style()
+                        },
+                    ),
                 ]))
                 .style(row_style)
             })
@@ -303,15 +377,28 @@ fn render_chat_tab(
                 .border_style(theme.border_active())
                 .title(" Slash Commands (Up/Down: pick | Tab/Enter: insert) "),
         );
-        frame.render_widget(ac_list, layout[1]);
+        frame.render_widget(ac_list, popup_area);
     }
 
-    // 3. Prompt Input Box with live cursor
+    // 3. Prompt Input Box with smooth horizontal & vertical scroll + exact cursor
     let prompt_title = if app.is_busy {
         " Agent Running (Esc / Ctrl+C to cancel) "
     } else {
         " Prompt (Enter: send | Shift+Enter: newline | Ctrl+P: palette | /help) "
     };
+
+    let prefix_width = (glyphs.prompt.width() + 1) as u16;
+    let byte_pos = char_to_byte_idx(&app.input, app.input_cursor);
+    let before = &app.input[..byte_pos];
+    let cursor_row_abs = before.bytes().filter(|&b| b == b'\n').count() as u16;
+    let last_line = before.rsplit('\n').next().unwrap_or("");
+    let cursor_col_abs = last_line.width() as u16;
+
+    let inner_w = layout[1].width.saturating_sub(2);
+    let inner_h = layout[1].height.saturating_sub(2);
+    let v_scroll = cursor_row_abs.saturating_sub(inner_h.saturating_sub(1));
+    let avail_text_w = inner_w.saturating_sub(prefix_width).max(1);
+    let h_scroll = cursor_col_abs.saturating_sub(avail_text_w.saturating_sub(1));
 
     let input_lines: Vec<Line<'_>> = if app.input.is_empty() && !app.is_busy {
         vec![Line::from(vec![
@@ -322,7 +409,11 @@ fn render_chat_tab(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "Ask REFORGE anything, or type /triage, /pipeline, /web, /drift...",
+                truncate_display(
+                    "Ask REFORGE anything, or type /triage, /pipeline, /git, /diff, /review...",
+                    avail_text_w as usize,
+                    app.cfg.ui.ascii_only,
+                ),
                 theme.muted_style().add_modifier(Modifier::ITALIC),
             ),
         ])]
@@ -349,18 +440,20 @@ fn render_chat_tab(
             .collect()
     };
 
-    let input_box = Paragraph::new(input_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(border_type)
-            .border_style(if app.is_busy {
-                Style::default().fg(theme.warning)
-            } else {
-                theme.border_active()
-            })
-            .title(Span::styled(prompt_title, theme.title())),
-    );
-    frame.render_widget(input_box, layout[2]);
+    let input_box = Paragraph::new(input_lines)
+        .scroll((v_scroll, h_scroll))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(if app.is_busy {
+                    Style::default().fg(theme.warning)
+                } else {
+                    theme.border_active()
+                })
+                .title(Span::styled(prompt_title, theme.title())),
+        );
+    frame.render_widget(input_box, layout[1]);
 
     // Position real terminal cursor inside prompt when Chat tab is active and no modal is open
     if !app.is_busy
@@ -370,17 +463,12 @@ fn render_chat_tab(
         && !app.show_help_overlay
         && !app.show_logo_overlay
     {
-        let prefix_width = (glyphs.prompt.width() + 1) as u16;
-        let byte_pos = char_to_byte_idx(&app.input, app.input_cursor);
-        let before = &app.input[..byte_pos];
-        let cursor_row_rel = before.bytes().filter(|&b| b == b'\n').count() as u16;
-        let last_line = before.rsplit('\n').next().unwrap_or("");
-        let cursor_col_rel = last_line.width() as u16;
-
-        let cx = (layout[2].x + 1 + prefix_width + cursor_col_rel)
-            .min(layout[2].x + layout[2].width.saturating_sub(2));
-        let cy = (layout[2].y + 1 + cursor_row_rel)
-            .min(layout[2].y + layout[2].height.saturating_sub(2));
+        let vis_col = prefix_width
+            .saturating_add(cursor_col_abs)
+            .saturating_sub(h_scroll);
+        let vis_row = cursor_row_abs.saturating_sub(v_scroll);
+        let cx = (layout[1].x + 1 + vis_col).min(layout[1].x + layout[1].width.saturating_sub(2));
+        let cy = (layout[1].y + 1 + vis_row).min(layout[1].y + layout[1].height.saturating_sub(2));
         frame.set_cursor_position(Position::new(cx, cy));
     }
 }
@@ -409,7 +497,7 @@ fn render_welcome_hero(
     let logo_lines = render_logo_ratatui(app.cfg.ui.ascii_only, no_color);
     let version = env!("CARGO_PKG_VERSION");
 
-    let hb_active = crate::awareness::load_active_pipeline_handbook(&app.cwd).is_some();
+    let hb_active = app.pipeline_handbook_active;
 
     let hero_info_lines = vec![
         render_wordmark_line(version, app.cfg.ui.ascii_only, no_color),
@@ -778,13 +866,19 @@ fn render_chat_transcript(
     }
 
     let inner_height = area.height.saturating_sub(2) as usize;
-    let total_lines = lines.len();
-    let max_scroll = total_lines.saturating_sub(inner_height) as u16;
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let total_lines = compute_visual_line_count(&lines, inner_width, app.cfg.ui.word_wrap);
+    let max_scroll = total_lines
+        .saturating_sub(inner_height)
+        .min(usize::from(u16::MAX)) as u16;
     app.chat_max_scroll = max_scroll;
     let scroll = if app.auto_scroll {
+        app.chat_scroll = max_scroll;
         max_scroll
     } else {
-        app.chat_scroll.min(max_scroll)
+        let clamped = app.chat_scroll.min(max_scroll);
+        app.chat_scroll = clamped;
+        clamped
     };
 
     let mut chat_block = Block::default()
@@ -2251,13 +2345,13 @@ fn render_keybinds_bar(frame: &mut Frame<'_>, area: Rect, _app: &TuiApp, theme: 
 fn render_command_palette(
     frame: &mut Frame<'_>,
     root: Rect,
-    app: &TuiApp,
+    app: &mut TuiApp,
     pal: &CommandPalette,
     theme: ThemePalette,
     glyphs: GlyphSet,
     border_type: BorderType,
 ) {
-    let area = centered_rect(72, 62, root);
+    let area = centered_rect_clamped(72, 64, 58, 14, root);
     frame.render_widget(Clear, area);
 
     let outer = Block::default()
@@ -2299,12 +2393,17 @@ fn render_command_palette(
     frame.set_cursor_position(Position::new(cx, chunks[0].y + 1));
 
     let matches = app.filtered_palette_actions();
-    let sel = if matches.is_empty() {
+    let match_len = matches.len();
+    let sel = if match_len == 0 {
+        app.palette_list_state.select(None);
         0
     } else {
-        pal.selected_idx.min(matches.len() - 1)
+        let s = pal.selected_idx.min(match_len - 1);
+        app.palette_list_state.select(Some(s));
+        s
     };
-    let items: Vec<ListItem<'_>> = if matches.is_empty() {
+    let title_budget = (chunks[1].width as usize).saturating_sub(28).max(16);
+    let items: Vec<ListItem<'_>> = if match_len == 0 {
         vec![ListItem::new(Line::from(Span::styled(
             "  No matching commands.",
             theme.muted_style(),
@@ -2316,6 +2415,7 @@ fn render_command_palette(
             .map(|(idx, a)| {
                 let is_sel = idx == sel;
                 let base = if is_sel { theme.selected() } else { theme.text() };
+                let title_str = truncate_display(a.title, title_budget, app.cfg.ui.ascii_only);
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!(" [{:<6}] ", a.category),
@@ -2325,7 +2425,7 @@ fn render_command_palette(
                             Style::default().fg(theme.secondary)
                         },
                     ),
-                    Span::styled(format!("{:<46} ", a.title), base),
+                    Span::styled(format!("{title_str:<title_budget$} "), base),
                     Span::styled(
                         a.shortcut,
                         if is_sel {
@@ -2341,7 +2441,19 @@ fn render_command_palette(
     };
 
     let list = List::new(items);
-    frame.render_widget(list, chunks[1]);
+    frame.render_stateful_widget(list, chunks[1], &mut app.palette_list_state);
+
+    if match_len > chunks[1].height as usize {
+        let mut sb = ScrollbarState::new(match_len).position(sel);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::default().fg(theme.accent)),
+            chunks[1],
+            &mut sb,
+        );
+    }
 }
 
 fn render_logo_overlay(
@@ -2540,8 +2652,16 @@ fn render_input_modal(
     theme: ThemePalette,
     border_type: BorderType,
 ) {
-    let area = centered_rect(68, 28, root);
+    let area = centered_rect_clamped(68, 28, 52, 9, root);
     frame.render_widget(Clear, area);
+
+    let byte_pos = char_to_byte_idx(&modal.value, modal.cursor);
+    let col_abs = modal.value[..byte_pos].width() as u16;
+    let avail_w = area.width.saturating_sub(5).max(1);
+    let h_scroll = col_abs.saturating_sub(avail_w.saturating_sub(1));
+
+    // Slice visible horizontal window of `modal.value` so hint & footer stay fixed while input scrolls cleanly!
+    let visible_val = slice_display_window(&modal.value, h_scroll as usize, avail_w as usize);
 
     let lines = vec![
         Line::from(Span::styled(modal.hint.clone(), theme.muted_style())),
@@ -2553,7 +2673,7 @@ fn render_input_modal(
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(modal.value.clone(), theme.text()),
+            Span::styled(visible_val, theme.text()),
         ]),
         Line::from(""),
         Line::from(Span::styled(
@@ -2562,7 +2682,7 @@ fn render_input_modal(
         )),
     ];
 
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+    let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
@@ -2571,9 +2691,8 @@ fn render_input_modal(
     );
     frame.render_widget(widget, area);
 
-    let byte_pos = char_to_byte_idx(&modal.value, modal.cursor);
-    let col_offset = modal.value[..byte_pos].width() as u16;
-    let cx = (area.x + 1 + 2 + col_offset).min(area.x + area.width.saturating_sub(2));
+    let vis_col = col_abs.saturating_sub(h_scroll);
+    let cx = (area.x + 1 + 2 + vis_col).min(area.x + area.width.saturating_sub(2));
     let cy = (area.y + 1 + 2).min(area.y + area.height.saturating_sub(2));
     frame.set_cursor_position(Position::new(cx, cy));
 }
@@ -2654,20 +2773,88 @@ fn render_help_overlay(
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vert[1])[1]
+    centered_rect_clamped(percent_x, percent_y, 36, 10, r)
+}
+
+fn centered_rect_clamped(
+    percent_x: u16,
+    percent_y: u16,
+    min_w: u16,
+    min_h: u16,
+    r: Rect,
+) -> Rect {
+    let w = ((u32::from(r.width) * u32::from(percent_x)) / 100) as u16;
+    let h = ((u32::from(r.height) * u32::from(percent_y)) / 100) as u16;
+    let final_w = w.max(min_w).min(r.width.saturating_sub(2).max(1));
+    let final_h = h.max(min_h).min(r.height.saturating_sub(2).max(1));
+    let x = r.x + r.width.saturating_sub(final_w) / 2;
+    let y = r.y + r.height.saturating_sub(final_h) / 2;
+    Rect::new(x, y, final_w, final_h)
+}
+
+/// Compute exact visual row count after optional word-wrapping inside `inner_width`.
+fn compute_visual_line_count(lines: &[Line<'_>], inner_width: usize, wrap: bool) -> usize {
+    if !wrap || inner_width == 0 {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(inner_width)
+            }
+        })
+        .sum()
+}
+
+/// Truncate a string cleanly to `max_cols` display columns with `…` (or `..` in ASCII mode)
+/// so list items never wrap into multiple lines and break mouse hit-testing.
+fn truncate_display(s: &str, max_cols: usize, ascii_only: bool) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if s.width() <= max_cols {
+        return s.to_owned();
+    }
+    let ellipsis = if ascii_only { ".." } else { "…" };
+    let ell_w = ellipsis.width();
+    if max_cols <= ell_w {
+        return ellipsis.chars().take(max_cols).collect();
+    }
+    let limit = max_cols - ell_w;
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + cw > limit {
+            break;
+        }
+        out.push(ch);
+        cols += cw;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+/// Extract a horizontal viewport slice starting at `skip_cols` display columns for `max_cols` width.
+fn slice_display_window(s: &str, skip_cols: usize, max_cols: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut taken = 0usize;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col < skip_cols {
+            col += cw;
+            continue;
+        }
+        if taken + cw > max_cols {
+            break;
+        }
+        out.push(ch);
+        taken += cw;
+    }
+    out
 }

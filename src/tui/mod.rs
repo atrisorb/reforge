@@ -20,8 +20,9 @@ use crate::tui::state::{
     SettingsCategory, TuiApp,
 };
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers,
-    MouseButton, MouseEvent, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -37,6 +38,33 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Returns `true` only for `Press` and `Repeat` key events.
+///
+/// On Windows ConPTY / Windows Terminal, `crossterm` emits BOTH `Press` and
+/// `Release` events for every keystroke; ignoring `Release` prevents arrows,
+/// toggles, and navigation keys from moving 2 steps at a time.
+#[must_use]
+pub const fn is_actionable_key_event(key: KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
+/// RAII guard ensuring terminal modes are cleanly restored even on early return or panic.
+struct TerminalCleanupGuard {
+    mouse_enabled: bool,
+}
+
+impl Drop for TerminalCleanupGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableBracketedPaste);
+        if self.mouse_enabled {
+            let _ = execute!(out, DisableMouseCapture);
+        }
+        let _ = execute!(out, LeaveAlternateScreen);
+    }
+}
+
 /// Launch the interactive TUI loop. Returns `true` if the user requested to
 /// launch the interactive one-by-one Setup Wizard after leaving alternate screen.
 ///
@@ -51,13 +79,15 @@ pub async fn run_tui(
     registry: ConnectorRegistry,
 ) -> Result<(bool, ConfigManager, AppConfig)> {
     let mut app = TuiApp::new(cwd, cfg_mgr, cfg, env, sandbox, registry);
+    let mouse_enabled = app.cfg.ui.mouse_enabled;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    if app.cfg.ui.mouse_enabled {
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    if mouse_enabled {
         execute!(stdout, EnableMouseCapture)?;
     }
+    let _cleanup_guard = TerminalCleanupGuard { mouse_enabled };
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -67,9 +97,13 @@ pub async fn run_tui(
     let (ui_note_tx, mut ui_note_rx) = mpsc::unbounded_channel::<String>();
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    let mut needs_redraw = true;
 
     let loop_result: Result<()> = loop {
-        terminal.draw(|f| draw(f, &mut app))?;
+        if needs_redraw {
+            terminal.draw(|f| draw(f, &mut app))?;
+            needs_redraw = false;
+        }
 
         if app.should_quit {
             break Ok(());
@@ -79,27 +113,51 @@ pub async fn run_tui(
             _ = tick.tick() => {
                 if app.is_busy {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    needs_redraw = true;
                 }
                 if app.toast_ticks > 0 {
                     app.toast_ticks -= 1;
                     if app.toast_ticks == 0 {
                         app.status_toast = None;
+                        needs_redraw = true;
                     }
                 }
             }
             Some(note) = ui_note_rx.recv() => {
                 app.notify(note);
+                needs_redraw = true;
             }
             Some(ev) = agent_rx.recv() => {
                 handle_agent_event(&mut app, ev);
+                needs_redraw = true;
             }
             maybe_ev = term_events.next() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) => {
-                        handle_key_event(&mut app, key, &agent_tx, &ui_note_tx);
+                        // CRITICAL (Windows): Ignore KeyEventKind::Release so every arrow / key
+                        // moves strictly 1 step instead of 2!
+                        if is_actionable_key_event(key) {
+                            handle_key_event(&mut app, key, &agent_tx, &ui_note_tx);
+                            needs_redraw = true;
+                        }
+                    }
+                    Some(Ok(Event::Paste(text))) => {
+                        handle_paste_event(&mut app, &text);
+                        needs_redraw = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) if app.cfg.ui.mouse_enabled => {
-                        handle_mouse_event(&mut app, mouse);
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                                | MouseEventKind::Down(MouseButton::Left)
+                        ) {
+                            handle_mouse_event(&mut app, mouse);
+                            needs_redraw = true;
+                        }
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        needs_redraw = true;
                     }
                     Some(Err(e)) => break Err(e.into()),
                     None => break Ok(()),
@@ -110,12 +168,43 @@ pub async fn run_tui(
     };
 
     app.persist_session();
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let _ = terminal.show_cursor();
+    drop(terminal);
+    drop(_cleanup_guard);
 
     loop_result?;
     Ok((app.launch_setup_after_exit, app.cfg_mgr, app.cfg))
+}
+
+fn handle_paste_event(app: &mut TuiApp, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(ref mut modal) = app.input_modal {
+        modal.insert_str(text);
+        return;
+    }
+    if let Some(ref mut pal) = app.command_palette {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        pal.query.push_str(&clean);
+        pal.selected_idx = 0;
+        return;
+    }
+    if app.active_tab == ActiveTab::Connectors && app.connector_filter_active {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        app.connector_filter.push_str(&clean);
+        app.connector_idx = 0;
+        return;
+    }
+    if app.active_tab == ActiveTab::Environment && app.env_filter_active {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        app.env_filter.push_str(&clean);
+        app.env_tool_idx = 0;
+        return;
+    }
+    if app.active_tab == ActiveTab::Chat && !app.is_busy {
+        app.input_insert_str(text);
+    }
 }
 
 fn handle_agent_event(app: &mut TuiApp, ev: AgentEvent) {
@@ -507,30 +596,23 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
             let col = mouse.column;
             let row = mouse.row;
 
-            // Click on top tab bar switches tabs directly
+            // Click on top tab bar switches tabs using exact dynamic rendered tab hitboxes
             let hdr = app.hitboxes.header;
             if row >= hdr.y && row < hdr.y + hdr.height && hdr.width > 0 {
-                // Approximate tab spans inside the top bar
-                let rel_x = col.saturating_sub(hdr.x + 1);
-                let tab = if rel_x < 12 {
-                    ActiveTab::Chat
-                } else if rel_x < 34 {
-                    ActiveTab::Connectors
-                } else if rel_x < 48 {
-                    ActiveTab::Settings
-                } else if rel_x < 68 {
-                    ActiveTab::Environment
-                } else if rel_x < 85 {
-                    ActiveTab::Sessions
-                } else {
-                    ActiveTab::Git
-                };
-                if tab == ActiveTab::Sessions {
-                    app.sessions_cache = app.session_store.list();
-                } else if tab == ActiveTab::Git {
-                    app.refresh_git();
+                if let Some((tab, _, _)) = app
+                    .hitboxes
+                    .tab_rects
+                    .iter()
+                    .find(|&&(_, x0, x1)| col >= x0 && col < x1)
+                    .copied()
+                {
+                    if tab == ActiveTab::Sessions {
+                        app.sessions_cache = app.session_store.list();
+                    } else if tab == ActiveTab::Git {
+                        app.refresh_git();
+                    }
+                    app.active_tab = tab;
                 }
-                app.active_tab = tab;
                 return;
             }
 
@@ -2550,5 +2632,35 @@ fn handle_blame_slash_command(app: &mut TuiApp, arg: &str) {
             app.auto_scroll = true;
         }
         Err(e) => app.notify(format!("git blame failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_key_release_events_are_ignored_to_prevent_double_arrow_steps() {
+        let press = KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        );
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        );
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(is_actionable_key_event(press));
+        assert!(is_actionable_key_event(repeat));
+        assert!(
+            !is_actionable_key_event(release),
+            "KeyEventKind::Release must never trigger navigation or editing"
+        );
     }
 }

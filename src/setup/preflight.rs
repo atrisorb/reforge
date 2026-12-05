@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::pipeline::classifier::PipelineBlueprint;
 use crate::re::{DiskVolume, EnvironmentProbe, StorageSnapshot, format_mb};
 use crate::theme::{ThemePalette, select_glyphs};
-use crossterm::event::{Event, KeyCode, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -297,72 +297,83 @@ pub fn run_interactive_preflight(
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    let mut needs_redraw = true;
     let user_confirmed: bool = loop {
-        terminal.draw(|f| draw_preflight_ui(f, &plan, theme, glyphs))?;
+        if needs_redraw {
+            terminal.draw(|f| draw_preflight_ui(f, &plan, theme, glyphs))?;
+            needs_redraw = false;
+        }
 
-        if let Event::Key(key) = read()? {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                break false;
+        match read()? {
+            Event::Resize(_, _) => {
+                needs_redraw = true;
             }
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => break false,
-                KeyCode::Tab => {
-                    plan.focus_disks = !plan.focus_disks;
-                    plan.status_banner = None;
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                needs_redraw = true;
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    break false;
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if plan.focus_disks {
-                        plan.selected_disk_idx = plan.selected_disk_idx.saturating_sub(1);
-                    } else {
-                        plan.cursor_tool_idx = plan.cursor_tool_idx.saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => break false,
+                    KeyCode::Tab => {
+                        plan.focus_disks = !plan.focus_disks;
+                        plan.status_banner = None;
                     }
-                    plan.status_banner = None;
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if plan.focus_disks {
-                        if !plan.storage.volumes.is_empty() {
-                            plan.selected_disk_idx =
-                                (plan.selected_disk_idx + 1).min(plan.storage.volumes.len() - 1);
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if plan.focus_disks {
+                            plan.selected_disk_idx = plan.selected_disk_idx.saturating_sub(1);
+                        } else {
+                            plan.cursor_tool_idx = plan.cursor_tool_idx.saturating_sub(1);
                         }
-                    } else if !plan.items.is_empty() {
-                        plan.cursor_tool_idx =
-                            (plan.cursor_tool_idx + 1).min(plan.items.len() - 1);
+                        plan.status_banner = None;
                     }
-                    plan.status_banner = None;
-                }
-                KeyCode::Char(' ') => {
-                    if !plan.focus_disks {
-                        let msg = plan.toggle_current_tool();
-                        plan.status_banner = Some(msg.to_owned());
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if plan.focus_disks {
+                            if !plan.storage.volumes.is_empty() {
+                                plan.selected_disk_idx = (plan.selected_disk_idx + 1)
+                                    .min(plan.storage.volumes.len() - 1);
+                            }
+                        } else if !plan.items.is_empty() {
+                            plan.cursor_tool_idx =
+                                (plan.cursor_tool_idx + 1).min(plan.items.len() - 1);
+                        }
+                        plan.status_banner = None;
+                    }
+                    KeyCode::Char(' ') => {
+                        if !plan.focus_disks {
+                            let msg = plan.toggle_current_tool();
+                            plan.status_banner = Some(msg.to_owned());
+                        }
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        plan.refresh_disks_live();
+                        let avail = plan
+                            .selected_disk()
+                            .map_or_else(|| "n/a".to_owned(), |d| format_mb(d.available_mb));
+                        plan.status_banner = Some(format!(
+                            "Live disk check refreshed! Selected volume now has {avail} free."
+                        ));
+                    }
+                    KeyCode::Enter => {
+                        if plan.can_proceed_with_install() {
+                            break true;
+                        }
+                        let needed = format_mb(plan.total_required_mb());
+                        let disk_name = plan
+                            .selected_disk()
+                            .map_or("none", |d| d.name.as_str());
+                        let avail = plan.selected_disk().map_or(0, |d| d.available_mb);
+                        plan.status_banner = Some(format!(
+                            "BLOCKED: Need {needed}, but {disk_name} only has {} free! Clean disk space or select another disk (Tab), then press [r] to re-check live.",
+                            format_mb(avail)
+                        ));
+                    }
+                    _ => {
+                        needs_redraw = false;
                     }
                 }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    plan.refresh_disks_live();
-                    let avail = plan
-                        .selected_disk()
-                        .map_or_else(|| "n/a".to_owned(), |d| format_mb(d.available_mb));
-                    plan.status_banner = Some(format!(
-                        "Live disk check refreshed! Selected volume now has {avail} free."
-                    ));
-                }
-                KeyCode::Enter => {
-                    if plan.can_proceed_with_install() {
-                        break true;
-                    }
-                    let needed = format_mb(plan.total_required_mb());
-                    let disk_name = plan
-                        .selected_disk()
-                        .map_or("none", |d| d.name.as_str());
-                    let avail = plan
-                        .selected_disk()
-                        .map_or(0, |d| d.available_mb);
-                    plan.status_banner = Some(format!(
-                        "BLOCKED: Need {needed}, but {disk_name} only has {} free! Clean disk space or select another disk (Tab), then press [r] to re-check live.",
-                        format_mb(avail)
-                    ));
-                }
-                _ => {}
             }
+            _ => {}
         }
     };
 

@@ -168,6 +168,17 @@ impl InputModal {
         self.cursor += 1;
     }
 
+    /// Atomically insert pasted text into single-line modal (collapsing newlines to spaces).
+    pub fn insert_str(&mut self, pasted: &str) {
+        let clean: String = pasted
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let byte_idx = char_to_byte_idx(&self.value, self.cursor);
+        self.value.insert_str(byte_idx, &clean);
+        self.cursor += clean.chars().count();
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             let start = char_to_byte_idx(&self.value, self.cursor - 1);
@@ -262,6 +273,8 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
 #[derive(Debug, Clone, Default)]
 pub struct UiHitboxes {
     pub header: Rect,
+    /// Exact `(tab, start_col, end_col_exclusive)` spans computed from rendered tab labels.
+    pub tab_rects: Vec<(ActiveTab, u16, u16)>,
     pub main_area: Rect,
     pub list_inner: Rect,
 }
@@ -316,11 +329,14 @@ pub struct TuiApp {
     pub pending_approval: Option<ApprovalRequest>,
     pub input_modal: Option<InputModal>,
     pub command_palette: Option<CommandPalette>,
+    pub palette_list_state: ListState,
     pub show_help_overlay: bool,
     pub help_scroll: u16,
     pub show_logo_overlay: bool,
     pub status_toast: Option<String>,
     pub toast_ticks: u8,
+    /// Cached check for active `REFORGE_PIPELINE.md` (avoids filesystem I/O inside `draw`).
+    pub pipeline_handbook_active: bool,
 
     // Connectors tab state
     pub connector_idx: usize,
@@ -401,6 +417,8 @@ impl TuiApp {
         }
 
         let git_snapshot = inspect_repo(&cwd);
+        let pipeline_handbook_active =
+            crate::awareness::load_active_pipeline_handbook(&cwd).is_some();
 
         Self {
             cwd,
@@ -431,11 +449,13 @@ impl TuiApp {
             pending_approval: None,
             input_modal: None,
             command_palette: None,
+            palette_list_state: ListState::default(),
             show_help_overlay: false,
             help_scroll: 0,
             show_logo_overlay: false,
             toast_ticks: if toast.is_some() { 50 } else { 0 },
             status_toast: toast,
+            pipeline_handbook_active,
             connector_idx: 0,
             connector_list_state: ListState::default(),
             connector_import_scope: ConfigScope::User,
@@ -498,6 +518,15 @@ impl TuiApp {
         let byte_idx = char_to_byte_idx(&self.input, self.input_cursor);
         self.input.insert(byte_idx, c);
         self.input_cursor += 1;
+        self.autocomplete_idx = 0;
+    }
+
+    /// Atomically insert pasted text at cursor (normalizing `\r\n` / `\r` to `\n`).
+    pub fn input_insert_str(&mut self, pasted: &str) {
+        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        let byte_idx = char_to_byte_idx(&self.input, self.input_cursor);
+        self.input.insert_str(byte_idx, &normalized);
+        self.input_cursor += normalized.chars().count();
         self.autocomplete_idx = 0;
     }
 
@@ -644,6 +673,8 @@ impl TuiApp {
     /// Refresh live Git repository snapshot and reload the active diff/commit preview.
     pub fn refresh_git(&mut self) {
         self.git_snapshot = inspect_repo(&self.cwd);
+        self.pipeline_handbook_active =
+            crate::awareness::load_active_pipeline_handbook(&self.cwd).is_some();
         let len = self.git_active_list_len();
         if len == 0 {
             self.git_item_idx = 0;
