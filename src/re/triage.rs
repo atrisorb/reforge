@@ -735,10 +735,60 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
     if bytes.starts_with(b"%PDF-") {
         return (
             "PDF Document".to_owned(),
-            vec!["Inspect structure and embedded streams with `re_strings` or `pdfinfo`.".to_owned()],
+            vec![
+                "Inspect structure and embedded streams with `re_strings` or `pdfinfo`."
+                    .to_owned(),
+                "ArtCraft ecosystem: inspect/edit visually with `PdfCraft`.".to_owned(),
+            ],
         );
     }
-    if matches!(ext.as_str(), "js" | "mjs" | "cjs" | "map") {
+    if bytes.starts_with(b"AC10") || ext == "dwg" || ext == "dxf" {
+        return (
+            "CAD Drawing (DWG / DXF)".to_owned(),
+            vec![
+                "ArtCraft ecosystem: inspect/parse deterministically via `acadrust` (pure Rust DXF/DWG crate) or `CADCraft`.".to_owned(),
+                "Use `re_strings` to extract layer/block metadata first.".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(&[
+        0x06, 0x06, 0xed, 0xf5, 0xd8, 0x1d, 0x46, 0xe5, 0xbd, 0x31, 0xef, 0xe7, 0xfe, 0x74, 0xb7,
+        0x1d,
+    ]) || ext == "indd"
+    {
+        return (
+            "Adobe InDesign Document (INDD)".to_owned(),
+            vec![
+                "ArtCraft ecosystem: convert INDD -> IDML using `indd-utils` (storytold/indd-utils) then inspect XML cleanly.".to_owned(),
+            ],
+        );
+    }
+    if bytes.starts_with(b"8BPS") {
+        return (
+            "Photoshop Raster Document (PSD / PSB)".to_owned(),
+            vec![
+                "Inspect header/layers via `re_hexdump` + `re_strings` or ArtCraft `PhotoCraft`."
+                    .to_owned(),
+            ],
+        );
+    }
+    if ext == "har" {
+        return (
+            "HTTP Archive Capture (HAR)".to_owned(),
+            vec![
+                "Distill unique API endpoints cleanly with built-in `re_parse_har` tool (0 token waste).".to_owned(),
+            ],
+        );
+    }
+    if ext == "map" {
+        return (
+            "JavaScript SourceMap (.js.map)".to_owned(),
+            vec![
+                "Safely unpack original sources into sandbox with built-in `re_unpack_sourcemap` tool.".to_owned(),
+            ],
+        );
+    }
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
         return (
             "JavaScript Bundle / Source Map".to_owned(),
             vec![

@@ -5,10 +5,15 @@ use crate::awareness::format_awareness_summary;
 use crate::config::{AppConfig, ConfigManager, ConfigScope, SecurityProfile};
 use crate::connectors::{ConnectorRegistry, ConversionAction};
 use crate::error::Result;
+use crate::integrations::{Context7Client, DriftwatchBridge};
+use crate::pipeline::{
+    PipelineMode, PipelineOptions, PipelineStage, PipelineStore, execute_pipeline,
+};
 use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
 use crate::session::{ChatMessage, Session};
 use crate::setup::run_interactive_setup;
 use crate::tui::run_tui;
+use crate::web::{parse_har_summary, playwright_capture, unpack_sourcemap, web_static_recon};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -137,6 +142,153 @@ pub enum Commands {
     },
     /// Diagnose host OS, RE tools, active providers, scopes, and connectors.
     Doctor,
+    /// Structured 6-stage RE pipeline: Ingest -> Extract -> Enrich -> Spec -> Build -> Verify + AutoCraft Handoff.
+    Pipeline {
+        #[command(subcommand)]
+        action: PipelineCmd,
+    },
+    /// Native Web & Playwright RE tools (static recon, Playwright capture, HAR, SourceMap).
+    Web {
+        #[command(subcommand)]
+        action: WebCmd,
+    },
+    /// Native harmony with `atrisorb/driftwatch`: audit RE targets/workspaces and sync platforms.
+    Drift {
+        #[command(subcommand)]
+        action: DriftCmd,
+    },
+    /// Query live version-aware Context7 documentation (cached locally for RE & clean-room builds).
+    Docs {
+        /// Library/framework name (e.g. 'tokio', 'electron', 'next.js 15').
+        library: String,
+        /// Focused single-concept query.
+        concept: String,
+    },
+}
+
+/// CLI enum mirror for `PipelineMode`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliPipelineMode {
+    CleanRoom,
+    Deep,
+}
+
+impl From<CliPipelineMode> for PipelineMode {
+    fn from(v: CliPipelineMode) -> Self {
+        match v {
+            CliPipelineMode::CleanRoom => Self::CleanRoom,
+            CliPipelineMode::Deep => Self::Deep,
+        }
+    }
+}
+
+/// CLI enum mirror for `PipelineStage`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliPipelineStage {
+    Ingest,
+    Extract,
+    Enrich,
+    Spec,
+    Build,
+    Verify,
+}
+
+impl From<CliPipelineStage> for PipelineStage {
+    fn from(v: CliPipelineStage) -> Self {
+        match v {
+            CliPipelineStage::Ingest => Self::Ingest,
+            CliPipelineStage::Extract => Self::Extract,
+            CliPipelineStage::Enrich => Self::Enrich,
+            CliPipelineStage::Spec => Self::Spec,
+            CliPipelineStage::Build => Self::Build,
+            CliPipelineStage::Verify => Self::Verify,
+        }
+    }
+}
+
+/// Pipeline CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PipelineCmd {
+    /// Run a new structured 6-stage RE pipeline against a file, directory, or URL.
+    Run {
+        /// Target file, directory, or http(s) URL.
+        target: String,
+        /// Objective for spec/build synthesis.
+        #[arg(short, long, default_value = "Understand architecture, contracts, and produce clean-room spec")]
+        goal: String,
+        /// Clean-room behavioral mode vs deep internal analysis mode.
+        #[arg(long, value_enum, default_value_t = CliPipelineMode::CleanRoom)]
+        mode: CliPipelineMode,
+        /// Target stack for clean-room build (rust, typescript, python, go).
+        #[arg(long, default_value = "rust")]
+        stack: String,
+        /// Stop after this stage.
+        #[arg(long, value_enum, default_value_t = CliPipelineStage::Verify)]
+        through: CliPipelineStage,
+        /// Enable Playwright browser capture for web URL targets.
+        #[arg(long)]
+        playwright: bool,
+        /// Run deterministic offline stages only (skip network Context7/Driftwatch and LLM synthesis).
+        #[arg(long)]
+        offline: bool,
+    },
+    /// List persisted pipeline runs.
+    List,
+    /// Show detailed status and artifacts for a pipeline run ID (or prefix).
+    Status { id: String },
+    /// Resume an existing pipeline run through a target stage.
+    Resume {
+        id: String,
+        #[arg(long, value_enum, default_value_t = CliPipelineStage::Verify)]
+        through: CliPipelineStage,
+        #[arg(long)]
+        offline: bool,
+    },
+}
+
+/// Web & Playwright RE subcommands.
+#[derive(Debug, Subcommand)]
+pub enum WebCmd {
+    /// Fast zero-browser static HTTP web recon.
+    Recon { url: String },
+    /// Native headless Playwright DOM + XHR/Fetch/GraphQL + multi-viewport screenshot capture.
+    Capture {
+        url: String,
+        /// Disable desktop/mobile screenshots.
+        #[arg(long)]
+        no_screenshots: bool,
+        /// Post-load wait time in milliseconds.
+        #[arg(long, default_value_t = 1500)]
+        wait_ms: u64,
+    },
+    /// Distill a `.har` archive into a compact deduplicated API endpoint inventory.
+    Har {
+        file: PathBuf,
+        #[arg(long, default_value_t = 80)]
+        max_endpoints: usize,
+    },
+    /// Safely unpack a JavaScript `.js.map` sourcemap into the RE sandbox.
+    Sourcemap { file: PathBuf },
+}
+
+/// Driftwatch CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum DriftCmd {
+    /// Audit a workspace OR reverse-engineered binary against upstream registries.
+    Audit {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 20)]
+        max_deps: usize,
+    },
+    /// Register discovered dependencies from a target into local `atrisorb/driftwatch`.
+    Sync {
+        path: PathBuf,
+        #[arg(long, default_value_t = 15)]
+        max_deps: usize,
+    },
+    /// Query live `get_digest` from local `atrisorb/driftwatch` MCP server.
+    Digest,
 }
 
 /// Connector CLI subcommands.
@@ -396,6 +548,17 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     p.auth_status_label()
                 );
             }
+            println!("\nIntegrations:");
+            let dw = DriftwatchBridge::discover();
+            println!(
+                "  - atrisorb/driftwatch : {}",
+                dw.server_js_path
+                    .as_ref()
+                    .map(|p| format!("CONNECTED ({})", p.display()))
+                    .unwrap_or_else(|| "Native Rust Registry Auditor active (set REFORGE_DRIFTWATCH_DIR for local MCP)".to_owned())
+            );
+            println!("  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)");
+            println!("  - ArtCraft Suite      : TokenCraft preset + AutoCraft handoff + acadrust/indd-utils routing + craft-extensions converter");
             println!("\nMissing Optional RE Tools (run `reforge setup` to install one-by-one):");
             for t in env.missing_tools() {
                 println!(
@@ -407,6 +570,149 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         .unwrap_or("manual install / native fallback ready")
                 );
             }
+        }
+        Some(Commands::Pipeline { action }) => {
+            let store = PipelineStore::new(cfg_mgr.project_dir.join("pipelines"));
+            match action {
+                PipelineCmd::Run {
+                    target,
+                    goal,
+                    mode,
+                    stack,
+                    through,
+                    playwright,
+                    offline,
+                } => {
+                    let opts = PipelineOptions {
+                        target,
+                        goal,
+                        mode: mode.into(),
+                        target_stack: stack,
+                        through: through.into(),
+                        use_playwright: playwright,
+                        enable_network_enrichment: !offline,
+                        offline_deterministic_only: offline,
+                    };
+                    let mut run = store.create_run(&opts);
+                    execute_pipeline(
+                        &store,
+                        &mut run,
+                        opts.through,
+                        opts.enable_network_enrichment,
+                        opts.offline_deterministic_only,
+                        &cfg,
+                        &env,
+                        &sandbox,
+                        &registry,
+                    )
+                    .await?;
+                    println!("{}", run.format_status());
+                }
+                PipelineCmd::List => {
+                    let runs = store.list();
+                    if runs.is_empty() {
+                        println!("No pipeline runs yet. Start one with `reforge pipeline run <target>`.");
+                    } else {
+                        println!("{:<25} {:<11} {:<10} TARGET", "RUN ID", "MODE", "STACK");
+                        println!("{}", "-".repeat(78));
+                        for r in runs {
+                            println!(
+                                "{:<25} {:<11} {:<10} {}",
+                                r.id,
+                                r.mode.label(),
+                                r.target_stack,
+                                r.target
+                            );
+                        }
+                    }
+                }
+                PipelineCmd::Status { id } => {
+                    let run = store.load(&id)?;
+                    println!("{}", run.format_status());
+                }
+                PipelineCmd::Resume {
+                    id,
+                    through,
+                    offline,
+                } => {
+                    let mut run = store.load(&id)?;
+                    execute_pipeline(
+                        &store,
+                        &mut run,
+                        through.into(),
+                        !offline,
+                        offline,
+                        &cfg,
+                        &env,
+                        &sandbox,
+                        &registry,
+                    )
+                    .await?;
+                    println!("{}", run.format_status());
+                }
+            }
+        }
+        Some(Commands::Web { action }) => match action {
+            WebCmd::Recon { url } => {
+                let rep = web_static_recon(&url).await?;
+                println!("{}", rep.to_markdown());
+            }
+            WebCmd::Capture {
+                url,
+                no_screenshots,
+                wait_ms,
+            } => {
+                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                let out_dir = sandbox.root().join("playwright").join(ts.to_string());
+                let rep = playwright_capture(&url, &out_dir, !no_screenshots, wait_ms).await?;
+                println!("{}", rep.to_markdown());
+            }
+            WebCmd::Har {
+                file,
+                max_endpoints,
+            } => {
+                println!("{}", parse_har_summary(&file, max_endpoints)?);
+            }
+            WebCmd::Sourcemap { file } => {
+                let stem = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sourcemap");
+                let out_dir = sandbox.root().join("sourcemaps").join(stem);
+                println!("{}", unpack_sourcemap(&file, &out_dir)?);
+            }
+        },
+        Some(Commands::Drift { action }) => {
+            let dw = DriftwatchBridge::discover();
+            match action {
+                DriftCmd::Audit { path, max_deps } => {
+                    let rep = dw.audit_target(&path, max_deps).await?;
+                    println!("{}", rep.to_markdown());
+                }
+                DriftCmd::Sync { path, max_deps } => {
+                    let lines = dw.sync_target_to_driftwatch(&path, max_deps).await?;
+                    println!("Synced {} dependency entries to local driftwatch:", lines.len());
+                    for l in lines {
+                        println!("  {l}");
+                    }
+                }
+                DriftCmd::Digest => {
+                    let out = dw
+                        .call_driftwatch_mcp("get_digest", serde_json::json!({}))
+                        .await?;
+                    println!("{out}");
+                }
+            }
+        }
+        Some(Commands::Docs { library, concept }) => {
+            let c7 = Context7Client::new(None, sandbox.root());
+            let res = c7.resolve_and_query_re(&library, &concept, 12_000).await?;
+            println!(
+                "### Context7 `{}` ({})\n\n{}",
+                res.library_id,
+                if res.from_cache { "cached" } else { "live" },
+                res.content
+            );
         }
     }
 

@@ -387,7 +387,7 @@ fn handle_chat_key(
             app.input.clear();
 
             if text.starts_with('/') {
-                execute_slash_command(app, &text);
+                execute_slash_command(app, &text, agent_tx);
             } else {
                 submit_user_prompt(app, text, agent_tx);
             }
@@ -396,7 +396,11 @@ fn handle_chat_key(
     }
 }
 
-fn execute_slash_command(app: &mut TuiApp, raw: &str) {
+fn execute_slash_command(
+    app: &mut TuiApp,
+    raw: &str,
+    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
     let mut parts = raw.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
     let arg = parts.next().unwrap_or("").trim();
@@ -476,6 +480,132 @@ fn execute_slash_command(app: &mut TuiApp, raw: &str) {
                 });
             } else {
                 run_quick_triage_into_chat(app, Path::new(arg));
+            }
+        }
+        "/pipeline" => {
+            if arg.is_empty() {
+                app.notify("Usage: /pipeline <file-or-url> (runs deterministic Extract + Enrich + Spec + Verify + AutoCraft Handoff)");
+            } else {
+                let target = arg.to_owned();
+                let store = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"));
+                let opts = crate::pipeline::PipelineOptions {
+                    target: target.clone(),
+                    goal: format!("Reverse engineer {target} and synthesize clean-room spec"),
+                    mode: crate::pipeline::PipelineMode::CleanRoom,
+                    target_stack: "rust".to_owned(),
+                    through: crate::pipeline::PipelineStage::Verify,
+                    use_playwright: target.starts_with("http://") || target.starts_with("https://"),
+                    enable_network_enrichment: true,
+                    offline_deterministic_only: true,
+                };
+                let mut run = store.create_run(&opts);
+                let cfg = app.cfg.clone();
+                let env = app.env.clone();
+                let sandbox = app.sandbox.clone();
+                let registry = app.registry.clone();
+                let mut sess = app.session.clone();
+                let tx = agent_tx.clone();
+                app.is_busy = true;
+                app.notify(format!("Running structured RE pipeline for {target}..."));
+                tokio::spawn(async move {
+                    match crate::pipeline::execute_pipeline(
+                        &store,
+                        &mut run,
+                        opts.through,
+                        opts.enable_network_enrichment,
+                        opts.offline_deterministic_only,
+                        &cfg,
+                        &env,
+                        &sandbox,
+                        &registry,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            sess.push_message(ChatMessage::system(run.format_status()));
+                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                });
+            }
+        }
+        "/web" => {
+            if arg.is_empty() {
+                app.notify("Usage: /web <https://example.com>");
+            } else {
+                let url = arg.to_owned();
+                let mut sess = app.session.clone();
+                let tx = agent_tx.clone();
+                app.is_busy = true;
+                app.notify(format!("Running static Web RE recon on {url}..."));
+                tokio::spawn(async move {
+                    match crate::web::web_static_recon(&url).await {
+                        Ok(rep) => {
+                            sess.push_message(ChatMessage::system(rep.to_markdown()));
+                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                });
+            }
+        }
+        "/drift" => {
+            let target = if arg.is_empty() {
+                app.cwd.clone()
+            } else {
+                PathBuf::from(arg)
+            };
+            let mut sess = app.session.clone();
+            let tx = agent_tx.clone();
+            app.is_busy = true;
+            app.notify(format!("Running Driftwatch RE audit on {}...", target.display()));
+            tokio::spawn(async move {
+                let dw = crate::integrations::DriftwatchBridge::discover();
+                match dw.audit_target(&target, 15).await {
+                    Ok(rep) => {
+                        sess.push_message(ChatMessage::system(rep.to_markdown()));
+                        let _ = tx.send(AgentEvent::TurnComplete(sess));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AgentEvent::Error(e.to_string()));
+                    }
+                }
+            });
+        }
+        "/docs" => {
+            let mut split = arg.splitn(2, char::is_whitespace);
+            let lib = split.next().unwrap_or("").trim().to_owned();
+            let topic = split.next().unwrap_or("API overview").trim().to_owned();
+            if lib.is_empty() {
+                app.notify("Usage: /docs <library> <concept>");
+            } else {
+                let sb_root = app.sandbox.root().to_path_buf();
+                let mut sess = app.session.clone();
+                let tx = agent_tx.clone();
+                app.is_busy = true;
+                app.notify(format!("Querying Context7 for '{lib}' ({topic})..."));
+                tokio::spawn(async move {
+                    let c7 = crate::integrations::Context7Client::new(None, &sb_root);
+                    match c7.resolve_and_query_re(&lib, &topic, 8000).await {
+                        Ok(res) => {
+                            sess.push_message(ChatMessage::system(format!(
+                                "### Context7 `{}` ({})\n\n{}",
+                                res.library_id,
+                                if res.from_cache { "cached" } else { "live" },
+                                res.content
+                            )));
+                            let _ = tx.send(AgentEvent::TurnComplete(sess));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AgentEvent::Error(e.to_string()));
+                        }
+                    }
+                });
             }
         }
         "/import" => {

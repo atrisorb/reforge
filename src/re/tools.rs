@@ -116,13 +116,21 @@ impl EnvironmentProbe {
         let shell = detect_default_shell();
         let package_managers = detect_package_managers();
 
+        let dw_local = crate::integrations::DriftwatchBridge::discover().server_js_path;
         let tools = tool_catalog()
             .iter()
             .map(|entry| {
                 let installed_path = entry
                     .binaries
                     .iter()
-                    .find_map(|bin| which::which(bin).ok());
+                    .find_map(|bin| which::which(bin).ok())
+                    .or_else(|| {
+                        if entry.id == "driftwatch" {
+                            dw_local.clone()
+                        } else {
+                            None
+                        }
+                    });
                 let install_command = resolve_install_command(entry.id, &os, &package_managers);
                 ToolProbeStatus {
                     id: entry.id.to_owned(),
@@ -355,6 +363,42 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             fallback: "`llvm-objdump` / `radare2`",
             recommended: false,
         },
+        ToolCatalogEntry {
+            id: "playwright",
+            name: "Playwright CLI",
+            category: "Web / Runtime RE",
+            binaries: &["playwright"],
+            purpose: "Headless browser DOM, XHR/Fetch/GraphQL network capture & desktop/mobile visual parity checks",
+            fallback: "Built-in pure-Rust `web_static_recon` + `re_parse_har`",
+            recommended: true,
+        },
+        ToolCatalogEntry {
+            id: "driftwatch",
+            name: "Driftwatch (atrisorb/driftwatch)",
+            category: "Platform Drift",
+            binaries: &["driftwatch"],
+            purpose: "Stateful upstream changelog/breaking-change tracking and codebase impact assessment",
+            fallback: "Built-in pure-Rust `drift_target_audit` (npm/crates.io/PyPI/GitHub)",
+            recommended: true,
+        },
+        ToolCatalogEntry {
+            id: "tokencraft",
+            name: "ArtCraft TokenCraft",
+            category: "ArtCraft Suite",
+            binaries: &["tokencraft"],
+            purpose: "Local ArtCraft multi-provider AI gateway with catalog pricing, quotes, and request tracing",
+            fallback: "Direct built-in OpenAI/Anthropic/Gemini/Ollama providers",
+            recommended: false,
+        },
+        ToolCatalogEntry {
+            id: "autocraft",
+            name: "ArtCraft AutoCraft",
+            category: "ArtCraft Suite",
+            binaries: &["autocraft-server", "autocraft"],
+            purpose: "Structured GitHub backlog/PR task harness & single-gate merge pipeline receiving Reforge handoffs",
+            fallback: "Built-in Reforge AutoCraft-compatible handoff JSON exporter",
+            recommended: false,
+        },
     ]
 }
 
@@ -423,6 +467,18 @@ pub fn resolve_install_command(
         }
         "ilspycmd" if has(PackageManager::Dotnet) => {
             return Some("dotnet tool install -g ilspycmd".to_owned());
+        }
+        "playwright" if has(PackageManager::Npm) => {
+            return Some("npm install -g playwright && npx playwright install chromium".to_owned());
+        }
+        "driftwatch" if has(PackageManager::Npm) => {
+            return Some("git clone https://github.com/atrisorb/driftwatch ~/.driftwatch && npm --prefix ~/.driftwatch install".to_owned());
+        }
+        "tokencraft" if has(PackageManager::Cargo) => {
+            return Some("cargo install --git https://github.com/storytold/tokencraft tokencraft".to_owned());
+        }
+        "autocraft" if has(PackageManager::Npm) => {
+            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && npm --prefix ~/.autocraft install".to_owned());
         }
         _ => {}
     }

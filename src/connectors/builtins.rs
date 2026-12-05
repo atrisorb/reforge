@@ -14,10 +14,14 @@ pub fn builtin_connectors() -> Vec<Connector> {
         leanrea_core(),
         native_binary_re(),
         electron_web_re(),
+        web_playwright_re(),
         mobile_apk_re(),
         wasm_firmware_re(),
         data_net_re(),
         build_diff_re(),
+        context7_docs(),
+        driftwatch_re(),
+        artcraft_ecosystem(),
     ];
     for c in &mut list {
         c.recompute_hash();
@@ -287,5 +291,133 @@ fn build_diff_re() -> Connector {
         cli_tools: Vec::new(),
         mcp_bridge: None,
         re_routes: Vec::new(),
+    }
+}
+
+fn web_playwright_re() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "web-playwright-re".to_owned(),
+        name: "Web & Playwright Runtime RE".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Static HTTP recon, native headless Playwright DOM/XHR/GraphQL/WebSocket capture, HAR API distiller, and path-safe SourceMap unpacker.".to_owned(),
+        category: "Reverse Engineering".to_owned(),
+        tags: vec!["web".to_owned(), "playwright".to_owned(), "har".to_owned(), "sourcemap".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "Web & Playwright Runtime RE Fast Path:\n\
+            1. Always start with zero-browser `web_static_recon` to inspect headers, stack (Next/Nuxt/Vite/React), `<script src>`, hydration JSON (`__NEXT_DATA__`), and API hints.\n\
+            2. When client-side rendering, dynamic XHR/Fetch/GraphQL/WebSocket flows, or visual viewports matter, invoke `web_playwright_capture` (writes DOM, network.json, and desktop+mobile screenshots into the isolated sandbox in ONE turn).\n\
+            3. Compress `.har` captures via `re_parse_har` and unpack `.js.map` via `re_unpack_sourcemap` instead of reading raw minified files."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: vec![
+            ReRouteRule {
+                target: "Website / Web App".to_owned(),
+                detect: "http:// or https:// URL".to_owned(),
+                fast_path: "web_static_recon -> web_playwright_capture -> re_unpack_sourcemap / search_files".to_owned(),
+            },
+            ReRouteRule {
+                target: "HAR / SourceMap".to_owned(),
+                detect: ".har / .js.map".to_owned(),
+                fast_path: "re_parse_har (endpoint table) | re_unpack_sourcemap (sandbox unpack)".to_owned(),
+            },
+        ],
+    }
+}
+
+fn context7_docs() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "context7-docs".to_owned(),
+        name: "Context7 Live Docs (RE-Tuned)".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Version-accurate live library & framework documentation via Context7 with local sandbox disk cache — tuned for RE comprehension & clean-room rebuilds.".to_owned(),
+        category: "Knowledge & Docs".to_owned(),
+        tags: vec!["context7".to_owned(), "docs".to_owned(), "clean-room".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "Context7 RE Documentation Protocol:\n\
+            - Whenever `re_triage`, `web_static_recon`, or `drift_target_audit` identifies a specific framework, SDK, or crate (e.g. Electron 33, Tokio 1.43, Next.js 15, Prisma), call `context7_lookup` with a SINGLE focused concept query (never combine unrelated topics in one query).\n\
+            - Prefer version-matched library IDs when reconstructing legacy behavior vs clean-room rebuilding on the latest API.\n\
+            - Cached hits return instantaneously from `<sandbox>/context7-cache/` with zero network latency."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: Vec::new(),
+    }
+}
+
+fn driftwatch_re() -> Connector {
+    let bridge = crate::integrations::DriftwatchBridge::discover().mcp_bridge_config();
+    Connector {
+        schema_version: 1,
+        id: "driftwatch-re".to_owned(),
+        name: "Driftwatch Platform & Target Auditor".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Native harmony with `atrisorb/driftwatch`: audits RE binaries & workspaces for upstream dependency drift, breaking changes, and security releases.".to_owned(),
+        category: "Drift & Dependencies".to_owned(),
+        tags: vec!["driftwatch".to_owned(), "changelog".to_owned(), "security".to_owned(), "deps".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "Reforge x Driftwatch Protocol (`atrisorb/driftwatch`):\n\
+            - Run `drift_target_audit` on any extracted bundle, workspace, or compiled Rust binary to build a severity-ranked Version Drift Matrix (`BREAKING/SEC > MAJOR-DRIFT > MINOR-DRIFT > CURRENT`).\n\
+            - When local `atrisorb/driftwatch` MCP tools are attached, use `get_digest` for recent platform news and `assess_update` (with `runTests: false` + explicit `context`) before recommending upgrades.\n\
+            - Use `reforge drift sync <target>` to register newly discovered RE target dependencies directly into the user's Driftwatch store."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: bridge,
+        re_routes: Vec::new(),
+    }
+}
+
+fn artcraft_ecosystem() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "artcraft-ecosystem".to_owned(),
+        name: "ArtCraft Suite Synergy".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Native integration with complementary ArtCraft tools: TokenCraft AI gateway, AutoCraft single-gate handoff, acadrust (DWG/DXF), indd-utils (INDD->IDML), and craft-extensions contract.".to_owned(),
+        category: "ArtCraft Suite".to_owned(),
+        tags: vec!["artcraft".to_owned(), "tokencraft".to_owned(), "autocraft".to_owned(), "acadrust".to_owned(), "indd".to_owned()],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "ArtCraft Suite Complementary Synergy (zero duplication with craft-anything):\n\
+            - **TokenCraft**: Route multi-provider LLM workloads through ArtCraft's local `tokencraft` gateway (`--provider tokencraft`) with catalog discovery.\n\
+            - **AutoCraft**: At the end of a structured RE pipeline (`Extract -> Enrich -> Spec -> Build -> Verify`), emit an AutoCraft-compatible handoff (`06-autocraft-handoff.json`) with single-gate mechanical checks and explicit maintainer decision points.\n\
+            - **Specialized Formats**: Route CAD `DWG`/`DXF` files to `acadrust`, Adobe `INDD` files to `indd-utils` (INDD->IDML), and inspect ArtCraft `craft-extensions` manifests under hostile-input bounds.\n\
+            - **Clean-Room Discipline**: Follow ArtCraft's clean-room engineering ethos: strict separation between observed behavioral specs (`[SEEN]`) and independent pure-Rust/TS/Python reimplementations."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: vec![
+            ReRouteRule {
+                target: "CAD (DWG / DXF)".to_owned(),
+                detect: "AC10xx / .dwg / .dxf".to_owned(),
+                fast_path: "re_triage -> acadrust pure-Rust inspection / CADCraft".to_owned(),
+            },
+            ReRouteRule {
+                target: "InDesign (INDD)".to_owned(),
+                detect: "INDD GUID magic / .indd".to_owned(),
+                fast_path: "indd-utils (INDD -> IDML XML) -> search_files".to_owned(),
+            },
+        ],
     }
 }

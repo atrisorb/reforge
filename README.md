@@ -23,6 +23,19 @@ Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast nati
 - **Unified Connectors + Deterministic Auto-Converter**:
   - Replaces fragmented MCP servers, Skills, and Plugins with ONE unified `Connector` primitive (`connector.toml`) toggled ON/OFF live per conversation (`F2` / `Ctrl+K`) — even mid-session!
   - Deterministically converts any `SKILL.md`, `mcp_config.json` (`mcpServers`), Plugin bundle (`plugin.json`), or rules file (`CLAUDE.md` / `.cursorrules`) via `reforge connector import <path>`, `/import <path>`, or dropping into `connectors/inbox/`, automatically deduplicating identical competencies and MCP endpoints.
+- **Structured 6-Stage Hybrid RE Pipeline (`reforge pipeline`)**:
+  - `1. Ingest & Sandbox` -> `2. Extract & Inventory` (native binary triage / Playwright web capture) -> `3. Enrich` (**Context7** live docs + **`atrisorb/driftwatch`** version drift audit) -> `4. Spec Synthesis` (`[SEEN]`/`[INFERRED]`/`[UNKNOWN]`) -> `5. Clean-Room Build` -> `6. Verify & ArtCraft AutoCraft Handoff` (`06-autocraft-handoff.json`).
+  - Fully persisted under `.reforge/pipelines/<run-id>/` and resumable at any stage.
+- **Native Web & Playwright RE Suite (`reforge web`)**:
+  - Pure-Rust static HTTP recon (`web_static_recon`), native headless **Playwright** DOM + XHR/Fetch/GraphQL/WebSocket + desktop/mobile screenshot capture (`web_playwright_capture`), pure-Rust HAR API distiller (`re_parse_har`), and path-safe SourceMap unpacker (`re_unpack_sourcemap`).
+- **ArtCraft Suite Complementary Synergy** *(zero duplication with `craft-anything`)*:
+  - **TokenCraft**: built-in `tokencraft` provider preset + `/v1/catalog/models` discovery.
+  - **AutoCraft**: single-gate mechanical verification + `reforge.autocraft.handoff.v1` JSON handoff.
+  - **Craft Extensions**: deterministic conversion of `craft-extension.toml` packages under hostile-input bounds + WCAG 2.1 contrast ratio validator for themes.
+  - **Specialized Formats**: native routing for CAD (`DWG`/`DXF` -> `acadrust`), InDesign (`INDD` -> `indd-utils`), PSD/PDF.
+- **Supercharged `atrisorb/driftwatch` + `Context7` Harmony (`reforge drift`, `reforge docs`)**:
+  - Auto-discovers local `atrisorb/driftwatch` MCP server (`get_digest`, `assess_update`, `add_platform`) AND provides a pure-Rust multi-registry auditor (npm, crates.io, PyPI, GitHub) that extracts exact dependency versions directly from compiled binaries or extracted bundles.
+  - Native JSON-RPC/SSE Context7 client with local sandbox disk cache tuned for RE comprehension and clean-room rebuilds.
 - **Universal In-CLI Visual Configuration & Accessibility**:
   - Edit providers, endpoints, masked API keys, models, themes, accessibility modes, safety profiles, and RE settings directly inside the TUI (`F3` / `Ctrl+O`) and persist to **User Scope** (`[u]`) or **Project Scope** (`[p]`).
   - 8 curated themes including **WCAG AAA High-Contrast Dark/Light**, **Okabe-Ito Colorblind Safe**, and **Monochrome / `NO_COLOR`** plus `--ascii`, reduced motion, and full keyboard-only navigation.

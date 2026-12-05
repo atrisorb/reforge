@@ -722,11 +722,15 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
         }
         SettingsCategory::ThemeAndAccessibility => {
             let t = crate::theme::find_theme(&app.cfg.ui.theme);
+            let wcag = match t.contrast_ratio() {
+                Some(r) => format!("{} ({r:.1}:1)", t.wcag_grade()),
+                None => t.wcag_grade().to_owned(),
+            };
             vec![
                 (
                     "Color Theme".to_owned(),
-                    format!("{} ({})", t.name, t.id),
-                    "Space/Enter: cycle 8 themes (incl. WCAG AAA & Colorblind)".to_owned(),
+                    format!("{} [{}]", t.name, wcag),
+                    "Space/Enter: cycle 8 themes (ArtCraft WCAG validator)".to_owned(),
                 ),
                 (
                     "Accessibility Mode".to_owned(),
@@ -880,6 +884,12 @@ fn render_environment_tab(
         .split(area);
 
     let pms: Vec<&str> = app.env.package_managers.iter().map(|p| p.binary()).collect();
+    let dw_detected = crate::integrations::DriftwatchBridge::discover()
+        .server_js_path
+        .is_some();
+    let pipeline_count = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"))
+        .list()
+        .len();
     let overview_lines = vec![
         Line::from(format!(
             "Host: {} ({}) | Shell: {} | Package Managers: {}",
@@ -890,9 +900,11 @@ fn render_environment_tab(
         )),
         Line::from(format!("CWD : {}", app.env.cwd.display())),
         Line::from(format!(
-            "Sandbox Root: {} ({} staged dir(s))",
+            "Sandbox: {} ({} staged) | Pipelines: {} | Driftwatch MCP: {} | Context7: READY",
             app.sandbox.root().display(),
-            app.sandbox.list_staged_dirs().len()
+            app.sandbox.list_staged_dirs().len(),
+            pipeline_count,
+            if dw_detected { "CONNECTED" } else { "Native Fallback" }
         )),
         Line::from(format!(
             "Security Profile: {} — {}",

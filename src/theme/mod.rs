@@ -88,6 +88,50 @@ impl ThemePalette {
             .fg(self.selection_fg)
             .add_modifier(Modifier::BOLD)
     }
+
+    /// Compute WCAG 2.1 contrast ratio between `fg` and `surface` (inspired by
+    /// ArtCraft `craft-ext-core` theme validation). Returns `None` for terminal-default colors.
+    #[must_use]
+    pub fn contrast_ratio(self) -> Option<f64> {
+        let fg_rgb = color_to_rgb(self.fg)?;
+        let bg_rgb = color_to_rgb(self.surface).or_else(|| color_to_rgb(self.bg))?;
+        let l1 = relative_luminance(fg_rgb);
+        let l2 = relative_luminance(bg_rgb);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        Some((hi + 0.05) / (lo + 0.05))
+    }
+
+    /// Human-readable WCAG 2.1 grade (`AAA`, `AA`, or `Term-Default`).
+    #[must_use]
+    pub fn wcag_grade(self) -> &'static str {
+        match self.contrast_ratio() {
+            Some(r) if r >= 7.0 => "WCAG AAA",
+            Some(r) if r >= 4.5 => "WCAG AA",
+            Some(_) => "Low Contrast",
+            None => "Terminal Native",
+        }
+    }
+}
+
+fn color_to_rgb(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Black => Some((0, 0, 0)),
+        Color::White => Some((255, 255, 255)),
+        _ => None,
+    }
+}
+
+fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    let lin = |ch: u8| {
+        let v = f64::from(ch) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
 /// Glyph set supporting both rich Unicode terminals and pure ASCII / screen readers.

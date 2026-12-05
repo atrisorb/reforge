@@ -170,3 +170,48 @@ fn deterministic_compaction_preserves_seen_evidence() {
     assert_eq!(session.messages.len(), 5); // 1 summary + 4 recent
     assert!(session.messages[0].content.contains("[SEEN] symbol_0"));
 }
+
+#[test]
+fn artcraft_extension_conversion_formats_and_wcag_validator() -> reforge::error::Result<()> {
+    let dir = tempdir()?;
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("u"),
+        project_dir: dir.path().join("p"),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+    let mut reg = ConnectorRegistry::load(&cfg_mgr, false, DedupStrategy::MergeOrSkip);
+
+    // 1. ArtCraft craft-extension.toml deterministic import
+    let ext_dir = dir.path().join("my-craft-ext");
+    std::fs::create_dir_all(&ext_dir)?;
+    std::fs::write(
+        ext_dir.join("craft-extension.toml"),
+        "id = \"svg-inspector\"\nname = \"SVG Craft Inspector\"\nversion = \"0.2.0\"\nkind = \"plugin\"\ndescription = \"Inspects vector paths\"\npermissions = [\"read-workspace\"]\n",
+    )?;
+    let rep = reg.import_path(&ext_dir, ConfigScope::User, DedupStrategy::MergeOrSkip)?;
+    assert_eq!(rep.connectors_to_save.len(), 1);
+    assert!(reg.get("svg-inspector").is_some());
+
+    // 2. ArtCraft specialized format triage (DWG + INDD)
+    let dwg = dir.path().join("blueprint.dwg");
+    std::fs::write(&dwg, b"AC1032\x00\x00\x00\x00dwg_header_bytes")?;
+    let dwg_rep = triage_file(&dwg, 20)?;
+    assert!(dwg_rep.detected_format.contains("CAD Drawing"));
+    assert!(dwg_rep.recommended_next_steps.iter().any(|s| s.contains("acadrust")));
+
+    let indd = dir.path().join("layout.indd");
+    std::fs::write(
+        &indd,
+        [0x06, 0x06, 0xed, 0xf5, 0xd8, 0x1d, 0x46, 0xe5, 0xbd, 0x31, 0xef, 0xe7, 0xfe, 0x74, 0xb7, 0x1d],
+    )?;
+    let indd_rep = triage_file(&indd, 20)?;
+    assert!(indd_rep.detected_format.contains("InDesign"));
+    assert!(indd_rep.recommended_next_steps.iter().any(|s| s.contains("indd-utils")));
+
+    // 3. ArtCraft-inspired WCAG 2.1 contrast validator
+    let hc = reforge::theme::find_theme("high-contrast-dark");
+    assert_eq!(hc.wcag_grade(), "WCAG AAA");
+    assert!(hc.contrast_ratio().expect("ratio") >= 20.0);
+    Ok(())
+}

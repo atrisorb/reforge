@@ -3,8 +3,10 @@
 use crate::agent::security::{ActionRisk, classify_shell_command};
 use crate::connectors::{ConnectorRegistry, mcp};
 use crate::error::{ReforgeError, Result};
+use crate::integrations::{Context7Client, DriftwatchBridge};
 use crate::llm::ToolDefinition;
 use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
+use crate::web::{parse_har_summary, playwright_capture, unpack_sourcemap, web_static_recon};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -66,10 +68,14 @@ pub fn classify_tool_call(
     registry: &ConnectorRegistry,
 ) -> (ActionRisk, String) {
     match tool_name {
-        "re_triage" | "re_strings" | "re_hexdump" | "read_slice" | "search_files" | "list_dir" => {
-            (ActionRisk::ReadOnly, tool_name.to_owned())
+        "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har" | "read_slice"
+        | "search_files" | "list_dir" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        "re_sandbox_copy" | "re_unpack_sourcemap" => {
+            (ActionRisk::SandboxWrite, tool_name.to_owned())
         }
-        "re_sandbox_copy" => (ActionRisk::SandboxWrite, "re_sandbox_copy".to_owned()),
+        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit" => {
+            (ActionRisk::Network, tool_name.to_owned())
+        }
         "write_file" => {
             let path = args["path"].as_str().unwrap_or("");
             let sandbox_str = ctx.sandbox.root().to_string_lossy();
@@ -124,6 +130,12 @@ pub async fn execute_tool(
         "re_strings" => tool_re_strings(args, ctx)?,
         "re_hexdump" => tool_re_hexdump(args, ctx)?,
         "re_sandbox_copy" => tool_re_sandbox_copy(args, ctx)?,
+        "re_parse_har" => tool_re_parse_har(args, ctx)?,
+        "re_unpack_sourcemap" => tool_re_unpack_sourcemap(args, ctx)?,
+        "web_static_recon" => tool_web_static_recon(args).await?,
+        "web_playwright_capture" => tool_web_playwright_capture(args, ctx).await?,
+        "context7_lookup" => tool_context7_lookup(args, ctx).await?,
+        "drift_target_audit" => tool_drift_target_audit(args, ctx).await?,
         "read_slice" => tool_read_slice(args, ctx)?,
         "search_files" => tool_search_files(args, ctx)?,
         "list_dir" => tool_list_dir(args, ctx)?,
@@ -260,6 +272,77 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["command"]
             }),
         },
+        ToolDefinition {
+            name: "web_static_recon".to_owned(),
+            description: "Fast zero-browser HTTP web RE recon: headers, framework stack (Next/Nuxt/Vite/React), scripts, hydration JSON markers, and API/GraphQL hints.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "web_playwright_capture".to_owned(),
+            description: "Run native headless Playwright capture in isolated sandbox: rendered DOM, XHR/Fetch/GraphQL/WebSocket network log, JS bundles, storage keys (redacted), and desktop/mobile screenshots.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL" },
+                    "screenshots": { "type": "boolean", "description": "Capture desktop 1440px and mobile 390px screenshots (default true)" },
+                    "wait_ms": { "type": "integer", "description": "Post-load settle delay in ms (default 1500)" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "re_parse_har".to_owned(),
+            description: "Pure-Rust HAR distiller: turns huge .har captures into a compact deduplicated API endpoint inventory (0 token waste).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .har file" },
+                    "max_endpoints": { "type": "integer", "description": "Max unique endpoints (default 80)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "re_unpack_sourcemap".to_owned(),
+            description: "Pure-Rust path-safe JavaScript SourceMap (.js.map) unpacker extracting original sourcesContent into the RE sandbox.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .js.map file" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "context7_lookup".to_owned(),
+            description: "Version-aware Context7 live documentation lookup (with local disk cache) for any library/framework/crate discovered during RE or clean-room rebuild.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "library": { "type": "string", "description": "Library/framework name (optionally version-tagged, e.g. 'tokio', 'electron', 'next.js 15')" },
+                    "concept": { "type": "string", "description": "Single focused concept or API question" }
+                },
+                "required": ["library", "concept"]
+            }),
+        },
+        ToolDefinition {
+            name: "drift_target_audit".to_owned(),
+            description: "Reforge x atrisorb/driftwatch target auditor: extracts dependencies from a workspace OR compiled binary and builds a severity-ranked upstream Version Drift Matrix (npm, crates.io, PyPI, GitHub).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target directory, manifest, or compiled binary" },
+                    "max_deps": { "type": "integer", "description": "Maximum dependencies to audit (default 15)" }
+                },
+                "required": ["path"]
+            }),
+        },
     ]
 }
 
@@ -322,6 +405,65 @@ fn tool_re_sandbox_copy(args: &Value, ctx: &ToolContext) -> Result<String> {
         staged.copy_path.display(),
         staged.short_hash
     ))
+}
+
+fn tool_re_parse_har(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_parse_har")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let max_endpoints = args["max_endpoints"].as_u64().unwrap_or(80) as usize;
+    parse_har_summary(&path, max_endpoints)
+}
+
+fn tool_re_unpack_sourcemap(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_unpack_sourcemap")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sourcemap");
+    let out_dir = ctx.sandbox.root().join("sourcemaps").join(stem);
+    unpack_sourcemap(&path, &out_dir)
+}
+
+async fn tool_web_static_recon(args: &Value) -> Result<String> {
+    let url = required_str(args, "url", "web_static_recon")?;
+    let report = web_static_recon(url).await?;
+    Ok(report.to_markdown())
+}
+
+async fn tool_web_playwright_capture(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let url = required_str(args, "url", "web_playwright_capture")?;
+    let screenshots = args["screenshots"].as_bool().unwrap_or(true);
+    let wait_ms = args["wait_ms"].as_u64().unwrap_or(1500);
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let out_dir = ctx.sandbox.root().join("playwright").join(ts.to_string());
+    let report = playwright_capture(url, &out_dir, screenshots, wait_ms).await?;
+    Ok(report.to_markdown())
+}
+
+async fn tool_context7_lookup(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let library = required_str(args, "library", "context7_lookup")?;
+    let concept = required_str(args, "concept", "context7_lookup")?;
+    let c7 = Context7Client::new(None, ctx.sandbox.root());
+    let res = c7
+        .resolve_and_query_re(library, concept, ctx.max_output_bytes.min(10_000))
+        .await?;
+    Ok(format!(
+        "### Context7 Docs (`{}`{})\nQuery: `{}`\n\n{}",
+        res.library_id,
+        if res.from_cache { " — cached" } else { "" },
+        res.query,
+        res.content
+    ))
+}
+
+async fn tool_drift_target_audit(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "drift_target_audit")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let max_deps = args["max_deps"].as_u64().unwrap_or(15) as usize;
+    let dw = DriftwatchBridge::discover();
+    let report = dw.audit_target(&path, max_deps).await?;
+    Ok(report.to_markdown())
 }
 
 fn tool_read_slice(args: &Value, ctx: &ToolContext) -> Result<String> {

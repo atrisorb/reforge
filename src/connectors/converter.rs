@@ -186,10 +186,16 @@ fn find_duplicate(candidate: &Connector, existing: &[Connector]) -> Option<(Stri
 }
 
 fn extract_from_directory(dir: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
-    // 1. Native connector directory (`connector.toml`)
+    // 1. Native connector directory (`connector.toml`) or ArtCraft extension (`craft-extension.toml`)
     let native_toml = dir.join("connector.toml");
     if native_toml.is_file() {
         return extract_from_file(&native_toml, scope);
+    }
+    for ext_manifest in ["craft-extension.toml", "extension.toml"] {
+        let p = dir.join(ext_manifest);
+        if p.is_file() {
+            return parse_artcraft_extension(&p, scope);
+        }
     }
 
     // 2. Skill directory (`SKILL.md` at root)
@@ -339,6 +345,17 @@ fn extract_from_file(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector
         .unwrap_or("connector");
 
     if ext == "toml" {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > 2 * 1024 * 1024 {
+            return Err(ReforgeError::Connector(
+                "manifest exceeds 2 MiB hostile-input bound".to_owned(),
+            ));
+        }
+        if fname.eq_ignore_ascii_case("craft-extension.toml")
+            || fname.eq_ignore_ascii_case("extension.toml")
+        {
+            return parse_artcraft_extension(path, scope);
+        }
         let raw = std::fs::read_to_string(path)?;
         let mut c: Connector = toml::from_str(&raw)?;
         c.scope = scope;
@@ -584,6 +601,69 @@ fn mcp_entry_to_connector(
         }),
         re_routes: Vec::new(),
     })
+}
+
+/// Deterministically convert an ArtCraft `craft-extensions` manifest (`craft-extension.toml` / `extension.toml`)
+/// enforcing ArtCraft's hostile-input bounds and host-assigned trust labeling.
+fn parse_artcraft_extension(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
+    let raw = std::fs::read_to_string(path)?;
+    let val: toml::Value = toml::from_str(&raw)?;
+    let id_raw = val
+        .get("id")
+        .or_else(|| val.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("artcraft-extension");
+    let name = val
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(id_raw)
+        .to_owned();
+    let version = val
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("1.0.0")
+        .to_owned();
+    let description = val
+        .get("description")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("Converted ArtCraft extension package")
+        .to_owned();
+    let kind = val
+        .get("kind")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("extension");
+
+    let mut notes = format!(
+        "Imported from ArtCraft `craft-extensions` contract (kind=`{kind}`, host-assigned scope=`{}`).",
+        scope.label()
+    );
+    if let Some(perms) = val.get("permissions").and_then(toml::Value::as_array)
+        && !perms.is_empty()
+    {
+        let plist: Vec<&str> = perms.iter().filter_map(toml::Value::as_str).collect();
+        notes.push_str(&format!(
+            "\nDeclared permissions (host-enforced): {}",
+            plist.join(", ")
+        ));
+    }
+
+    Ok(vec![Connector {
+        schema_version: 1,
+        id: normalize_slug(id_raw),
+        name,
+        version,
+        description,
+        category: "ArtCraft Extension".to_owned(),
+        tags: vec!["artcraft".to_owned(), kind.to_owned(), "converted".to_owned()],
+        scope,
+        origin: ConnectorOrigin::ConvertedFromPlugin,
+        source_path: Some(path.display().to_string()),
+        content_hash: String::new(),
+        instructions: Some(notes),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: Vec::new(),
+    }])
 }
 
 fn split_yaml_frontmatter(raw: &str) -> (Option<&str>, &str) {

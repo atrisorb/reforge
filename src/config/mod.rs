@@ -997,6 +997,27 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             context_window: 64_000,
         },
         ProviderConfig {
+            id: "tokencraft".to_owned(),
+            name: "ArtCraft TokenCraft Gateway".to_owned(),
+            protocol: ProviderProtocol::OpenAiChat,
+            base_url: "http://127.0.0.1:4000/v1".to_owned(),
+            api_key_env: "TOKENCRAFT_API_KEY".to_owned(),
+            api_key: None,
+            default_model: "anthropic/claude-sonnet-4-5".to_owned(),
+            models: vec![
+                "anthropic/claude-sonnet-4-5".to_owned(),
+                "openai/gpt-4.1".to_owned(),
+                "google/gemini-2.5-pro".to_owned(),
+            ],
+            extra_headers: BTreeMap::new(),
+            timeout_secs: 120,
+            max_retries: 3,
+            supports_tools: true,
+            supports_streaming: true,
+            supports_prompt_caching: true,
+            context_window: 200_000,
+        },
+        ProviderConfig {
             id: "custom-openai".to_owned(),
             name: "Custom OpenAI Compatible".to_owned(),
             protocol: ProviderProtocol::OpenAiChat,
@@ -1133,7 +1154,12 @@ fn default_max_preview_items() -> usize {
     120
 }
 fn default_enabled_connectors() -> BTreeSet<String> {
-    BTreeSet::from(["leanrea-core".to_owned(), "native-binary-re".to_owned()])
+    BTreeSet::from([
+        "leanrea-core".to_owned(),
+        "native-binary-re".to_owned(),
+        "context7-docs".to_owned(),
+        "driftwatch-re".to_owned(),
+    ])
 }
 
 #[cfg(test)]
