@@ -1,0 +1,172 @@
+//! End-to-end integration tests for `reforge` subsystems.
+
+use reforge::agent::compact_session_deterministic;
+use reforge::awareness::build_system_prompt;
+use reforge::config::{AppConfig, ConfigManager, ConfigScope, DedupStrategy, SecurityProfile};
+use reforge::connectors::{ConnectorOrigin, ConnectorRegistry, ConversionAction};
+use reforge::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
+use reforge::session::{ChatMessage, Session};
+use std::collections::BTreeSet;
+use tempfile::tempdir;
+
+#[test]
+fn end_to_end_connector_conversion_dedup_and_inbox() -> reforge::error::Result<()> {
+    let dir = tempdir()?;
+    let user_dir = dir.path().join("user");
+    let project_dir = dir.path().join("project").join(".reforge");
+    let cfg_mgr = ConfigManager {
+        user_dir: user_dir.clone(),
+        project_dir: project_dir.clone(),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+
+    // Drop a foreign plugin directory into User inbox so startup auto-converts it.
+    let inbox_plugin = user_dir.join("connectors").join("inbox").join("my-re-plugin");
+    std::fs::create_dir_all(inbox_plugin.join("rules"))?;
+    std::fs::write(
+        inbox_plugin.join("plugin.json"),
+        r#"{ "name": "Firmware Helper", "version": "2.1.0", "description": "Extra firmware heuristics" }"#,
+    )?;
+    std::fs::write(
+        inbox_plugin.join("rules").join("squashfs.md"),
+        "Always check SquashFS magic hsqs/sqsh before unpacking.",
+    )?;
+
+    let mut reg = ConnectorRegistry::load(&cfg_mgr, true, DedupStrategy::MergeOrSkip);
+    assert!(
+        reg.get("firmware-helper").is_some(),
+        "inbox plugin should be auto-converted into canonical connector"
+    );
+    assert_eq!(
+        reg.get("firmware-helper").expect("present").origin,
+        ConnectorOrigin::ConvertedFromPlugin
+    );
+
+    // Import an MCP JSON config into Project Scope.
+    let mcp_path = dir.path().join("mcp_config.json");
+    std::fs::write(
+        &mcp_path,
+        r#"{
+            "mcpServers": {
+                "ghidra_bridge": { "command": "node", "args": ["ghidra-mcp.js"] }
+            }
+        }"#,
+    )?;
+    let r1 = reg.import_path(&mcp_path, ConfigScope::Project, DedupStrategy::MergeOrSkip)?;
+    assert_eq!(r1.connectors_to_save.len(), 1);
+    assert!(reg.get("ghidra-bridge").is_some());
+
+    // Importing another alias pointing to the exact same stdio endpoint must deduplicate!
+    let dup_mcp = dir.path().join("duplicate.json");
+    std::fs::write(
+        &dup_mcp,
+        r#"{
+            "mcpServers": {
+                "ghidra_alias": { "command": "node", "args": ["ghidra-mcp.js"] }
+            }
+        }"#,
+    )?;
+    let r2 = reg.import_path(&dup_mcp, ConfigScope::Project, DedupStrategy::MergeOrSkip)?;
+    assert!(r2.connectors_to_save.is_empty());
+    assert!(matches!(r2.actions[0], ConversionAction::Deduplicated { .. }));
+    Ok(())
+}
+
+#[test]
+fn mid_session_connector_toggle_and_awareness_manifest() -> reforge::error::Result<()> {
+    let dir = tempdir()?;
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("u"),
+        project_dir: dir.path().join("p"),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+    let cfg = AppConfig::default();
+    let env = EnvironmentProbe::scan(dir.path().to_path_buf());
+    let sandbox = SandboxManager::new(Some(&dir.path().join("sandbox")));
+    let reg = ConnectorRegistry::load(&cfg_mgr, false, DedupStrategy::MergeOrSkip);
+
+    let mut session = Session::new(
+        "openai",
+        "gpt-4.1",
+        SecurityProfile::ReadOnly,
+        BTreeSet::from(["leanrea-core".to_owned()]),
+    );
+
+    let prompt_before = build_system_prompt(&cfg, &env, &sandbox, &reg, &session);
+    assert!(prompt_before.contains("READ-ONLY"));
+    assert!(prompt_before.contains("LeanREA Core Methodology"));
+    assert!(!prompt_before.contains("Electron & Web Bundle RE"));
+
+    // Toggle Electron connector ON mid-session and switch profile to Assisted.
+    assert!(session.toggle_connector("electron-web-re"));
+    session.security_profile = SecurityProfile::Assisted;
+
+    let prompt_after = build_system_prompt(&cfg, &env, &sandbox, &reg, &session);
+    assert!(prompt_after.contains("ASSISTED"));
+    assert!(prompt_after.contains("Electron & Web Bundle RE"));
+    assert!(prompt_after.len() > prompt_before.len());
+
+    // Toggle it back OFF — prompt immediately drops its token overhead.
+    assert!(!session.toggle_connector("electron-web-re"));
+    let prompt_off = build_system_prompt(&cfg, &env, &sandbox, &reg, &session);
+    assert!(!prompt_off.contains("Electron & Web Bundle RE"));
+    Ok(())
+}
+
+#[test]
+fn native_triage_detects_flutter_snapshot_and_utf16_strings() -> reforge::error::Result<()> {
+    let dir = tempdir()?;
+    let blob = dir.path().join("libapp.so");
+    let mut data = vec![0u8; 32];
+    data.extend_from_slice(&[0xf5, 0xf5, 0xdc, 0xdc]);
+    data.extend_from_slice(&[0u8; 16]); // +4..+20 padding
+    data.extend_from_slice(b"0123456789abcdef0123456789abcdef"); // 32 hex snapshot hash at +20
+    // Add a UTF-16LE string "ReforgeWin"
+    for ch in "ReforgeWin".bytes() {
+        data.push(ch);
+        data.push(0);
+    }
+    std::fs::write(&blob, &data)?;
+
+    let report = triage_file(&blob, 50)?;
+    assert!(
+        report
+            .markers
+            .iter()
+            .any(|m| m.contains("0123456789abcdef0123456789abcdef")),
+        "expected Flutter snapshot hash in markers: {:?}",
+        report.markers
+    );
+
+    let utf16_hits = extract_strings(&blob, 6, Some("ReforgeWin"), 20, true)?;
+    assert_eq!(utf16_hits.len(), 1);
+    assert_eq!(utf16_hits[0].encoding, "utf16le");
+
+    let hex = hexdump_slice(&blob, 32, 16)?;
+    assert!(hex.contains("f5 f5 dc dc"));
+    Ok(())
+}
+
+#[test]
+fn deterministic_compaction_preserves_seen_evidence() {
+    let mut session = Session::new(
+        "anthropic",
+        "claude-sonnet-4-5",
+        SecurityProfile::Assisted,
+        BTreeSet::new(),
+    );
+    for i in 0..8 {
+        session.push_message(ChatMessage::user(format!("Step {i}: inspect binary")));
+        session.push_message(ChatMessage::assistant(
+            format!("Finding [SEEN] symbol_{i} at 0x{i:04x}"),
+            None,
+            Vec::new(),
+        ));
+    }
+    let summary = compact_session_deterministic(&mut session, 4);
+    assert!(summary.contains("Compacted"));
+    assert_eq!(session.messages.len(), 5); // 1 summary + 4 recent
+    assert!(session.messages[0].content.contains("[SEEN] symbol_0"));
+}

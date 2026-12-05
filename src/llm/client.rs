@@ -1,0 +1,1366 @@
+//! Streaming multi-protocol HTTP client with retries, cancellation,
+//! prompt caching, tool-call normalization, and live model discovery.
+
+use crate::config::{ProviderConfig, ProviderProtocol};
+use crate::error::{ReforgeError, Result};
+use crate::llm::types::{LlmRequest, LlmResponse, StreamEvent, ToolDefinition};
+use crate::session::{ChatMessage, MessageRole, TokenUsage, ToolCall};
+use futures::StreamExt;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+/// Universal async LLM client.
+#[derive(Debug, Clone)]
+pub struct LlmClient {
+    http: reqwest::Client,
+}
+
+impl Default for LlmClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LlmClient {
+    /// Construct a new pooled HTTP client.
+    #[must_use]
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("reforge/", env!("CARGO_PKG_VERSION")))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
+    }
+
+    /// Execute a streaming completion turn against `provider`, emitting incremental
+    /// chunks to `tx` (if provided) and returning the assembled `LlmResponse`.
+    ///
+    /// # Errors
+    /// Returns `ReforgeError::Llm` on HTTP/auth/parse errors or `ReforgeError::Cancelled`.
+    pub async fn complete(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<UnboundedSender<StreamEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse> {
+        let max_attempts = provider.max_retries.saturating_add(1).max(1);
+        let mut last_err: Option<ReforgeError> = None;
+
+        for attempt in 0..max_attempts {
+            if cancel.is_cancelled() {
+                return Err(ReforgeError::Cancelled);
+            }
+            let result = match provider.protocol {
+                ProviderProtocol::OpenAiChat => {
+                    self.call_openai_chat(provider, req, tx.as_ref(), &cancel)
+                        .await
+                }
+                ProviderProtocol::OpenAiResponses => {
+                    self.call_openai_responses(provider, req, tx.as_ref(), &cancel)
+                        .await
+                }
+                ProviderProtocol::Anthropic => {
+                    self.call_anthropic(provider, req, tx.as_ref(), &cancel)
+                        .await
+                }
+                ProviderProtocol::GoogleGemini => {
+                    self.call_gemini(provider, req, tx.as_ref(), &cancel).await
+                }
+                ProviderProtocol::Ollama => {
+                    self.call_ollama(provider, req, tx.as_ref(), &cancel).await
+                }
+            };
+
+            match result {
+                Ok(resp) => return Ok(resp),
+                Err(ReforgeError::Cancelled) => return Err(ReforgeError::Cancelled),
+                Err(err) => {
+                    let retryable = is_retryable_error(&err);
+                    last_err = Some(err);
+                    if !retryable || attempt + 1 >= max_attempts {
+                        break;
+                    }
+                    let backoff_ms = 500u64.saturating_mul(1u64 << attempt.min(4));
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| ReforgeError::Llm {
+            provider: provider.id.clone(),
+            message: "request failed with unknown error".to_owned(),
+        }))
+    }
+
+    /// Discover available models from a provider endpoint (best-effort).
+    ///
+    /// # Errors
+    /// Returns `ReforgeError::Llm` if the endpoint is unreachable or returns an error.
+    pub async fn list_models(&self, provider: &ProviderConfig) -> Result<Vec<String>> {
+        let base = provider.base_url.trim_end_matches('/');
+        let timeout = Duration::from_secs(provider.timeout_secs.min(20));
+
+        match provider.protocol {
+            ProviderProtocol::OpenAiChat | ProviderProtocol::OpenAiResponses => {
+                let mut headers = build_extra_headers(provider)?;
+                if let Some(key) = provider.resolve_api_key() {
+                    headers.insert(
+                        AUTHORIZATION,
+                        HeaderValue::from_str(&format!("Bearer {key}")).map_err(|e| {
+                            ReforgeError::Llm {
+                                provider: provider.id.clone(),
+                                message: format!("invalid auth header: {e}"),
+                            }
+                        })?,
+                    );
+                }
+                let url = format!("{base}/models");
+                let resp = self
+                    .http
+                    .get(&url)
+                    .headers(headers)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let status = resp.status();
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| llm_err(provider, format!("status {status}: {e}")))?;
+                if !status.is_success() {
+                    return Err(llm_err(provider, format!("HTTP {status}: {body}")));
+                }
+                let models = body["data"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m["id"].as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(models)
+            }
+            ProviderProtocol::Ollama => {
+                let url = format!("{base}/api/tags");
+                let resp = self
+                    .http
+                    .get(&url)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let models = body["models"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m["name"].as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(models)
+            }
+            ProviderProtocol::Anthropic => {
+                let mut headers = build_extra_headers(provider)?;
+                if let Some(key) = provider.resolve_api_key() {
+                    headers.insert(
+                        HeaderName::from_static("x-api-key"),
+                        HeaderValue::from_str(&key)
+                            .map_err(|e| llm_err(provider, e.to_string()))?,
+                    );
+                }
+                headers.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static("2023-06-01"),
+                );
+                let url = if base.ends_with("/v1") {
+                    format!("{base}/models")
+                } else {
+                    format!("{base}/v1/models")
+                };
+                let resp = self
+                    .http
+                    .get(&url)
+                    .headers(headers)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Ok(provider.models.clone());
+                }
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let models = body["data"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| m["id"].as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| provider.models.clone());
+                Ok(models)
+            }
+            ProviderProtocol::GoogleGemini => {
+                let Some(key) = provider.resolve_api_key() else {
+                    return Err(llm_err(
+                        provider,
+                        format!("missing API key ({})", provider.api_key_env),
+                    ));
+                };
+                let url = format!("{base}/models?key={key}");
+                let resp = self
+                    .http
+                    .get(&url)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| llm_err(provider, e.to_string()))?;
+                let models = body["models"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                m["name"]
+                                    .as_str()
+                                    .map(|s| s.trim_start_matches("models/").to_owned())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(models)
+            }
+        }
+    }
+
+    /// Quick connectivity & authentication check against a provider.
+    ///
+    /// # Errors
+    /// Returns `ReforgeError::Llm` if authentication or connection fails.
+    pub async fn test_connection(&self, provider: &ProviderConfig) -> Result<String> {
+        let models = self.list_models(provider).await?;
+        Ok(format!(
+            "Connected to {} ({} models discovered)",
+            provider.name,
+            models.len()
+        ))
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. OpenAI Chat Completions (universal compatible standard)
+    // -------------------------------------------------------------------------
+    async fn call_openai_chat(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<&UnboundedSender<StreamEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let base = provider.base_url.trim_end_matches('/');
+        let url = format!("{base}/chat/completions");
+        let mut headers = build_extra_headers(provider)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        if let Some(key) = provider.resolve_api_key() {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|e| llm_err(provider, e.to_string()))?,
+            );
+        } else if !is_local_url(base) {
+            return Err(llm_err(
+                provider,
+                format!(
+                    "missing API key: set environment variable {} or configure key in Settings (F3)",
+                    provider.api_key_env
+                ),
+            ));
+        }
+
+        let mut msgs = Vec::with_capacity(req.messages.len() + 1);
+        if !req.system_prompt.is_empty() {
+            msgs.push(json!({
+                "role": "system",
+                "content": req.system_prompt,
+            }));
+        }
+        for m in &req.messages {
+            msgs.push(openai_chat_message(m));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": msgs,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+            "stream": provider.supports_streaming,
+        });
+
+        if provider.supports_streaming {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+
+        if provider.supports_tools && !req.tools.is_empty() {
+            body["tools"] = Value::Array(req.tools.iter().map(openai_tool_schema).collect());
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(provider.timeout_secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| llm_err(provider, e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(llm_err(provider, format!("HTTP {status}: {err_text}")));
+        }
+
+        if !provider.supports_streaming {
+            let data: Value = resp
+                .json()
+                .await
+                .map_err(|e| llm_err(provider, e.to_string()))?;
+            return parse_openai_non_streaming(&data, tx);
+        }
+
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut usage = TokenUsage {
+            turns: 1,
+            ..TokenUsage::default()
+        };
+        let mut finish_reason = None;
+        let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+
+        loop {
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_owned();
+                line_buf.drain(..=pos);
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = payload.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(payload) else {
+                    continue;
+                };
+
+                if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
+                    usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(usage.input_tokens);
+                    usage.output_tokens = u["completion_tokens"]
+                        .as_u64()
+                        .unwrap_or(usage.output_tokens);
+                    if let Some(cached) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                        usage.cache_read_tokens = cached;
+                    }
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                    }
+                }
+
+                if let Some(choice) = val["choices"].as_array().and_then(|c| c.first()) {
+                    if let Some(fr) = choice["finish_reason"].as_str() {
+                        finish_reason = Some(fr.to_owned());
+                    }
+                    let delta = &choice["delta"];
+                    if let Some(rc) = delta["reasoning_content"]
+                        .as_str()
+                        .or_else(|| delta["reasoning"].as_str())
+                        && !rc.is_empty()
+                    {
+                        thinking.push_str(rc);
+                        if let Some(sender) = tx {
+                            let _ = sender.send(StreamEvent::ThinkingDelta(rc.to_owned()));
+                        }
+                    }
+                    if let Some(txt) = delta["content"].as_str()
+                        && !txt.is_empty()
+                    {
+                        content.push_str(txt);
+                        if let Some(sender) = tx {
+                            let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                        }
+                    }
+                    if let Some(tcs) = delta["tool_calls"].as_array() {
+                        for tc in tcs {
+                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                            let entry = pending_calls
+                                .entry(idx)
+                                .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            if let Some(id) = tc["id"].as_str()
+                                && !id.is_empty()
+                            {
+                                entry.0 = id.to_owned();
+                            }
+                            if let Some(name) = tc["function"]["name"].as_str() {
+                                entry.1.push_str(name);
+                            }
+                            if let Some(args) = tc["function"]["arguments"].as_str() {
+                                entry.2.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let tool_calls = pending_calls
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, args_str))| {
+                let arguments = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                ToolCall {
+                    id: if id.is_empty() {
+                        format!("call_{idx}")
+                    } else {
+                        id
+                    },
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        Ok(LlmResponse {
+            content,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls,
+            usage,
+            finish_reason,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. OpenAI Responses API (/v1/responses)
+    // -------------------------------------------------------------------------
+    async fn call_openai_responses(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<&UnboundedSender<StreamEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let base = provider.base_url.trim_end_matches('/');
+        let url = format!("{base}/responses");
+        let mut headers = build_extra_headers(provider)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(key) = provider.resolve_api_key() {
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {key}"))
+                    .map_err(|e| llm_err(provider, e.to_string()))?,
+            );
+        } else if !is_local_url(base) {
+            return Err(llm_err(
+                provider,
+                format!("missing API key ({})", provider.api_key_env),
+            ));
+        }
+
+        let mut input = Vec::with_capacity(req.messages.len());
+        for m in &req.messages {
+            match m.role {
+                MessageRole::User => input.push(json!({ "role": "user", "content": m.content })),
+                MessageRole::Assistant => {
+                    if !m.content.is_empty() {
+                        input.push(json!({ "role": "assistant", "content": m.content }));
+                    }
+                    for tc in &m.tool_calls {
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments.to_string(),
+                        }));
+                    }
+                }
+                MessageRole::Tool => {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "output": m.content,
+                    }));
+                }
+                MessageRole::System => {
+                    input.push(json!({ "role": "developer", "content": m.content }));
+                }
+            }
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "instructions": req.system_prompt,
+            "input": input,
+            "max_output_tokens": req.max_tokens,
+            "stream": true,
+        });
+
+        if provider.supports_tools && !req.tools.is_empty() {
+            body["tools"] = Value::Array(
+                req.tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "type": "function",
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(provider.timeout_secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| llm_err(provider, e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(llm_err(provider, format!("HTTP {status}: {err_text}")));
+        }
+
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage = TokenUsage {
+            turns: 1,
+            ..TokenUsage::default()
+        };
+        let mut pending: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+
+        loop {
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_owned();
+                line_buf.drain(..=pos);
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
+                    continue;
+                };
+                match val["type"].as_str().unwrap_or("") {
+                    "response.output_text.delta" => {
+                        if let Some(delta) = val["delta"].as_str() {
+                            content.push_str(delta);
+                            if let Some(sender) = tx {
+                                let _ = sender.send(StreamEvent::TextDelta(delta.to_owned()));
+                            }
+                        }
+                    }
+                    "response.output_item.added" => {
+                        if val["item"]["type"].as_str() == Some("function_call") {
+                            let item_id = val["item"]["id"].as_str().unwrap_or("").to_owned();
+                            let call_id = val["item"]["call_id"]
+                                .as_str()
+                                .unwrap_or(&item_id)
+                                .to_owned();
+                            let name = val["item"]["name"].as_str().unwrap_or("").to_owned();
+                            pending.insert(item_id, (call_id, name, String::new()));
+                        }
+                    }
+                    "response.function_call_arguments.delta" => {
+                        if let Some(item_id) = val["item_id"].as_str()
+                            && let Some(delta) = val["delta"].as_str()
+                            && let Some(entry) = pending.get_mut(item_id)
+                        {
+                            entry.2.push_str(delta);
+                        }
+                    }
+                    "response.completed" => {
+                        let u = &val["response"]["usage"];
+                        usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                        usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                        usage.cache_read_tokens = u["input_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        if let Some(sender) = tx {
+                            let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (_, (call_id, name, args)) in pending {
+            if !name.is_empty() {
+                tool_calls.push(ToolCall {
+                    id: call_id,
+                    name,
+                    arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
+                });
+            }
+        }
+
+        Ok(LlmResponse {
+            content,
+            thinking: None,
+            tool_calls,
+            usage,
+            finish_reason: Some("completed".to_owned()),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Anthropic Messages API (Claude + Anthropic-compatible proxies)
+    // -------------------------------------------------------------------------
+    async fn call_anthropic(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<&UnboundedSender<StreamEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let base = provider.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
+
+        let mut headers = build_extra_headers(provider)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
+        if let Some(key) = provider.resolve_api_key() {
+            headers.insert(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(&key).map_err(|e| llm_err(provider, e.to_string()))?,
+            );
+        } else if !is_local_url(base) {
+            return Err(llm_err(
+                provider,
+                format!("missing API key ({})", provider.api_key_env),
+            ));
+        }
+
+        let mut system_blocks = Vec::new();
+        if !req.system_prompt.is_empty() {
+            let mut blk = json!({
+                "type": "text",
+                "text": req.system_prompt,
+            });
+            if req.enable_prompt_caching && provider.supports_prompt_caching {
+                blk["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            system_blocks.push(blk);
+        }
+
+        let messages = build_anthropic_messages(&req.messages);
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": req.max_tokens,
+            "temperature": req.temperature,
+            "system": system_blocks,
+            "messages": messages,
+            "stream": true,
+        });
+
+        if provider.supports_tools && !req.tools.is_empty() {
+            let mut tools_json: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+            if req.enable_prompt_caching
+                && provider.supports_prompt_caching
+                && let Some(last) = tools_json.last_mut()
+            {
+                last["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            body["tools"] = Value::Array(tools_json);
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(provider.timeout_secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| llm_err(provider, e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(llm_err(provider, format!("HTTP {status}: {err_text}")));
+        }
+
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut usage = TokenUsage {
+            turns: 1,
+            ..TokenUsage::default()
+        };
+        let mut finish_reason = None;
+        let mut blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+
+        loop {
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_owned();
+                line_buf.drain(..=pos);
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
+                    continue;
+                };
+                match val["type"].as_str().unwrap_or("") {
+                    "message_start" => {
+                        let u = &val["message"]["usage"];
+                        usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                        usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                        usage.cache_write_tokens =
+                            u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                    }
+                    "content_block_start" => {
+                        let idx = val["index"].as_u64().unwrap_or(0) as usize;
+                        if val["content_block"]["type"].as_str() == Some("tool_use") {
+                            let id = val["content_block"]["id"].as_str().unwrap_or("").to_owned();
+                            let name = val["content_block"]["name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned();
+                            blocks.insert(idx, (id, name, String::new()));
+                        }
+                    }
+                    "content_block_delta" => {
+                        let idx = val["index"].as_u64().unwrap_or(0) as usize;
+                        let delta = &val["delta"];
+                        match delta["type"].as_str().unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(txt) = delta["text"].as_str() {
+                                    content.push_str(txt);
+                                    if let Some(sender) = tx {
+                                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                                    }
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(th) = delta["thinking"].as_str() {
+                                    thinking.push_str(th);
+                                    if let Some(sender) = tx {
+                                        let _ =
+                                            sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
+                                    }
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(partial) = delta["partial_json"].as_str()
+                                    && let Some(entry) = blocks.get_mut(&idx)
+                                {
+                                    entry.2.push_str(partial);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(reason) = val["delta"]["stop_reason"].as_str() {
+                            finish_reason = Some(reason.to_owned());
+                        }
+                        if let Some(out) = val["usage"]["output_tokens"].as_u64() {
+                            usage.output_tokens = out;
+                        }
+                        if let Some(sender) = tx {
+                            let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let tool_calls = blocks
+            .into_values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, args)| ToolCall {
+                id,
+                name,
+                arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
+            })
+            .collect();
+
+        Ok(LlmResponse {
+            content,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls,
+            usage,
+            finish_reason,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Google Gemini Native API
+    // -------------------------------------------------------------------------
+    async fn call_gemini(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<&UnboundedSender<StreamEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let Some(key) = provider.resolve_api_key() else {
+            return Err(llm_err(
+                provider,
+                format!("missing API key ({})", provider.api_key_env),
+            ));
+        };
+        let base = provider.base_url.trim_end_matches('/');
+        let url = format!(
+            "{base}/models/{}:streamGenerateContent?alt=sse&key={key}",
+            req.model
+        );
+        let mut headers = build_extra_headers(provider)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let mut body = json!({
+            "contents": build_gemini_contents(&req.messages),
+            "generationConfig": {
+                "temperature": req.temperature,
+                "maxOutputTokens": req.max_tokens,
+            }
+        });
+        if !req.system_prompt.is_empty() {
+            body["systemInstruction"] = json!({
+                "parts": [{ "text": req.system_prompt }]
+            });
+        }
+        if provider.supports_tools && !req.tools.is_empty() {
+            body["tools"] = json!([{
+                "functionDeclarations": req.tools.iter().map(|t| json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })).collect::<Vec<_>>()
+            }]);
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(provider.timeout_secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| llm_err(provider, e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(llm_err(provider, format!("HTTP {status}: {err_text}")));
+        }
+
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage = TokenUsage {
+            turns: 1,
+            ..TokenUsage::default()
+        };
+        let mut finish_reason = None;
+        let mut call_counter = 0usize;
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+
+        loop {
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_owned();
+                line_buf.drain(..=pos);
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
+                    continue;
+                };
+                if let Some(u) = val.get("usageMetadata") {
+                    usage.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
+                    usage.output_tokens = u["candidatesTokenCount"]
+                        .as_u64()
+                        .unwrap_or(usage.output_tokens);
+                    usage.cache_read_tokens = u["cachedContentTokenCount"]
+                        .as_u64()
+                        .unwrap_or(usage.cache_read_tokens);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                    }
+                }
+                if let Some(cand) = val["candidates"].as_array().and_then(|c| c.first()) {
+                    if let Some(fr) = cand["finishReason"].as_str() {
+                        finish_reason = Some(fr.to_owned());
+                    }
+                    if let Some(parts) = cand["content"]["parts"].as_array() {
+                        for part in parts {
+                            if let Some(txt) = part["text"].as_str() {
+                                content.push_str(txt);
+                                if let Some(sender) = tx {
+                                    let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                                }
+                            }
+                            if let Some(fc) = part.get("functionCall")
+                                && let Some(name) = fc["name"].as_str()
+                            {
+                                call_counter += 1;
+                                tool_calls.push(ToolCall {
+                                    id: format!("gemini_call_{call_counter}"),
+                                    name: name.to_owned(),
+                                    arguments: fc
+                                        .get("args")
+                                        .cloned()
+                                        .unwrap_or_else(|| json!({})),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(LlmResponse {
+            content,
+            thinking: None,
+            tool_calls,
+            usage,
+            finish_reason,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Ollama Native API (/api/chat NDJSON)
+    // -------------------------------------------------------------------------
+    async fn call_ollama(
+        &self,
+        provider: &ProviderConfig,
+        req: &LlmRequest,
+        tx: Option<&UnboundedSender<StreamEvent>>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let base = provider.base_url.trim_end_matches('/');
+        let url = format!("{base}/api/chat");
+        let mut headers = build_extra_headers(provider)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let mut msgs = Vec::with_capacity(req.messages.len() + 1);
+        if !req.system_prompt.is_empty() {
+            msgs.push(json!({ "role": "system", "content": req.system_prompt }));
+        }
+        for m in &req.messages {
+            msgs.push(openai_chat_message(m));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": msgs,
+            "stream": true,
+            "options": {
+                "temperature": req.temperature,
+                "num_predict": req.max_tokens,
+            }
+        });
+        if provider.supports_tools && !req.tools.is_empty() {
+            body["tools"] = Value::Array(req.tools.iter().map(openai_tool_schema).collect());
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(provider.timeout_secs))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| llm_err(provider, e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(llm_err(provider, format!("HTTP {status}: {err_text}")));
+        }
+
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage = TokenUsage {
+            turns: 1,
+            ..TokenUsage::default()
+        };
+        let mut call_counter = 0usize;
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+
+        loop {
+            let next_chunk = tokio::select! {
+                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
+                chunk = stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_owned();
+                line_buf.drain(..=pos);
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(txt) = val["message"]["content"].as_str()
+                    && !txt.is_empty()
+                {
+                    content.push_str(txt);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                    }
+                }
+                if let Some(tcs) = val["message"]["tool_calls"].as_array() {
+                    for tc in tcs {
+                        if let Some(name) = tc["function"]["name"].as_str() {
+                            call_counter += 1;
+                            tool_calls.push(ToolCall {
+                                id: format!("ollama_call_{call_counter}"),
+                                name: name.to_owned(),
+                                arguments: tc["function"]
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({})),
+                            });
+                        }
+                    }
+                }
+                if val["done"].as_bool() == Some(true) {
+                    usage.input_tokens = val["prompt_eval_count"].as_u64().unwrap_or(0);
+                    usage.output_tokens = val["eval_count"].as_u64().unwrap_or(0);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                    }
+                }
+            }
+        }
+
+        Ok(LlmResponse {
+            content,
+            thinking: None,
+            tool_calls,
+            usage,
+            finish_reason: Some("stop".to_owned()),
+        })
+    }
+}
+
+fn openai_tool_schema(t: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters,
+        }
+    })
+}
+
+fn openai_chat_message(m: &ChatMessage) -> Value {
+    match m.role {
+        MessageRole::System => json!({ "role": "system", "content": m.content }),
+        MessageRole::User => json!({ "role": "user", "content": m.content }),
+        MessageRole::Assistant => {
+            let mut obj = json!({
+                "role": "assistant",
+                "content": if m.content.is_empty() && !m.tool_calls.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(m.content.clone())
+                },
+            });
+            if !m.tool_calls.is_empty() {
+                obj["tool_calls"] = Value::Array(
+                    m.tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments.to_string(),
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            obj
+        }
+        MessageRole::Tool => json!({
+            "role": "tool",
+            "tool_call_id": m.tool_call_id.clone().unwrap_or_else(|| "call_0".to_owned()),
+            "content": m.content,
+        }),
+    }
+}
+
+fn parse_openai_non_streaming(
+    data: &Value,
+    tx: Option<&UnboundedSender<StreamEvent>>,
+) -> Result<LlmResponse> {
+    let choice = &data["choices"][0];
+    let msg = &choice["message"];
+    let content = msg["content"].as_str().unwrap_or("").to_owned();
+    let thinking = msg["reasoning_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(sender) = tx
+        && !content.is_empty()
+    {
+        let _ = sender.send(StreamEvent::TextDelta(content.clone()));
+    }
+    let mut tool_calls = Vec::new();
+    if let Some(tcs) = msg["tool_calls"].as_array() {
+        for (idx, tc) in tcs.iter().enumerate() {
+            let id = tc["id"]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let name = tc["function"]["name"].as_str().unwrap_or("").to_owned();
+            let args_raw = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let arguments = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+            if !name.is_empty() {
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+    }
+    let usage = TokenUsage {
+        input_tokens: data["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        output_tokens: data["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: data["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0),
+        cache_write_tokens: 0,
+        turns: 1,
+    };
+    Ok(LlmResponse {
+        content,
+        thinking,
+        tool_calls,
+        usage,
+        finish_reason: choice["finish_reason"].as_str().map(ToOwned::to_owned),
+    })
+}
+
+fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        match m.role {
+            MessageRole::System => {
+                out.push(json!({ "role": "user", "content": format!("[Context Summary]\n{}", m.content) }));
+            }
+            MessageRole::User => {
+                out.push(json!({ "role": "user", "content": m.content }));
+            }
+            MessageRole::Assistant => {
+                let mut blocks = Vec::new();
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                out.push(json!({ "role": "assistant", "content": blocks }));
+            }
+            MessageRole::Tool => {
+                out.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_else(|| "call_0".to_owned()),
+                        "content": m.content,
+                    }]
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn build_gemini_contents(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        match m.role {
+            MessageRole::System | MessageRole::User => {
+                out.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": m.content }]
+                }));
+            }
+            MessageRole::Assistant => {
+                let mut parts = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments,
+                        }
+                    }));
+                }
+                out.push(json!({ "role": "model", "parts": parts }));
+            }
+            MessageRole::Tool => {
+                out.push(json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": m.tool_name.clone().unwrap_or_else(|| "tool".to_owned()),
+                            "response": { "output": m.content }
+                        }
+                    }]
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn build_extra_headers(provider: &ProviderConfig) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (k, v) in &provider.extra_headers {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| llm_err(provider, format!("invalid header name '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|e| llm_err(provider, format!("invalid header value for '{k}': {e}")))?;
+        headers.insert(name, val);
+    }
+    Ok(headers)
+}
+
+fn is_local_url(url: &str) -> bool {
+    url.contains("localhost") || url.contains("127.0.0.1") || url.contains("[::1]")
+}
+
+fn is_retryable_error(err: &ReforgeError) -> bool {
+    if let ReforgeError::Llm { message, .. } = err {
+        return message.contains("HTTP 429")
+            || message.contains("HTTP 500")
+            || message.contains("HTTP 502")
+            || message.contains("HTTP 503")
+            || message.contains("HTTP 504")
+            || message.contains("timed out")
+            || message.contains("connection reset");
+    }
+    false
+}
+
+fn llm_err(provider: &ProviderConfig, message: String) -> ReforgeError {
+    ReforgeError::Llm {
+        provider: provider.id.clone(),
+        message,
+    }
+}

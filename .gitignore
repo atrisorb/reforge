@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+.reforge/sessions/
+*.log
+.DS_Store
+Thumbs.db

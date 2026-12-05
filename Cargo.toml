@@ -1,0 +1,64 @@
+[package]
+name = "reforge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering"
+license = "MIT OR Apache-2.0"
+keywords = ["cli", "tui", "llm", "agent", "reverse-engineering"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "reforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reforge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6.0"
+futures = "0.3"
+goblin = "0.9"
+ratatui = "0.29"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-width = "0.2"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+walkdir = "2.5"
+which = "7.0"
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

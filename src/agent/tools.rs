@@ -1,0 +1,629 @@
+//! Built-in native RE & workspace tools plus dynamic Connector CLI/MCP tools.
+
+use crate::agent::security::{ActionRisk, classify_shell_command};
+use crate::connectors::{ConnectorRegistry, mcp};
+use crate::error::{ReforgeError, Result};
+use crate::llm::ToolDefinition;
+use crate::re::{EnvironmentProbe, SandboxManager, extract_strings, hexdump_slice, triage_file};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
+use walkdir::WalkDir;
+
+/// Execution context passed to every tool invocation.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// Current working directory.
+    pub cwd: PathBuf,
+    /// Host environment probe (for preferred shell).
+    pub env: EnvironmentProbe,
+    /// Isolated RE sandbox manager.
+    pub sandbox: SandboxManager,
+    /// Maximum output bytes returned directly to LLM (token-saving cap).
+    pub max_output_bytes: usize,
+    /// Default triage preview item cap.
+    pub max_preview_items: usize,
+    /// Default min string length.
+    pub min_string_len: usize,
+}
+
+/// Build the full list of `ToolDefinition`s available for the current turn,
+/// combining built-in tools + declarative CLI tools + live MCP tools from
+/// currently enabled Connectors.
+pub async fn collect_tool_definitions(
+    registry: &ConnectorRegistry,
+    enabled_connectors: &std::collections::BTreeSet<String>,
+) -> Vec<ToolDefinition> {
+    let mut defs = builtin_tool_definitions();
+
+    for conn in registry.active_for_session(enabled_connectors) {
+        for cli_tool in &conn.cli_tools {
+            defs.push(ToolDefinition {
+                name: format!("conn__{}__{}", conn.id.replace('-', "_"), cli_tool.name),
+                description: format!("[Connector: {}] {}", conn.id, cli_tool.description),
+                parameters: cli_tool.parameters.clone(),
+            });
+        }
+        if let Some(ref bridge) = conn.mcp_bridge
+            && let Ok(mcp_tools) = mcp::list_mcp_tools(&conn.id, bridge).await
+        {
+            defs.extend(mcp_tools);
+        }
+    }
+
+    defs
+}
+
+/// Determine the security risk and reusable approval pattern key for a tool call.
+#[must_use]
+pub fn classify_tool_call(
+    tool_name: &str,
+    args: &Value,
+    ctx: &ToolContext,
+    registry: &ConnectorRegistry,
+) -> (ActionRisk, String) {
+    match tool_name {
+        "re_triage" | "re_strings" | "re_hexdump" | "read_slice" | "search_files" | "list_dir" => {
+            (ActionRisk::ReadOnly, tool_name.to_owned())
+        }
+        "re_sandbox_copy" => (ActionRisk::SandboxWrite, "re_sandbox_copy".to_owned()),
+        "write_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            let sandbox_str = ctx.sandbox.root().to_string_lossy();
+            if !sandbox_str.is_empty() && path.contains(sandbox_str.as_ref()) {
+                (ActionRisk::SandboxWrite, "write_file:sandbox".to_owned())
+            } else {
+                (ActionRisk::WorkspaceWrite, "write_file".to_owned())
+            }
+        }
+        "shell_exec" => {
+            let cmd = args["command"].as_str().unwrap_or("");
+            let sandbox_str = ctx.sandbox.root().to_string_lossy();
+            classify_shell_command(cmd, &sandbox_str)
+        }
+        other if other.starts_with("conn__") => {
+            if let Some((conn_slug, inner)) = parse_connector_tool_name(other)
+                && let Some(conn) = registry
+                    .all()
+                    .into_iter()
+                    .find(|c| c.id.replace('-', "_") == conn_slug)
+            {
+                if let Some(cli) = conn.cli_tools.iter().find(|t| t.name == inner) {
+                    let risk = if cli.read_only {
+                        ActionRisk::ReadOnly
+                    } else {
+                        ActionRisk::WorkspaceWrite
+                    };
+                    return (risk, other.to_owned());
+                }
+                if conn.mcp_bridge.is_some() {
+                    return (ActionRisk::Network, format!("mcp:{conn_slug}"));
+                }
+            }
+            (ActionRisk::WorkspaceWrite, other.to_owned())
+        }
+        other => (ActionRisk::WorkspaceWrite, other.to_owned()),
+    }
+}
+
+/// Execute a tool call and return a token-capped string output.
+///
+/// # Errors
+/// Returns `ReforgeError::ToolExecution` on invalid arguments or execution failures.
+pub async fn execute_tool(
+    tool_name: &str,
+    args: &Value,
+    ctx: &ToolContext,
+    registry: &ConnectorRegistry,
+) -> Result<String> {
+    let raw_output = match tool_name {
+        "re_triage" => tool_re_triage(args, ctx)?,
+        "re_strings" => tool_re_strings(args, ctx)?,
+        "re_hexdump" => tool_re_hexdump(args, ctx)?,
+        "re_sandbox_copy" => tool_re_sandbox_copy(args, ctx)?,
+        "read_slice" => tool_read_slice(args, ctx)?,
+        "search_files" => tool_search_files(args, ctx)?,
+        "list_dir" => tool_list_dir(args, ctx)?,
+        "write_file" => tool_write_file(args, ctx)?,
+        "shell_exec" => tool_shell_exec(args, ctx).await?,
+        other if other.starts_with("conn__") => {
+            execute_connector_tool(other, args, ctx, registry).await?
+        }
+        other => {
+            return Err(ReforgeError::ToolExecution {
+                tool: other.to_owned(),
+                message: "unknown tool name".to_owned(),
+            });
+        }
+    };
+
+    Ok(cap_output(tool_name, raw_output, ctx))
+}
+
+fn builtin_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "re_triage".to_owned(),
+            description: "Instant zero-dependency native RE triage: magic bytes, format routing, PE/ELF/Mach-O/WASM/APK/ASAR/SQLite/PCAP detection, arch, entry point, section entropy, imports, exports, Rust/Go/.NET/Flutter/Hermes markers, and SHA-256.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to target file" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "re_strings".to_owned(),
+            description: "Pure-Rust bounded printable string extractor (ASCII + optional UTF-16LE) with hex offsets and optional regex filter.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path" },
+                    "min_len": { "type": "integer", "description": "Minimum string length (default 6)" },
+                    "pattern": { "type": "string", "description": "Optional regex filter" },
+                    "max_results": { "type": "integer", "description": "Max hits to return (default 120)" },
+                    "include_utf16": { "type": "boolean", "description": "Also scan UTF-16LE strings (useful for Windows PE)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "re_hexdump".to_owned(),
+            description: "Canonical hex + ASCII slice at a specific file offset (max 4096 bytes).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target file path" },
+                    "offset": { "type": "integer", "description": "Start byte offset (default 0)" },
+                    "length": { "type": "integer", "description": "Number of bytes to inspect (default 256, max 4096)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "re_sandbox_copy".to_owned(),
+            description: "Stage an isolated copy of a target artifact under the RE sandbox directory (reuses existing matching copy). Always use before extracting archives or mutating copies.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Original target file path" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "read_slice".to_owned(),
+            description: "Read a bounded line range of a text/source/disassembly file (never dumps entire giant files).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path" },
+                    "start_line": { "type": "integer", "description": "1-based start line (default 1)" },
+                    "end_line": { "type": "integer", "description": "1-based inclusive end line (default start_line + 150)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "search_files".to_owned(),
+            description: "Fast pure-Rust recursive regex search across a file or directory (includes hidden dirs like .webpack/.vite by default, skips node_modules and .git). Returns bounded line slices.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File or directory to search" },
+                    "pattern": { "type": "string", "description": "Regex pattern" },
+                    "include_hidden": { "type": "boolean", "description": "Search hidden dirs like .webpack/.vite (default true)" },
+                    "max_matches": { "type": "integer", "description": "Max match lines to return (default 60)" }
+                },
+                "required": ["path", "pattern"]
+            }),
+        },
+        ToolDefinition {
+            name: "list_dir".to_owned(),
+            description: "Compact directory tree listing with file sizes and counts.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path (default '.')" },
+                    "max_depth": { "type": "integer", "description": "Maximum recursion depth (default 3)" },
+                    "max_entries": { "type": "integer", "description": "Max entries to list (default 120)" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "write_file".to_owned(),
+            description: "Write a report, clean-room script, or parser file to the sandbox or workspace.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Destination file path" },
+                    "content": { "type": "string", "description": "Full text content to write" }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "shell_exec".to_owned(),
+            description: "Execute a local CLI command using the host shell (only invoke tools confirmed installed in the Environment Manifest; batch independent read-only probes with clear markers and cap outputs).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command line to run" },
+                    "cwd": { "type": "string", "description": "Optional working directory" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" }
+                },
+                "required": ["command"]
+            }),
+        },
+    ]
+}
+
+fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() { p } else { cwd.join(p) }
+}
+
+fn tool_re_triage(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_triage")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let report = triage_file(&path, ctx.max_preview_items)?;
+    Ok(report.to_compact_markdown())
+}
+
+fn tool_re_strings(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_strings")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let min_len = args["min_len"]
+        .as_u64()
+        .map_or(ctx.min_string_len, |n| n as usize);
+    let pattern = args["pattern"].as_str();
+    let max_results = args["max_results"]
+        .as_u64()
+        .map_or(ctx.max_preview_items, |n| n as usize);
+    let include_utf16 = args["include_utf16"].as_bool().unwrap_or(false);
+
+    let hits = extract_strings(&path, min_len, pattern, max_results, include_utf16)?;
+    let mut out = format!("Found {} string hit(s) in `{}`:\n", hits.len(), path.display());
+    for h in hits {
+        let _ = writeln!(out, "0x{:08x} [{}] {}", h.offset, h.encoding, h.value);
+    }
+    Ok(out)
+}
+
+fn tool_re_hexdump(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_hexdump")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let offset = args["offset"].as_u64().unwrap_or(0);
+    let length = args["length"].as_u64().unwrap_or(256) as usize;
+    let dump = hexdump_slice(&path, offset, length)?;
+    Ok(format!(
+        "Hexdump of `{}` @ 0x{offset:x} ({length} bytes max):\n{dump}",
+        path.display()
+    ))
+}
+
+fn tool_re_sandbox_copy(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_sandbox_copy")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let staged = ctx.sandbox.stage_copy(&path)?;
+    Ok(format!(
+        "Staged target ({}):\n- work_dir: `{}`\n- copy_path: `{}`\n- short_sha256: `{}`",
+        if staged.reused {
+            "reused existing extraction"
+        } else {
+            "fresh isolated copy"
+        },
+        staged.work_dir.display(),
+        staged.copy_path.display(),
+        staged.short_hash
+    ))
+}
+
+fn tool_read_slice(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "read_slice")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let start_line = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
+    let end_line = args["end_line"]
+        .as_u64()
+        .map_or(start_line + 150, |e| e as usize)
+        .min(start_line + 400);
+
+    let content = std::fs::read_to_string(&path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let mut out = format!(
+        "File `{}` (lines {start_line}..={} of {total}):\n",
+        end_line.min(total),
+        path.display()
+    );
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .skip(start_line.saturating_sub(1))
+        .take(end_line.saturating_sub(start_line).saturating_add(1))
+    {
+        // Cap minified single lines to prevent token bombs.
+        let clipped: String = if line.len() > 400 {
+            let cut = floor_char_boundary_compat(line, 400);
+            format!("{} ...[+{} chars clipped]", &line[..cut], line.len() - cut)
+        } else {
+            (*line).to_owned()
+        };
+        let _ = writeln!(out, "{:>5} | {clipped}", idx + 1);
+    }
+    Ok(out)
+}
+
+fn tool_search_files(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "search_files")?;
+    let pat = required_str(args, "pattern", "search_files")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let include_hidden = args["include_hidden"].as_bool().unwrap_or(true);
+    let max_matches = args["max_matches"].as_u64().unwrap_or(60).clamp(1, 300) as usize;
+
+    let re = Regex::new(pat).map_err(|e| ReforgeError::ToolExecution {
+        tool: "search_files".to_owned(),
+        message: format!("invalid regex: {e}"),
+    })?;
+
+    let mut out = String::new();
+    let mut count = 0usize;
+
+    let walker = WalkDir::new(&path).into_iter().filter_entry(|e| {
+        let name = e.file_name().to_string_lossy();
+        if name == "node_modules" || name == ".git" || name == "target" {
+            return false;
+        }
+        if !include_hidden && name.starts_with('.') && e.depth() > 0 {
+            return false;
+        }
+        true
+    });
+
+    for entry in walker.flatten() {
+        if count >= max_matches {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > 20 * 1024 * 1024) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for (line_no, line) in text.lines().enumerate() {
+            if let Some(m) = re.find(line) {
+                // Slice +/- 140 chars around match so minified bundles stay compact!
+                let s = floor_char_boundary_compat(line, m.start().saturating_sub(140));
+                let e = ceil_char_boundary_compat(line, (m.end() + 140).min(line.len()));
+                let _ = writeln!(
+                    out,
+                    "{}:{}: {}",
+                    entry.path().display(),
+                    line_no + 1,
+                    &line[s..e]
+                );
+                count += 1;
+                if count >= max_matches {
+                    break;
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        Ok(format!("No matches for `{pat}` under `{}`.", path.display()))
+    } else {
+        Ok(format!("Found {count} match(es) (cap {max_matches}):\n{out}"))
+    }
+}
+
+fn tool_list_dir(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = args["path"].as_str().unwrap_or(".");
+    let path = resolve_path(raw, &ctx.cwd);
+    let max_depth = args["max_depth"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
+    let max_entries = args["max_entries"].as_u64().unwrap_or(120).clamp(1, 500) as usize;
+
+    let mut out = format!("Directory listing for `{}`:\n", path.display());
+    let mut count = 0usize;
+    for entry in WalkDir::new(&path)
+        .max_depth(max_depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            n != ".git" && n != "node_modules" && n != "target"
+        })
+        .flatten()
+    {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if count >= max_entries {
+            let _ = writeln!(out, "... (truncated at {max_entries} entries)");
+            break;
+        }
+        let indent = "  ".repeat(entry.depth().saturating_sub(1));
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_dir() {
+            let _ = writeln!(out, "{indent}{name}/");
+        } else {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            let _ = writeln!(out, "{indent}{name} ({size} B)");
+        }
+        count += 1;
+    }
+    Ok(out)
+}
+
+fn tool_write_file(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "write_file")?;
+    let content = required_str(args, "content", "write_file")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content)?;
+    Ok(format!(
+        "Wrote {} bytes to `{}`.",
+        content.len(),
+        path.display()
+    ))
+}
+
+async fn tool_shell_exec(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let cmd_str = required_str(args, "command", "shell_exec")?;
+    let cwd = args["cwd"]
+        .as_str()
+        .map_or_else(|| ctx.cwd.clone(), |c| resolve_path(c, &ctx.cwd));
+    let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300);
+
+    let mut command = if cfg!(windows) {
+        if ctx.env.shell.eq_ignore_ascii_case("cmd") {
+            let mut c = Command::new("cmd");
+            c.args(["/C", cmd_str]);
+            c
+        } else {
+            let mut c = Command::new(&ctx.env.shell);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
+            c
+        }
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    };
+
+    command.current_dir(&cwd).kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), command.output())
+        .await
+        .map_err(|_| ReforgeError::ToolExecution {
+            tool: "shell_exec".to_owned(),
+            message: format!("command timed out after {timeout_secs}s"),
+        })??;
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut combined = format!("Exit code: {code}\n");
+    if !stdout.is_empty() {
+        let _ = writeln!(combined, "--- stdout ---\n{stdout}");
+    }
+    if !stderr.is_empty() {
+        let _ = writeln!(combined, "--- stderr ---\n{stderr}");
+    }
+    Ok(combined)
+}
+
+async fn execute_connector_tool(
+    full_name: &str,
+    args: &Value,
+    ctx: &ToolContext,
+    registry: &ConnectorRegistry,
+) -> Result<String> {
+    let (conn_slug, inner_name) =
+        parse_connector_tool_name(full_name).ok_or_else(|| ReforgeError::ToolExecution {
+            tool: full_name.to_owned(),
+            message: "malformed connector tool name".to_owned(),
+        })?;
+
+    let conn = registry
+        .all()
+        .into_iter()
+        .find(|c| c.id.replace('-', "_") == conn_slug)
+        .ok_or_else(|| ReforgeError::ToolExecution {
+            tool: full_name.to_owned(),
+            message: format!("connector '{conn_slug}' not found"),
+        })?;
+
+    if let Some(cli) = conn.cli_tools.iter().find(|t| t.name == inner_name) {
+        let mut rendered = cli.command_template.clone();
+        if let Some(map) = args.as_object() {
+            for (k, v) in map {
+                let val_str = v
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| v.to_string());
+                rendered = rendered.replace(&format!("{{{{{k}}}}}"), &val_str);
+            }
+        }
+        return tool_shell_exec(&json!({ "command": rendered }), ctx).await;
+    }
+
+    if let Some(ref bridge) = conn.mcp_bridge {
+        return mcp::call_mcp_tool(bridge, inner_name, args.clone()).await;
+    }
+
+    Err(ReforgeError::ToolExecution {
+        tool: full_name.to_owned(),
+        message: "connector does not expose this tool".to_owned(),
+    })
+}
+
+fn parse_connector_tool_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("conn__")?;
+    rest.split_once("__")
+}
+
+fn required_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ReforgeError::ToolExecution {
+            tool: tool.to_owned(),
+            message: format!("missing required string parameter '{key}'"),
+        })
+}
+
+/// Token-saving output cap: preserves head + tail and writes full overflow to sandbox.
+fn cap_output(tool_name: &str, output: String, ctx: &ToolContext) -> String {
+    let limit = ctx.max_output_bytes.max(1024);
+    if output.len() <= limit {
+        return output;
+    }
+    let head_len = (limit * 2) / 3;
+    let tail_len = limit / 4;
+    let head_end = floor_char_boundary_compat(&output, head_len);
+    let tail_start = ceil_char_boundary_compat(&output, output.len().saturating_sub(tail_len));
+
+    let saved_note = match ctx.sandbox.save_overflow_output(tool_name, &output) {
+        Ok(p) => format!(
+            "\n\n... [OUTPUT TRUNCATED: {} bytes total; full output saved to `{}` — use `read_slice` or `search_files` to inspect] ...\n\n",
+            output.len(),
+            p.display()
+        ),
+        Err(_) => format!(
+            "\n\n... [OUTPUT TRUNCATED: {} bytes total] ...\n\n",
+            output.len()
+        ),
+    };
+
+    format!("{}{saved_note}{}", &output[..head_end], &output[tail_start..])
+}
+
+fn floor_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
