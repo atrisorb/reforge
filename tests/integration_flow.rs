@@ -408,12 +408,12 @@ fn committed_logo_assets_match_cli_tui_single_source_byte_for_byte() -> reforge:
 
     assert_eq!(
         svg_disk,
-        reforge::theme::logo::render_logo_svg(16),
+        reforge::theme::logo::render_logo_svg(reforge::theme::logo::LOGO_DEFAULT_SCALE),
         "assets/reforge-logo.svg must match canonical CLI/TUI logo 100%"
     );
     assert_eq!(
         png_disk,
-        reforge::theme::logo::render_logo_png(16),
+        reforge::theme::logo::render_logo_png(reforge::theme::logo::LOGO_DEFAULT_SCALE),
         "assets/reforge-logo.png must match canonical CLI/TUI logo 100%"
     );
 

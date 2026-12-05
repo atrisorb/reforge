@@ -185,8 +185,8 @@ pub enum Commands {
         /// Optional destination path to export the lossless canonical RGBA PNG.
         #[arg(long)]
         png: Option<PathBuf>,
-        /// Integer pixel scale factor for SVG/PNG export (default: 16 -> 256x224 px).
-        #[arg(long, default_value_t = 16)]
+        /// Integer pixel scale factor for SVG/PNG export (default: 12 -> 840x144 px).
+        #[arg(long, default_value_t = 12)]
         scale: u32,
     },
 }
@@ -982,7 +982,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     cfg.agent.security_profile.label(),
                     cfg.ui.theme
                 ),
-                "Parity: 18x18 square grid (18x9 half-blocks) -> 100% pixel & RGB identical across CLI/TUI/SVG/PNG"
+                "Parity: 70x12 solid-block wordmark (70x6 half-blocks) -> 100% pixel & RGB identical across CLI/TUI/SVG/PNG"
                     .to_owned(),
             ];
             println!();

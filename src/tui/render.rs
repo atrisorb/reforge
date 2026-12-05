@@ -2,8 +2,9 @@
 
 use crate::config::ConfigScope;
 use crate::theme::logo::{
-    LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_DEEP_TEAL, PALETTE_EMBER_ORANGE, PALETTE_FORGE_GOLD,
-    PALETTE_ICE_GLINT, PALETTE_MOLTEN_AMBER, PALETTE_REFORGE_CYAN, render_logo_ratatui,
+    LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_CYAN_HORIZON, PALETTE_DEEP_COBALT, PALETTE_FORGE_GOLD,
+    PALETTE_FURNACE_EMBER, PALETTE_ICE_SPECULAR, PALETTE_MOLTEN_AMBER, PALETTE_MOLTEN_HORIZON,
+    PALETTE_OCEAN_STEEL, PALETTE_REFORGE_CYAN, PALETTE_WHITE_HOT_GOLD, render_logo_ratatui,
     render_wordmark_line,
 };
 use crate::theme::{
@@ -494,24 +495,14 @@ fn render_welcome_hero(
         ]),
     ];
 
-    if inner.width >= 72 && inner.height >= 12 {
+    if inner.width >= (LOGO_WIDTH as u16) + 2 && inner.height >= 13 {
         let vert = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1),
                 Constraint::Length((LOGO_TERM_ROWS as u16) + 2),
-                Constraint::Length(1),
                 Constraint::Min(6),
             ])
             .split(inner);
-
-        let hero_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length((LOGO_WIDTH as u16) + 6),
-                Constraint::Min(40),
-            ])
-            .split(vert[1]);
 
         let logo_card = Paragraph::new(logo_lines)
             .alignment(Alignment::Center)
@@ -519,35 +510,61 @@ fn render_welcome_hero(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(border_type)
-                    .border_style(theme.border_inactive()),
-            );
-        frame.render_widget(logo_card, hero_cols[0]);
-
-        let info_para = Paragraph::new(hero_info_lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(border_type)
                     .border_style(theme.border_inactive())
-                    .title(Span::styled(" Environment & Session Telemetry ", theme.muted_style())),
+                    .title_bottom(
+                        Line::from(Span::styled(
+                            format!(" v{version} · Universal Reverse Engineering Agent "),
+                            theme.muted_style(),
+                        ))
+                        .alignment(Alignment::Center),
+                    ),
             );
-        frame.render_widget(info_para, hero_cols[1]);
+        frame.render_widget(logo_card, vert[0]);
 
-        let actions_card = Paragraph::new(quick_actions)
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(border_type)
-                    .border_style(theme.border_inactive()),
-            );
-        frame.render_widget(actions_card, vert[3]);
+        if inner.width >= 104 {
+            let bottom_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+                .split(vert[1]);
+
+            let info_para = Paragraph::new(hero_info_lines)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(theme.border_inactive())
+                        .title(Span::styled(" Environment & Telemetry ", theme.muted_style())),
+                );
+            frame.render_widget(info_para, bottom_cols[0]);
+
+            let actions_card = Paragraph::new(quick_actions)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(theme.border_inactive())
+                        .title(Span::styled(" Quick Actions ", theme.muted_style())),
+                );
+            frame.render_widget(actions_card, bottom_cols[1]);
+        } else {
+            let mut combined = hero_info_lines;
+            combined.push(Line::from(""));
+            combined.extend(quick_actions);
+            let card = Paragraph::new(combined)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(theme.border_inactive()),
+                );
+            frame.render_widget(card, vert[1]);
+        }
     } else {
-        // Compact stacked fallback for small terminals (e.g. 60x20)
+        // Compact stacked fallback for narrow terminals (< 72 cols)
         let mut stacked = Vec::new();
-        stacked.extend(logo_lines);
-        stacked.push(Line::from(""));
         stacked.extend(hero_info_lines);
         stacked.push(Line::from(""));
         stacked.extend(quick_actions);
@@ -1876,7 +1893,7 @@ fn render_logo_overlay(
     theme: ThemePalette,
     border_type: BorderType,
 ) {
-    let area = centered_rect(64, 58, root);
+    let area = centered_rect(86, 56, root);
     frame.render_widget(Clear, area);
 
     let no_color = no_color_active(app);
@@ -1889,7 +1906,7 @@ fn render_logo_overlay(
         no_color,
     ));
     lines.push(Line::from(Span::styled(
-        "100% Pixel-Perfect Single-Source-of-Truth Emblem (18x18 px -> 18x9 half-blocks, 1:1 square)",
+        "100% Pixel-Perfect Full Wordmark (70x12 px -> 70x6 solid half-blocks, anodized dual-forge sheen)",
         theme.muted_style(),
     )));
     lines.push(Line::from(""));
@@ -1914,18 +1931,26 @@ fn render_logo_overlay(
             )
         };
         lines.push(Line::from(vec![
-            light_swatch(PALETTE_ICE_GLINT, "ICE"),
+            light_swatch(PALETTE_ICE_SPECULAR, "ICE"),
             Span::raw(" "),
             light_swatch(PALETTE_REFORGE_CYAN, "CYAN"),
             Span::raw(" "),
-            dark_swatch(PALETTE_DEEP_TEAL, "TEAL"),
+            light_swatch(PALETTE_CYAN_HORIZON, "GLINT"),
+            Span::raw(" "),
+            dark_swatch(PALETTE_OCEAN_STEEL, "STEEL"),
+            Span::raw(" "),
+            dark_swatch(PALETTE_DEEP_COBALT, "COBALT"),
         ]));
         lines.push(Line::from(vec![
+            light_swatch(PALETTE_WHITE_HOT_GOLD, "SPEC"),
+            Span::raw(" "),
             light_swatch(PALETTE_FORGE_GOLD, "GOLD"),
+            Span::raw(" "),
+            light_swatch(PALETTE_MOLTEN_HORIZON, "GLINT"),
             Span::raw(" "),
             light_swatch(PALETTE_MOLTEN_AMBER, "AMBER"),
             Span::raw(" "),
-            dark_swatch(PALETTE_EMBER_ORANGE, "EMBER"),
+            dark_swatch(PALETTE_FURNACE_EMBER, "EMBER"),
         ]));
     }
 

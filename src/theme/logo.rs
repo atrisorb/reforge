@@ -1,19 +1,22 @@
-//! Single-Source-of-Truth pixel-perfect `REFORGE` brand logo engine.
+//! Single-Source-of-Truth pixel-perfect `REFORGE` full-wordmark logo engine.
 //!
 //! All representations — Ratatui TUI half-blocks (`▀`/`▄`/`█`), CLI 24-bit TrueColor ANSI,
 //! canonical SVG (`assets/reforge-logo.svg`), and lossless RGBA PNG (`assets/reforge-logo.png`) —
-//! are generated deterministically from the exact same `18x18` square pixel matrix and RGB palette,
-//! guaranteeing 100% pixel-for-pixel, proportion-for-proportion, and color-for-color parity across every surface.
+//! are generated deterministically from the exact same `70x12` solid-block pixel matrix and
+//! dual-temperature anodized sheen palette (`RE` titanium-cyan + `FORGE` molten gold-amber-ember),
+//! guaranteeing 100% pixel-for-pixel, proportion-for-proportion, and RGB-for-RGB parity across every surface.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Canonical logo pixel width (1:1 square canvas).
-pub const LOGO_WIDTH: usize = 18;
-/// Canonical logo pixel height (1:1 square canvas; half-block terminal height is `18 / 2 = 9` rows).
-pub const LOGO_HEIGHT: usize = 18;
-/// Terminal row height of the half-block emblem (`18x9` cells ~= exact 1:1 square on standard 1:2 monospace fonts).
+/// Canonical full-wordmark pixel width (`7 glyphs x 8px + 6 gaps x 2px + 2px margins = 70px`).
+pub const LOGO_WIDTH: usize = 70;
+/// Canonical full-wordmark pixel height (`10px glyphs + 2px vertical margins = 12px`).
+pub const LOGO_HEIGHT: usize = 12;
+/// Terminal row height of the solid half-block wordmark (`12 / 2 = 6` rows, `70x6` cells).
 pub const LOGO_TERM_ROWS: usize = LOGO_HEIGHT / 2;
+/// Default integer pixel export scale (`70*12 = 840px` x `12*12 = 144px` crisp banner).
+pub const LOGO_DEFAULT_SCALE: u32 = 12;
 
 /// Exact RGB triplet `(r, g, b)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,98 +46,166 @@ impl Rgb {
     }
 }
 
-/// Official `REFORGE` 6-tone architectural brand palette (single source of truth).
-/// Cool triad (Reverse Engineering / Analysis): Sky -> Cyan -> Ocean Blue.
-/// Warm triad (Reforging / Clean-Room Synthesis): Gold -> Amber -> Ember.
-pub const PALETTE_ICE_GLINT: Rgb = Rgb::new(125, 211, 252); // #7DD3FC
-pub const PALETTE_REFORGE_CYAN: Rgb = Rgb::new(56, 189, 248); // #38BDF8
-pub const PALETTE_DEEP_TEAL: Rgb = Rgb::new(14, 165, 233); // #0EA5E9
-pub const PALETTE_FORGE_GOLD: Rgb = Rgb::new(252, 211, 77); // #FCD34D
-pub const PALETTE_MOLTEN_AMBER: Rgb = Rgb::new(245, 158, 11); // #F59E0B
-pub const PALETTE_EMBER_ORANGE: Rgb = Rgb::new(234, 88, 12); // #EA580C
-
-/// Canonical `18x18` square pixel blueprint for the `REFORGE` architectural monogram:
-/// a floating minimalist Swiss geometric `R` (7:8 typographic proportion, 14x16 active emblem
-/// centered with 4px vertical stems and 3px horizontal bars) composed of a straight Ocean-Blue
-/// spine, a bright Cyan chamfered arch, a clean 1px negative-space forge split, and an unbroken
-/// 45-degree molten Amber/Gold forged blade.
+/// Official `REFORGE` Dual-Temperature Machined Sheen Palette (single source of truth).
 ///
-/// Legend:
-/// - `.` Transparent
-/// - `I` Sky Glint (`#7DD3FC`)
-/// - `C` Reforge Cyan (`#38BDF8`)
-/// - `T` Ocean Blue (`#0EA5E9`)
-/// - `G` Forge Gold (`#FCD34D`)
-/// - `A` Molten Amber (`#F59E0B`)
-/// - `E` Ember Orange (`#EA580C`)
-pub const LOGO_GRID: [&str; LOGO_HEIGHT] = [
-    "..................",
-    "..CCCCIIIIIIII....",
-    "..TTTTCCCCCCCCC...",
-    "..TTTTCCCCCCCCCC..",
-    "..TTTT......CCCC..",
-    "..TTTT......CCCC..",
-    "..TTTT......CCCC..",
-    "..TTTTCCCCCCCCCC..",
-    "..TTTTCCCCCCCCC...",
-    "..TTTTTTTTTTTT....",
-    "..TTTT............",
-    "..TTTT.AAAG.......",
-    "..TTTT..EAAG......",
-    "..TTTT...EAAG.....",
-    "..TTTT....EAAG....",
-    "..TTTT.....EAAG...",
-    "..TTTT......EAAA..",
-    "..................",
+/// Cold Titanium-Cyan (`RE` — Reverse Engineering):
+pub const PALETTE_ICE_SPECULAR: Rgb = Rgb::new(186, 230, 253); // #BAE6FD
+pub const PALETTE_REFORGE_CYAN: Rgb = Rgb::new(56, 189, 248); // #38BDF8
+pub const PALETTE_CYAN_HORIZON: Rgb = Rgb::new(125, 211, 252); // #7DD3FC
+pub const PALETTE_OCEAN_STEEL: Rgb = Rgb::new(14, 165, 233); // #0EA5E9
+pub const PALETTE_DEEP_COBALT: Rgb = Rgb::new(3, 105, 161); // #0369A1
+
+/// Molten Forge Gold-Amber-Ember (`FORGE` — Clean-Room Synthesis):
+pub const PALETTE_WHITE_HOT_GOLD: Rgb = Rgb::new(254, 240, 138); // #FEF08A
+pub const PALETTE_FORGE_GOLD: Rgb = Rgb::new(251, 191, 36); // #FBBF24
+pub const PALETTE_MOLTEN_HORIZON: Rgb = Rgb::new(253, 224, 71); // #FDE047
+pub const PALETTE_MOLTEN_AMBER: Rgb = Rgb::new(245, 158, 11); // #F59E0B
+pub const PALETTE_FURNACE_EMBER: Rgb = Rgb::new(234, 88, 12); // #EA580C
+
+/// Canonical `8x10` solid-block architectural glyphs (`4:5` classic typographic proportion,
+/// uniform `2px` strokes, `1px` 45° outer chamfers, and our signature refined split-leg `R`).
+const GLYPH_R: [&str; 10] = [
+    "#######.",
+    "########",
+    "##....##",
+    "##....##",
+    "########",
+    "#######.",
+    "##......",
+    "##.###..",
+    "##..###.",
+    "##...###",
 ];
 
-/// Map a pixel code character to its exact RGB color (`None` = transparent).
+const GLYPH_E: [&str; 10] = [
+    "########",
+    "########",
+    "##......",
+    "##......",
+    "#######.",
+    "#######.",
+    "##......",
+    "##......",
+    "########",
+    "########",
+];
+
+const GLYPH_F: [&str; 10] = [
+    "########",
+    "########",
+    "##......",
+    "##......",
+    "#######.",
+    "#######.",
+    "##......",
+    "##......",
+    "##......",
+    "##......",
+];
+
+const GLYPH_O: [&str; 10] = [
+    ".######.",
+    "########",
+    "##....##",
+    "##....##",
+    "##....##",
+    "##....##",
+    "##....##",
+    "##....##",
+    "########",
+    ".######.",
+];
+
+const GLYPH_G: [&str; 10] = [
+    ".######.",
+    "########",
+    "##......",
+    "##......",
+    "##..####",
+    "##..####",
+    "##....##",
+    "##....##",
+    "########",
+    ".######.",
+];
+
+/// Ordered 7-letter `REFORGE` glyph sequence with thermal zone flag (`false` = RE cyan, `true` = FORGE molten).
+const WORDMARK_GLYPHS: [(&[&str; 10], bool); 7] = [
+    (&GLYPH_R, false),
+    (&GLYPH_E, false),
+    (&GLYPH_F, true),
+    (&GLYPH_O, true),
+    (&GLYPH_R, true),
+    (&GLYPH_G, true),
+    (&GLYPH_E, true),
+];
+
+/// Anodized vertical sheen band color for glyph row `gy` (`0..10`) and zone (`warm = FORGE`).
+///
+/// Effect (distinct from line-shadow logos):
+/// - Row `0`: Specular top edge catching overhead light
+/// - Rows `1..=2`: Bright primary upper facet
+/// - Row `3`: Gleaming horizontal brushed-metal reflection glint
+/// - Rows `4..=6`: Saturated metallic core
+/// - Rows `7..=9`: Deep grounded anodized/furnace base
 #[must_use]
-pub const fn pixel_rgb(code: u8) -> Option<Rgb> {
-    match code {
-        b'I' => Some(PALETTE_ICE_GLINT),
-        b'C' => Some(PALETTE_REFORGE_CYAN),
-        b'T' => Some(PALETTE_DEEP_TEAL),
-        b'G' => Some(PALETTE_FORGE_GOLD),
-        b'A' => Some(PALETTE_MOLTEN_AMBER),
-        b'E' => Some(PALETTE_EMBER_ORANGE),
-        _ => None,
+const fn sheen_color(gy: usize, warm: bool) -> Rgb {
+    if warm {
+        match gy {
+            0 => PALETTE_WHITE_HOT_GOLD,
+            1 | 2 => PALETTE_FORGE_GOLD,
+            3 => PALETTE_MOLTEN_HORIZON,
+            4..=6 => PALETTE_MOLTEN_AMBER,
+            _ => PALETTE_FURNACE_EMBER,
+        }
+    } else {
+        match gy {
+            0 => PALETTE_ICE_SPECULAR,
+            1 | 2 => PALETTE_REFORGE_CYAN,
+            3 => PALETTE_CYAN_HORIZON,
+            4..=6 => PALETTE_OCEAN_STEEL,
+            _ => PALETTE_DEEP_COBALT,
+        }
     }
 }
 
-/// Return the canonical `18x18` RGBA pixel matrix (`Option<Rgb>`).
+/// Return the canonical `70x12` RGBA pixel matrix (`Option<Rgb>`).
 #[must_use]
 pub fn canonical_pixels() -> [[Option<Rgb>; LOGO_WIDTH]; LOGO_HEIGHT] {
     let mut out = [[None; LOGO_WIDTH]; LOGO_HEIGHT];
-    for (y, row) in LOGO_GRID.iter().enumerate() {
-        let bytes = row.as_bytes();
-        for (x, slot) in out[y].iter_mut().enumerate() {
-            if let Some(&ch) = bytes.get(x) {
-                *slot = pixel_rgb(ch);
+    let mut cursor_x = 1usize; // 1px left breathing margin
+
+    for &(glyph, warm) in &WORDMARK_GLYPHS {
+        for (gy, row_str) in glyph.iter().enumerate() {
+            let y = gy + 1; // 1px top breathing margin
+            let color = sheen_color(gy, warm);
+            for (gx, b) in row_str.bytes().enumerate() {
+                if b == b'#' {
+                    out[y][cursor_x + gx] = Some(color);
+                }
             }
         }
+        cursor_x += 10; // 8px glyph width + 2px kerning
     }
+
     out
 }
 
-/// Pure ASCII fallback emblem matching the exact `18x9` terminal cell footprint
+/// Pure ASCII fallback banner matching the exact `70x6` terminal cell footprint
 /// for screen readers, `NO_COLOR`, or `--ascii` terminals.
 const ASCII_FALLBACK_ROWS: [&str; LOGO_TERM_ROWS] = [
-    "   ===========    ",
-    "  #############   ",
-    "  ####     ####   ",
-    "  #############   ",
-    "  ####========    ",
-    "  ####  ////      ",
-    "  ####   ////     ",
-    "  ####    ////    ",
-    "  ====     ====   ",
+    " #######   ########  ########   ######   #######    ######   ######## ",
+    " ##    ##  ##        ##        ##    ##  ##    ##  ##        ##       ",
+    " #######   #######   #######   ##    ##  #######   ##  ####  #######  ",
+    " ##        ##        ##        ##    ##  ##        ##    ##  ##       ",
+    " ##  ###   ########  ##        ##    ##  ##  ###   ##    ##  ######## ",
+    " ##    ##  ########  ##         ######   ##    ##   ######   ######## ",
 ];
 
-/// Render the `REFORGE` logo as Ratatui `Line`s using exact 24-bit TrueColor half-blocks.
+/// Render the full `REFORGE` wordmark as Ratatui `Line`s using exact 24-bit TrueColor half-blocks.
 ///
-/// When `ascii_only` or `no_color` is set, returns the accessible ASCII emblem with
-/// identical `18x9` dimensions.
+/// When `ascii_only` or `no_color` is set, returns the accessible ASCII wordmark with
+/// identical `70x6` dimensions.
 #[must_use]
 pub fn render_logo_ratatui(ascii_only: bool, no_color: bool) -> Vec<Line<'static>> {
     if ascii_only || no_color {
@@ -176,7 +247,7 @@ pub fn render_logo_ratatui(ascii_only: bool, no_color: bool) -> Vec<Line<'static
     lines
 }
 
-/// Render the `REFORGE` logo as a 24-bit TrueColor ANSI string for direct CLI terminal printing.
+/// Render the full `REFORGE` wordmark as a 24-bit TrueColor ANSI string for direct CLI terminal printing.
 ///
 /// Respects `NO_COLOR` and `ascii_only`. Every cell reproduces the exact RGB pixel pair
 /// from [`canonical_pixels`].
@@ -194,7 +265,7 @@ pub fn render_logo_ansi_with_color_flag(ascii_only: bool, no_color: bool) -> Str
     }
 
     let grid = canonical_pixels();
-    let mut out = String::with_capacity(2560);
+    let mut out = String::with_capacity(8192);
 
     for row_pair in 0..LOGO_TERM_ROWS {
         if row_pair > 0 {
@@ -229,8 +300,8 @@ pub fn render_logo_ansi_with_color_flag(ascii_only: bool, no_color: bool) -> Str
     out
 }
 
-/// Render a complete CLI session startup banner placing the pixel-perfect logo side-by-side
-/// with the `REFORGE` brand header and live session metadata.
+/// Render a complete CLI session startup banner showing the full pixel-perfect `REFORGE`
+/// wordmark above a crisp subtitle & live session telemetry strip.
 #[must_use]
 pub fn render_cli_session_banner(
     version: &str,
@@ -240,50 +311,32 @@ pub fn render_cli_session_banner(
 ) -> String {
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let logo_str = render_logo_ansi_with_color_flag(ascii_only, no_color);
-    let logo_rows: Vec<&str> = logo_str.lines().collect();
 
-    let (title_styled, sub_styled, meta_prefix, reset) = if ascii_only || no_color {
-        (format!("REFORGE  v{version}"), subtitle.to_owned(), "", "")
-    } else {
-        (
-            format!(
-                "\x1b[1;38;2;56;211;248mRE\x1b[1;38;2;245;158;11mFORGE\x1b[0m  \x1b[38;2;148;163;184mv{version}\x1b[0m"
-            ),
-            format!("\x1b[38;2;224;242;254m{subtitle}\x1b[0m"),
-            "\x1b[38;2;148;163;184m",
-            "\x1b[0m",
-        )
-    };
-
-    let mut right_rows: Vec<String> = vec![
-        String::new(),
-        String::new(),
-        title_styled,
-        sub_styled,
-        String::new(),
-    ];
-    for m in meta_lines.iter().take(4) {
-        right_rows.push(format!("{meta_prefix}{m}{reset}"));
-    }
-
-    let blank_left = " ".repeat(LOGO_WIDTH);
     let mut out = String::new();
-    let total = logo_rows.len().max(right_rows.len());
-    for i in 0..total {
-        let left = logo_rows.get(i).copied().unwrap_or(&blank_left);
-        let right = right_rows.get(i).map(String::as_str).unwrap_or("");
+    for line in logo_str.lines() {
         out.push_str("  ");
-        out.push_str(left);
-        if !right.is_empty() {
-            out.push_str("   ");
-            out.push_str(right);
-        }
+        out.push_str(line);
         out.push('\n');
     }
+
+    if ascii_only || no_color {
+        out.push_str(&format!("   v{version}  |  {subtitle}\n"));
+        for m in meta_lines {
+            out.push_str(&format!("   {m}\n"));
+        }
+    } else {
+        out.push_str(&format!(
+            "   \x1b[1;38;2;56;189;248mv{version}\x1b[0m  \x1b[38;2;71;85;105m│\x1b[0m  \x1b[38;2;224;242;254m{subtitle}\x1b[0m\n"
+        ));
+        for m in meta_lines {
+            out.push_str(&format!("   \x1b[38;2;148;163;184m{m}\x1b[0m\n"));
+        }
+    }
+
     out
 }
 
-/// Render a stylized brand wordmark `Line` for Ratatui headers/hero cards.
+/// Render a compact stylized brand wordmark `Line` for narrow viewports and TUI headers.
 #[must_use]
 pub fn render_wordmark_line(version: &str, ascii_only: bool, no_color: bool) -> Line<'static> {
     if ascii_only || no_color {
@@ -309,7 +362,7 @@ pub fn render_wordmark_line(version: &str, ascii_only: bool, no_color: bool) -> 
         Span::styled(
             format!("v{version}"),
             Style::default()
-                .fg(PALETTE_ICE_GLINT.to_ratatui())
+                .fg(PALETTE_ICE_SPECULAR.to_ratatui())
                 .add_modifier(Modifier::BOLD),
         ),
     ])
@@ -324,7 +377,7 @@ pub fn render_logo_svg(scale: u32) -> String {
     let h = (LOGO_HEIGHT as u32) * scale;
     let grid = canonical_pixels();
 
-    let mut svg = String::with_capacity(6144);
+    let mut svg = String::with_capacity(24_576);
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {LOGO_WIDTH} {LOGO_HEIGHT}\" width=\"{w}\" height=\"{h}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"REFORGE Logo\">\n"
     ));
@@ -349,12 +402,11 @@ pub fn render_logo_svg(scale: u32) -> String {
 /// (pure safe Rust, zero external image crates, zero `unsafe`).
 #[must_use]
 pub fn render_logo_png(scale: u32) -> Vec<u8> {
-    let scale = scale.clamp(1, 64) as usize;
+    let scale = scale.clamp(1, 32) as usize;
     let width = LOGO_WIDTH * scale;
     let height = LOGO_HEIGHT * scale;
     let grid = canonical_pixels();
 
-    // Build raw filtered scanlines (filter type 0 = None per row).
     let row_stride = 1 + width * 4;
     let mut raw = Vec::with_capacity(height * row_stride);
     let mut scanline = Vec::with_capacity(row_stride);
@@ -378,7 +430,7 @@ pub fn render_logo_png(scale: u32) -> Vec<u8> {
     let zlib = wrap_zlib_stored(&raw);
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&(width as u32).to_be_bytes());
@@ -465,13 +517,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_grid_dimensions_and_proportions_are_exact() {
-        assert_eq!(LOGO_WIDTH, LOGO_HEIGHT, "Canvas must be 1:1 square");
-        assert_eq!(LOGO_GRID.len(), LOGO_HEIGHT);
-        for (y, row) in LOGO_GRID.iter().enumerate() {
-            assert_eq!(row.len(), LOGO_WIDTH, "Row {y} width mismatch");
+    fn canonical_wordmark_dimensions_and_centering_are_exact() {
+        for &(glyph, _) in &WORDMARK_GLYPHS {
+            assert_eq!(glyph.len(), 10);
+            for row in glyph {
+                assert_eq!(row.len(), 8);
+            }
         }
-        // Verify horizontal & vertical centering of active bounding box
         let pixels = canonical_pixels();
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (LOGO_WIDTH, 0, LOGO_HEIGHT, 0);
         for (y, row) in pixels.iter().enumerate() {
@@ -484,12 +536,8 @@ mod tests {
                 }
             }
         }
-        let left_margin = min_x;
-        let right_margin = LOGO_WIDTH - 1 - max_x;
-        let top_margin = min_y;
-        let bottom_margin = LOGO_HEIGHT - 1 - max_y;
-        assert_eq!(left_margin, right_margin, "Emblem must be horizontally centered");
-        assert_eq!(top_margin, bottom_margin, "Emblem must be vertically centered");
+        assert_eq!(min_x, LOGO_WIDTH - 1 - max_x, "Wordmark must be horizontally centered");
+        assert_eq!(min_y, LOGO_HEIGHT - 1 - max_y, "Wordmark must be vertically centered");
     }
 
     #[test]
@@ -545,7 +593,6 @@ mod tests {
                     let sgr = &after_esc[..m_pos];
                     rest = &after_esc[m_pos + 1..];
                     if rest.is_empty() {
-                        // trailing reset \x1b[0m
                         break;
                     }
                     let ch = rest.chars().next().expect("glyph after SGR");
@@ -601,8 +648,8 @@ mod tests {
     fn svg_and_png_match_canonical_pixels_100_percent() {
         let canonical = canonical_pixels();
 
-        let svg = render_logo_svg(16);
-        assert!(svg.contains("viewBox=\"0 0 18 18\""));
+        let svg = render_logo_svg(LOGO_DEFAULT_SCALE);
+        assert!(svg.contains("viewBox=\"0 0 70 12\""));
         let mut svg_count = 0usize;
         for (y, row) in canonical.iter().enumerate() {
             for (x, cell) in row.iter().enumerate() {
