@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering"
-license = "MIT OR Apache-2.0"
+license = "MIT"
+repository = "https://github.com/atrisorb/reforge"
+homepage = "https://github.com/atrisorb/reforge"
+readme = "README.md"
 keywords = ["cli", "tui", "llm", "agent", "reverse-engineering"]
 categories = ["command-line-utilities", "development-tools"]
 
