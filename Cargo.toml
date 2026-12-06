@@ -63,3 +63,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[target."cfg(windows)".dependencies]
+windows-registry = "0.101"

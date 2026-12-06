@@ -735,7 +735,7 @@ fn craft_search_dirs() -> Vec<PathBuf> {
 }
 
 fn find_craft_binary(binaries: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(p) = binaries.iter().find_map(|b| which::which(b).ok()) {
+    if let Some(p) = binaries.iter().find_map(|b| crate::re::tools::find_on_path(b)) {
         return Some(p);
     }
     for dir in search_dirs {

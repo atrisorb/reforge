@@ -411,9 +411,20 @@ pub fn run_interactive_preflight(
                     writeln!(out, "   Command: {cmd}")?;
                     out.flush()?;
                     let ok = run_shell_install(cmd, &env.shell);
-                    if ok {
-                        writeln!(out, "   [OK] {} installed.", item.name)?;
+                    // The exit code only says the command ran: look for the tool again.
+                    let verified = ok
+                        && env
+                            .reprobe_tool(&item.id)
+                            .is_some_and(|t| t.is_installed());
+                    if verified {
+                        writeln!(out, "   [OK] {} installed and verified.", item.name)?;
                         installed_tools.push(item.id.clone());
+                    } else if ok {
+                        writeln!(
+                            out,
+                            "   [WARN] The command finished, but {} was not found afterwards (fallback: {}).",
+                            item.name, item.fallback
+                        )?;
                     } else {
                         writeln!(
                             out,

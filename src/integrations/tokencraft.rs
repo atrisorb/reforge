@@ -282,7 +282,7 @@ impl TokenCraftClient {
 }
 
 fn discover_tokencraft_binary() -> Option<PathBuf> {
-    if let Ok(p) = which::which("tokencraft") {
+    if let Some(p) = crate::re::tools::find_on_path("tokencraft") {
         return Some(p);
     }
     let home = dirs::home_dir()?;

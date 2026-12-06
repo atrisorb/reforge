@@ -86,9 +86,8 @@ impl AutoCraftBridge {
         let cli_path = find_autocraft_bin("autocraft");
         let server_path = find_autocraft_bin("autocraft-server");
         let mirror_db_path = discover_mirror_db();
-        let repo_status_app_path = which::which("craft-repo-status")
-            .ok()
-            .or_else(|| which::which("craft-status").ok());
+        let repo_status_app_path = crate::re::tools::find_on_path("craft-repo-status")
+            .or_else(|| crate::re::tools::find_on_path("craft-status"));
 
         Self {
             cli_path,
@@ -111,7 +110,7 @@ impl AutoCraftBridge {
 
         let mut tables = Vec::new();
         if valid_sqlite_header
-            && let Ok(sqlite_bin) = which::which("sqlite3")
+            && let Some(sqlite_bin) = crate::re::tools::find_on_path("sqlite3")
         {
             let uri = format!("file:{}?mode=ro", path.display());
             if let Ok(Ok(out)) = tokio::time::timeout(
@@ -264,10 +263,17 @@ impl AutoCraftBridge {
 }
 
 fn find_autocraft_bin(name: &str) -> Option<PathBuf> {
-    if let Ok(p) = which::which(name) {
+    if let Some(p) = crate::re::tools::find_on_path(name) {
         return Some(p);
     }
     let home = dirs::home_dir()?;
+    // A cloned checkout with dependencies installed: the package declares `src/cli.ts`
+    // as its entry point (run with `node`), and does not link it into `node_modules/.bin`.
+    let checkout = home.join(".autocraft");
+    let entry_point = checkout.join("src").join("cli.ts");
+    if checkout.join("node_modules").is_dir() && entry_point.is_file() {
+        return Some(entry_point);
+    }
     let candidates = if cfg!(windows) {
         vec![
             home.join(".autocraft")

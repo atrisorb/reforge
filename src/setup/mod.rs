@@ -144,8 +144,15 @@ pub fn run_interactive_setup(
             writeln!(stdout, "  Unlocks  : {}", tool.purpose)?;
             writeln!(stdout, "  Fallback : {}", tool.fallback)?;
 
+            // Asking winget takes a second or two: say so instead of pausing silently.
+            let ask_winget = tool.installed_path.is_none()
+                && tool.install_command.as_deref().is_some_and(|c| winget_package_id(c).is_some());
+            if ask_winget {
+                writeln!(stdout, "  Checking : whether winget already lists this package...")?;
+                stdout.flush()?;
+            }
             match &tool.install_command {
-                Some(cmd) if tool.installed_path.is_none() && package_manager_lists(cmd) => {
+                Some(cmd) if ask_winget && package_manager_lists(cmd) => {
                     // Never reinstall on top of an existing package: say what is known.
                     writeln!(
                         stdout,
@@ -377,6 +384,51 @@ pub(crate) enum InstallResult {
     AlreadyInstalled,
 }
 
+/// Wrap an install recipe for `powershell -Command` / `pwsh -Command`.
+///
+/// `-Command` flattens every native failure to exit code 1, so the script hands back the
+/// real code (needed to tell "already installed" from a failed install). Recipes chained
+/// with `&&` / `||` are rewritten as `if ($LASTEXITCODE ...)` steps, because Windows
+/// PowerShell 5.1 - the only PowerShell on a stock Windows - cannot parse those operators.
+/// Chains are evaluated left to right, as every shell does.
+fn powershell_script(cmd: &str) -> String {
+    let mut steps: Vec<(&str, &str)> = Vec::new(); // (operator before the step, step)
+    let mut rest = cmd;
+    let mut op = "";
+    loop {
+        let next = [" && ", " || "]
+            .iter()
+            .filter_map(|sep| rest.find(sep).map(|at| (at, *sep)))
+            .min_by_key(|(at, _)| *at);
+        match next {
+            Some((at, sep)) => {
+                steps.push((op, rest[..at].trim()));
+                op = sep.trim();
+                rest = &rest[at + sep.len()..];
+            }
+            None => {
+                steps.push((op, rest.trim()));
+                break;
+            }
+        }
+    }
+    if steps.len() == 1 {
+        return format!(
+            "$global:LASTEXITCODE = 0; {cmd}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit 0"
+        );
+    }
+    let mut script = String::from("$global:LASTEXITCODE = 0");
+    for (op, step) in steps {
+        match op {
+            "&&" => script.push_str(&format!("; if ($LASTEXITCODE -eq 0) {{ {step} }}")),
+            "||" => script.push_str(&format!("; if ($LASTEXITCODE -ne 0) {{ {step} }}")),
+            _ => script.push_str(&format!("; {step}")),
+        }
+    }
+    script.push_str("; exit $LASTEXITCODE");
+    script
+}
+
 /// winget exit codes that mean "nothing to do": `UPDATE_NOT_APPLICABLE` (0x8A15002B)
 /// and `PACKAGE_ALREADY_INSTALLED` (0x8A150061).
 const WINGET_ALREADY_INSTALLED: [i32; 2] = [0x8A15_002B_u32 as i32, 0x8A15_0061_u32 as i32];
@@ -389,11 +441,7 @@ pub(crate) fn execute_install_command(
         if shell.eq_ignore_ascii_case("cmd") {
             Command::new("cmd").args(["/C", cmd]).status()
         } else {
-            // `-Command` flattens every native failure to exit code 1; hand back the real
-            // code so "already installed" can be told apart from a failed install.
-            let script = format!(
-                "$global:LASTEXITCODE = 0; {cmd}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit 0"
-            );
+            let script = powershell_script(cmd);
             Command::new(shell)
                 .args(["-NoProfile", "-Command", &script])
                 .status()
@@ -417,6 +465,20 @@ pub(crate) fn execute_install_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_chains_are_rewritten_without_pipeline_chain_operators() {
+        let plain = powershell_script("winget install --id X -e");
+        assert!(plain.contains("winget install --id X -e; if (-not $?)"));
+
+        let chained = powershell_script("a 2>$null || b \"x y\" && c && d");
+        assert_eq!(
+            chained,
+            "$global:LASTEXITCODE = 0; a 2>$null; if ($LASTEXITCODE -ne 0) { b \"x y\" }; \
+             if ($LASTEXITCODE -eq 0) { c }; if ($LASTEXITCODE -eq 0) { d }; exit $LASTEXITCODE"
+        );
+        assert!(!chained.contains("&&") && !chained.contains("||"));
+    }
 
     #[test]
     fn winget_id_is_read_from_the_recipe() {

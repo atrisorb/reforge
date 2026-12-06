@@ -236,7 +236,7 @@ impl CraftAnythingBridge {
 }
 
 fn find_binary(names: &[&str]) -> Option<PathBuf> {
-    if let Some(p) = names.iter().find_map(|b| which::which(b).ok()) {
+    if let Some(p) = names.iter().find_map(|b| crate::re::tools::find_on_path(b)) {
         return Some(p);
     }
     if let Some(home) = dirs::home_dir() {

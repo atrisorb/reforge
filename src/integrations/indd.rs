@@ -51,7 +51,7 @@ impl InddCliBridge {
     /// Discover `indd` on `PATH` or `~/.cargo/bin`.
     #[must_use]
     pub fn discover() -> Self {
-        let mut binary_path = which::which("indd").ok();
+        let mut binary_path = crate::re::tools::find_on_path("indd");
         if binary_path.is_none()
             && let Some(home) = dirs::home_dir()
         {

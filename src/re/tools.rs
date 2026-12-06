@@ -10,7 +10,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Detected system or language package manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,15 +174,37 @@ impl EnvironmentProbe {
         let os = std::env::consts::OS.to_owned();
         let arch = std::env::consts::ARCH.to_owned();
         let shell = detect_default_shell();
-        let package_managers = detect_package_managers();
+        let path_index = Arc::new(PathIndex::from_env());
+        store_path_snapshot(&path_index);
+        let package_managers = detect_package_managers_in(&path_index);
         let dw_local = crate::integrations::DriftwatchBridge::discover().server_js_path;
 
-        let tools = tool_catalog()
-            .iter()
-            .map(|entry| {
-                probe_entry(entry, dw_local.as_deref(), probe_versions, &os, &package_managers)
-            })
-            .collect();
+        // One thread per tool: a deep scan runs `--version` on every installed binary and
+        // some take seconds to start (Python entry points, JVM launchers), so probing them
+        // one after another made `doctor` and the setup wizard wait for the sum of them.
+        // Results are collected in catalog order, so the outcome does not depend on timing.
+        let catalog = tool_catalog();
+        let tools = std::thread::scope(|scope| {
+            let handles: Vec<_> = catalog
+                .iter()
+                .map(|entry| {
+                    let (dw, os, pms) = (dw_local.as_deref(), os.as_str(), package_managers.as_slice());
+                    let idx: &PathIndex = &path_index;
+                    scope.spawn(move || probe_entry(entry, dw, idx, probe_versions, os, pms))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(catalog)
+                .map(|(handle, entry)| {
+                    // A panicking probe must not take the scan down, and re-running the
+                    // same code would only panic again: report the tool as not found.
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| build_status(entry, None, None, &os, &package_managers))
+                })
+                .collect()
+        });
 
         Self {
             os,
@@ -200,7 +225,16 @@ impl EnvironmentProbe {
         tool_catalog()
             .iter()
             .find(|e| e.id == id)
-            .map(|e| probe_entry(e, dw_local.as_deref(), true, &self.os, &self.package_managers))
+            .map(|e| {
+                probe_entry(
+                    e,
+                    dw_local.as_deref(),
+                    &PathIndex::from_env(),
+                    true,
+                    &self.os,
+                    &self.package_managers,
+                )
+            })
     }
 
     /// Look up a single tool probe status by ID.
@@ -847,21 +881,193 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
     ]
 }
 
+/// Snapshot of the executables reachable through `PATH`, built by listing each directory
+/// once. Looking a missing binary up with `which` stats every directory times every
+/// `PATHEXT` suffix (about 0.1 s on a long Windows `PATH`) and a scan asks for well over a
+/// hundred names, so lookups are answered from this snapshot instead.
+///
+/// On Windows the snapshot resolves names itself with the shell's rules (first `PATH`
+/// directory wins, then `PATHEXT` order, case-insensitive). Elsewhere it only rules out
+/// names no directory contains and leaves real hits to `which`.
+#[derive(Debug, Default)]
+struct PathIndex {
+    /// Windows: lowercase `name.ext` and bare `name` -> resolved executable.
+    resolved: HashMap<String, PathBuf>,
+    /// Other systems: lowercase name of every file present in a `PATH` directory
+    /// (lowercase because macOS file systems are usually case-insensitive).
+    names: HashSet<String>,
+    /// A `PATH` directory exists but could not be listed, so the snapshot may be missing
+    /// names: misses are then double-checked with `which`.
+    incomplete: bool,
+}
+
+impl PathIndex {
+    fn from_env() -> Self {
+        let pathext =
+            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        Self::from_dirs(
+            std::env::var_os("PATH").iter().flat_map(std::env::split_paths),
+            &pathext,
+            cfg!(windows),
+        )
+    }
+
+    fn from_dirs(dirs: impl Iterator<Item = PathBuf>, pathext: &str, windows: bool) -> Self {
+        let exts: Vec<String> = pathext
+            .split(';')
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let mut index = Self::default();
+        for dir in dirs {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        index.incomplete = true;
+                    }
+                    continue;
+                }
+            };
+            // Best `PATHEXT` rank seen in this directory for each bare name.
+            let mut by_stem: HashMap<String, (usize, PathBuf)> = HashMap::new();
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !windows {
+                    index.names.insert(name.to_lowercase());
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                let Some((stem, ext)) = lower.rsplit_once('.') else {
+                    continue;
+                };
+                let Some(rank) = exts.iter().position(|e| e == ext) else {
+                    continue;
+                };
+                let path = dir.join(name);
+                if is_store_python_stub(&path) {
+                    // Not Python: a placeholder that only advertises the Store page.
+                    continue;
+                }
+                match by_stem.get(stem) {
+                    Some((best, _)) if *best <= rank => {}
+                    _ => {
+                        by_stem.insert(stem.to_owned(), (rank, path.clone()));
+                    }
+                }
+                index.resolved.entry(lower).or_insert(path);
+            }
+            // Earlier `PATH` directories win over later ones.
+            for (stem, (_, path)) in by_stem {
+                index.resolved.entry(stem).or_insert(path);
+            }
+        }
+        index
+    }
+
+    /// Resolve `bin` the way the shell would, or `None` when it is not on `PATH`.
+    fn which(&self, bin: &str) -> Option<PathBuf> {
+        // Anything with a separator is a path, not a name: let `which` decide.
+        if bin.contains(['/', '\\']) {
+            return which::which(bin).ok();
+        }
+        let found = if cfg!(windows) {
+            self.resolved.get(&bin.to_ascii_lowercase()).cloned()
+        } else if self.names.contains(&bin.to_lowercase()) {
+            which::which(bin).ok()
+        } else {
+            None
+        };
+        found.or_else(|| {
+            self.incomplete
+                .then(|| which::which(bin).ok())
+                .flatten()
+                .filter(|p| !is_store_python_stub(p))
+        })
+    }
+}
+
+/// How long a shared `PATH` snapshot may be reused by [`find_on_path`].
+const PATH_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
+
+static PATH_SNAPSHOT: Mutex<Option<(Instant, Arc<PathIndex>)>> = Mutex::new(None);
+
+fn store_path_snapshot(index: &Arc<PathIndex>) {
+    if let Ok(mut guard) = PATH_SNAPSHOT.lock() {
+        *guard = Some((Instant::now(), Arc::clone(index)));
+    }
+}
+
+/// Drop-in for `which::which(bin).ok()` for callers that look up many names in a row
+/// (integration discovery): they share one `PATH` snapshot for up to two seconds instead
+/// of each paying for a full `PATH` walk. [`invalidate_detection_cache`] drops it.
+#[must_use]
+pub fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let cached = PATH_SNAPSHOT.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < PATH_SNAPSHOT_TTL)
+            .map(|(_, index)| Arc::clone(index))
+    });
+    let index = cached.unwrap_or_else(|| {
+        let fresh = Arc::new(PathIndex::from_env());
+        store_path_snapshot(&fresh);
+        fresh
+    });
+    index.which(bin)
+}
+
 fn probe_entry(
     entry: &ToolCatalogEntry,
     dw_local: Option<&Path>,
+    path_index: &PathIndex,
     probe_versions: bool,
     os: &str,
     package_managers: &[PackageManager],
 ) -> ToolProbeStatus {
-    let installed_path = resolve_tool_path(entry, dw_local);
-    let installed_version = if probe_versions {
+    let mut installed_path = resolve_tool_path(entry, dw_local, path_index);
+    let mut installed_version = if probe_versions {
         installed_path
             .as_deref()
             .and_then(|p| probe_tool_version(p, entry.version_args))
     } else {
         None
     };
+
+    // Several copies can be registered (say Blender 3.6 and 5.3 in two custom folders)
+    // and the first one found may be too old: before calling the tool outdated, look for
+    // a registered copy that is new enough and prefer the newest of those.
+    if let (Some(min), Some(found)) = (entry.min_version, installed_version.as_deref())
+        && !semver_ge(found, min)
+    {
+        let best = registered_tool_paths(entry)
+            .into_iter()
+            .filter(|p| Some(p) != installed_path.as_ref())
+            .filter_map(|p| probe_tool_version(&p, entry.version_args).map(|v| (p, v)))
+            .filter(|(_, v)| semver_ge(v, min))
+            .reduce(|best, cand| if semver_ge(&best.1, &cand.1) { best } else { cand });
+        if let Some((path, version)) = best {
+            installed_path = Some(path);
+            installed_version = Some(version);
+        }
+    }
+
+    build_status(entry, installed_path, installed_version, os, package_managers)
+}
+
+fn build_status(
+    entry: &ToolCatalogEntry,
+    installed_path: Option<PathBuf>,
+    installed_version: Option<String>,
+    os: &str,
+    package_managers: &[PackageManager],
+) -> ToolProbeStatus {
     let version_satisfied = match (&installed_path, entry.min_version, &installed_version) {
         (None, _, _) => false,
         // Found on disk; don't force a reinstall when the version cannot be parsed.
@@ -885,18 +1091,96 @@ fn probe_entry(
     }
 }
 
-/// True for a regular file and, on Windows, for an MSIX *app execution alias* (a
-/// reparse point under `WindowsApps` that `Path::is_file` refuses to follow).
+/// True when `dir` is a per-user `...\Microsoft\WindowsApps` folder, where Windows keeps
+/// the execution aliases of MSIX / Store packages.
+fn is_windows_apps_dir(dir: &Path) -> bool {
+    let mut parts = dir.components().rev().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+    parts.next().as_deref() == Some("windowsapps") && parts.next().as_deref() == Some("microsoft")
+}
+
+/// Windows ships `python.exe` / `python3.exe` placeholders in `WindowsApps` that only
+/// print "Python was not found" and point at the Store. They become real aliases once a
+/// Store Python is installed, which also creates a `PythonSoftwareFoundation.Python*`
+/// folder next to them: without that folder the file is not Python.
+fn is_store_python_stub(p: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let is_python = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("python"));
+    let Some(dir) = p.parent().filter(|d| is_python && is_windows_apps_dir(d)) else {
+        return false;
+    };
+    let store_python_installed = std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("pythonsoftwarefoundation.python")
+        })
+    });
+    !store_python_installed
+}
+
+/// An MSIX *app execution alias*: a reparse point directly inside `WindowsApps` that
+/// `Path::is_file` cannot follow although the shell launches it fine.
+#[cfg(windows)]
+fn is_app_execution_alias(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    p.parent().is_some_and(is_windows_apps_dir)
+        && std::fs::symlink_metadata(p).is_ok_and(|m| {
+            !m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        })
+}
+
+#[cfg(not(windows))]
+fn is_app_execution_alias(_p: &Path) -> bool {
+    false
+}
+
+/// True for an existing regular file (a link must resolve to one) and for a Windows app
+/// execution alias; never for the Store's Python placeholder.
 fn is_launchable_file(p: &Path) -> bool {
-    p.is_file() || (cfg!(windows) && std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+    !is_store_python_stub(p) && (p.is_file() || is_app_execution_alias(p))
+}
+
+/// Every copy of the tool that Windows has registered in an install folder, in registry
+/// order. Empty on other systems and for tools without a known in-folder layout.
+fn registered_tool_paths(entry: &ToolCatalogEntry) -> Vec<PathBuf> {
+    let rel_paths = windows_install_rel_paths(entry.id);
+    if !cfg!(windows) || rel_paths.is_empty() {
+        return Vec::new();
+    }
+    let index = windows_install_index();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in &index.roots {
+        for rel in rel_paths {
+            let cand = root.join(rel);
+            if is_launchable_file(&cand) && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
 }
 
 /// Deep cross-platform path resolution: checks `PATH` first, then OS-standard
 /// application/SDK install paths (Android SDK, Blender, Unity Hub/Editor, Godot,
 /// Ghidra, RenderDoc, LLVM, Wireshark, radare2/rizin, Homebrew, Cargo, Scoop,
 /// .NET tools, uv/npm global bins, local Driftwatch).
-fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Option<PathBuf> {
-    if let Some(found) = entry.binaries.iter().find_map(|b| which::which(b).ok()) {
+fn resolve_tool_path(
+    entry: &ToolCatalogEntry,
+    dw_local: Option<&Path>,
+    path_index: &PathIndex,
+) -> Option<PathBuf> {
+    if let Some(found) = entry
+        .binaries
+        .iter()
+        .find_map(|b| path_index.which(b).filter(|p| !is_store_python_stub(p)))
+    {
         return Some(found);
     }
 
@@ -1402,7 +1686,7 @@ fn windows_install_rel_paths(tool_id: &str) -> &'static [&'static str] {
     }
 }
 
-/// What Windows itself records about installed software, read with `reg query`.
+/// What Windows itself records about installed software, read from the registry.
 #[derive(Debug, Default)]
 struct WindowsInstallIndex {
     /// Install folders: `InstallLocation` plus the folder of each `DisplayIcon`, from the
@@ -1416,96 +1700,124 @@ struct WindowsInstallIndex {
 
 static WINDOWS_INDEX: Mutex<Option<Arc<WindowsInstallIndex>>> = Mutex::new(None);
 
-/// Forget the cached registry snapshot so the next probe sees freshly installed software.
+/// Forget the cached registry and `PATH` snapshots so the next probe sees freshly
+/// installed software.
 pub fn invalidate_detection_cache() {
     if let Ok(mut guard) = WINDOWS_INDEX.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = PATH_SNAPSHOT.lock() {
         *guard = None;
     }
 }
 
 fn windows_install_index() -> Arc<WindowsInstallIndex> {
     let Ok(mut guard) = WINDOWS_INDEX.lock() else {
-        return Arc::new(build_windows_install_index());
+        return Arc::new(read_windows_install_index());
     };
-    Arc::clone(guard.get_or_insert_with(|| Arc::new(build_windows_install_index())))
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(read_windows_install_index())))
 }
 
-fn reg_query(args: &[&str]) -> Vec<(String, String)> {
-    Command::new("reg")
-        .arg("query")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| parse_reg_values(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+#[cfg(not(windows))]
+fn read_windows_install_index() -> WindowsInstallIndex {
+    WindowsInstallIndex::default()
 }
 
-fn build_windows_install_index() -> WindowsInstallIndex {
-    let mut index = WindowsInstallIndex::default();
-    if !cfg!(windows) {
-        return index;
-    }
+/// Read the index with the registry API: values come back as UTF-16, so folders with
+/// accented or other non-ASCII names survive (console tools answer in the OEM code page).
+#[cfg(windows)]
+fn read_windows_install_index() -> WindowsInstallIndex {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+
     const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     const UNINSTALL_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
     const APP_PATHS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
 
-    let mut push_root = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !index.roots.contains(&p) {
-            index.roots.push(p);
-        }
-    };
-    for key in [
-        format!(r"HKLM\{UNINSTALL}"),
-        format!(r"HKLM\{UNINSTALL_32}"),
-        format!(r"HKCU\{UNINSTALL}"),
-    ] {
-        for (_, value) in reg_query(&[&key, "/s", "/v", "InstallLocation"]) {
-            push_root(PathBuf::from(value));
-        }
-        for (_, value) in reg_query(&[&key, "/s", "/v", "DisplayIcon"]) {
-            // `C:\App\app.exe,0` -> `C:\App`
-            let file = value.rsplit_once(',').map_or(value.as_str(), |(f, idx)| {
-                if idx.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) {
-                    f
-                } else {
-                    value.as_str()
-                }
-            });
-            if let Some(dir) = Path::new(file.trim().trim_matches('"')).parent() {
-                push_root(dir.to_path_buf());
-            }
-        }
-    }
+    // `REG_EXPAND_SZ` data keeps its `%ProgramFiles%`-style references: expand them.
+    let clean = |raw: &str| expand_percent_vars(raw.trim().trim_matches('"'));
+    let mut index = WindowsInstallIndex::default();
 
-    for hive in ["HKLM", "HKCU"] {
-        let key = format!(r"{hive}\{APP_PATHS}");
-        for (subkey, value) in reg_query(&[&key, "/s", "/ve"]) {
-            // Only `App Paths\<name>.exe` itself, not deeper subkeys.
-            let Some((parent, name)) = subkey.rsplit_once('\\') else {
+    for (hive, path) in [
+        (LOCAL_MACHINE, UNINSTALL),
+        (LOCAL_MACHINE, UNINSTALL_32),
+        (CURRENT_USER, UNINSTALL),
+    ] {
+        let Ok(key) = hive.open(path) else {
+            continue;
+        };
+        let Ok(subkeys) = key.keys() else {
+            continue;
+        };
+        for name in subkeys {
+            let Ok(app) = key.open(&name) else {
                 continue;
             };
-            if parent.ends_with("App Paths") {
-                index.app_paths.push((name.to_ascii_lowercase(), PathBuf::from(value)));
+            let location = app.get_string("InstallLocation").ok().map(|v| PathBuf::from(clean(&v)));
+            let icon_dir = app
+                .get_string("DisplayIcon")
+                .ok()
+                .and_then(|v| display_icon_dir(&expand_percent_vars(&v)));
+            for root in [location, icon_dir].into_iter().flatten() {
+                if !root.as_os_str().is_empty() && !index.roots.contains(&root) {
+                    index.roots.push(root);
+                }
             }
         }
     }
 
-    for key in [
-        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        r"HKCU\Environment",
-    ] {
-        for (_, value) in reg_query(&[key, "/v", "Path"]) {
-            for dir in value.split(';').map(str::trim).filter(|d| !d.is_empty()) {
-                let dir = PathBuf::from(expand_percent_vars(dir));
-                if !index.path_dirs.contains(&dir) {
-                    index.path_dirs.push(dir);
+    for hive in [LOCAL_MACHINE, CURRENT_USER] {
+        let Ok(key) = hive.open(APP_PATHS) else {
+            continue;
+        };
+        let Ok(subkeys) = key.keys() else {
+            continue;
+        };
+        for name in subkeys {
+            // The default value of `App Paths\<name>.exe` is the executable itself.
+            if let Ok(exe) = key.open(&name).and_then(|k| k.get_string("")) {
+                let exe = clean(&exe);
+                if !exe.is_empty() {
+                    index.app_paths.push((name.to_ascii_lowercase(), PathBuf::from(exe)));
                 }
+            }
+        }
+    }
+
+    let machine_env = LOCAL_MACHINE.open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    let user_env = CURRENT_USER.open("Environment");
+    for value in [machine_env, user_env]
+        .into_iter()
+        .filter_map(|key| key.and_then(|k| k.get_string("Path")).ok())
+    {
+        for dir in value.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+            let dir = PathBuf::from(clean(dir));
+            if !index.path_dirs.contains(&dir) {
+                index.path_dirs.push(dir);
             }
         }
     }
     index
+}
+
+/// Folder of a `DisplayIcon` value: `"C:\App\app.exe",0`, `C:\App\app.exe,-101` or a
+/// bare path (which may itself contain commas).
+fn display_icon_dir(value: &str) -> Option<PathBuf> {
+    let value = value.trim();
+    let file = if let Some(rest) = value.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        match value.rsplit_once(',') {
+            Some((file, idx))
+                if !idx.trim().is_empty()
+                    && idx.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) =>
+            {
+                file
+            }
+            _ => value,
+        }
+    };
+    let dir = Path::new(file.trim()).parent()?;
+    (!dir.as_os_str().is_empty()).then(|| dir.to_path_buf())
 }
 
 /// Expand `%NAME%` references from the process environment (unknown names are kept).
@@ -1538,35 +1850,6 @@ fn expand_percent_vars(s: &str) -> String {
     out
 }
 
-/// Parse `reg query` output into `(key, value data)` pairs, skipping empty values. The
-/// value name is not returned: callers always query a single name (`/v X` or `/ve`).
-fn parse_reg_values(reg_output: &str) -> Vec<(String, String)> {
-    let mut key = String::new();
-    let mut out = Vec::new();
-    for line in reg_output.lines() {
-        if line.starts_with("HKEY_") {
-            line.trim_end().clone_into(&mut key);
-            continue;
-        }
-        if !line.starts_with("    ") {
-            continue;
-        }
-        // `    <name>    REG_<TYPE>    <data>`; the name may contain spaces or be localized.
-        let Some(pos) = line.find("    REG_") else {
-            continue;
-        };
-        let after_type = &line[pos + 4..];
-        let Some((_, data)) = after_type.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let data = data.trim().trim_matches('"');
-        if !data.is_empty() {
-            out.push((key.clone(), data.to_owned()));
-        }
-    }
-    out
-}
-
 /// Shell prefix that clones `url` into `<home>/<dir>` only when no checkout exists there
 /// yet, so re-running an install recipe never fails on a non-empty destination.
 fn clone_once(url: &str, dir: &str, os: &str) -> String {
@@ -1579,23 +1862,98 @@ fn clone_once(url: &str, dir: &str, os: &str) -> String {
     }
 }
 
+/// Upper bound for one `--version` call. A tool that has not answered by then keeps its
+/// "installed, version unknown" status instead of blocking the whole scan.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Kill `child` together with everything it started. Launchers such as `.cmd` shims hand
+/// the work to `node`, `java` or `python`; killing only the launcher would leave those
+/// running.
+fn kill_process_tree(child: &mut std::process::Child) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `binary args` with no stdin and return stdout + stderr, or `None` when it cannot
+/// be started or is still running after `timeout` (its whole process tree is then killed).
+fn run_with_timeout(binary: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    type Shared = Arc<Mutex<Vec<u8>>>;
+
+    /// Collect a pipe into a shared buffer as data arrives; the receiver fires at EOF.
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> (Shared, std::sync::mpsc::Receiver<()>) {
+        let buf: Shared = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let sink = Arc::clone(&buf);
+            // Detached on purpose: a process that outlives its launcher can keep the pipe
+            // open, and the scan must not wait for it.
+            std::thread::spawn(move || {
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = sink.lock() {
+                                guard.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(());
+            });
+        }
+        (buf, rx)
+    }
+
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let (stdout, stdout_done) = drain(child.stdout.take());
+    let (stderr, stderr_done) = drain(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                kill_process_tree(&mut child);
+                return None;
+            }
+        }
+    }
+    // The process is gone. Normally both pipes are at EOF already; if something it started
+    // still holds one open, wait briefly (once, for both) and use what has been written.
+    let grace_end = Instant::now() + Duration::from_secs(2);
+    for done in [stdout_done, stderr_done] {
+        let _ = done.recv_timeout(grace_end.saturating_duration_since(Instant::now()));
+    }
+    let take = |buf: &Shared| buf.lock().map(|g| g.clone()).unwrap_or_default();
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&take(&stdout)),
+        String::from_utf8_lossy(&take(&stderr))
+    ))
+}
+
 /// Extract the first `X.Y` or `X.Y.Z` semantic version emitted by `binary version_args`.
 fn probe_tool_version(binary: &Path, args: &[&str]) -> Option<String> {
     if args.is_empty() {
         return None;
     }
-    let output = Command::new(binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let combined = run_with_timeout(binary, args, VERSION_PROBE_TIMEOUT)?;
     static VER_RE: OnceLock<Regex> = OnceLock::new();
     let ver_re = VER_RE
         .get_or_init(|| Regex::new(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)").expect("valid version regex"));
@@ -1645,6 +2003,10 @@ pub fn detect_default_shell() -> String {
 /// Detect available system and language package managers on this host.
 #[must_use]
 pub fn detect_package_managers() -> Vec<PackageManager> {
+    detect_package_managers_in(&PathIndex::from_env())
+}
+
+fn detect_package_managers_in(path_index: &PathIndex) -> Vec<PackageManager> {
     let candidates = [
         PackageManager::Winget,
         PackageManager::Scoop,
@@ -1662,7 +2024,7 @@ pub fn detect_package_managers() -> Vec<PackageManager> {
     ];
     candidates
         .into_iter()
-        .filter(|pm| which::which(pm.binary()).is_ok())
+        .filter(|pm| path_index.which(pm.binary()).is_some())
         .collect()
 }
 
@@ -2008,21 +2370,158 @@ mod tests {
     }
 
     #[test]
-    fn reg_query_values_are_parsed() {
-        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\{BCCB}\r\n    InstallLocation    REG_SZ    F:\\Programmi\\Blender\\\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Empty\r\n    InstallLocation    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\App Paths\\my app.exe\r\n    (Predefinito)    REG_EXPAND_SZ    \"C:\\Program Files\\My App\\my app.exe\"\r\n\r\nFine della ricerca: trovate 3 corrispondenze.\r\n";
-        assert_eq!(
-            parse_reg_values(sample),
-            vec![
-                (
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\X\Uninstall\{BCCB}".to_owned(),
-                    r"F:\Programmi\Blender\".to_owned()
-                ),
-                (
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\X\App Paths\my app.exe".to_owned(),
-                    r"C:\Program Files\My App\my app.exe".to_owned()
-                ),
-            ]
+    fn display_icon_values_yield_their_folder() {
+        let dir = |v: &str| display_icon_dir(v);
+        assert_eq!(dir(r"C:\App\app.exe,0"), Some(PathBuf::from(r"C:\App")));
+        assert_eq!(dir(r"C:\App\app.exe,-101"), Some(PathBuf::from(r"C:\App")));
+        assert_eq!(dir(r#""C:\a,b\app.exe",0"#), Some(PathBuf::from(r"C:\a,b")));
+        assert_eq!(dir(r"C:\a,b\app.exe"), Some(PathBuf::from(r"C:\a,b")));
+        assert_eq!(dir(r"  C:\Program Files\qemu\qemu-uninstall.exe "), Some(PathBuf::from(r"C:\Program Files\qemu")));
+        assert_eq!(dir("app.ico"), None);
+        assert_eq!(dir(""), None);
+    }
+
+    #[test]
+    fn store_python_placeholder_and_dangling_links_are_not_tools() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps = tmp.path().join("Microsoft").join("WindowsApps");
+        std::fs::create_dir_all(&apps).expect("mkdir");
+        assert!(is_windows_apps_dir(&apps));
+        assert!(!is_windows_apps_dir(tmp.path()));
+
+        let python = apps.join("python3.exe");
+        let other = apps.join("unityhub.exe");
+        std::fs::write(&python, b"").expect("write");
+        std::fs::write(&other, b"").expect("write");
+        // Missing files and directories are never launchable.
+        assert!(!is_launchable_file(&apps.join("gone.exe")));
+        assert!(!is_launchable_file(&apps));
+        assert!(is_launchable_file(&other));
+        if cfg!(windows) {
+            // No Store Python package folder next to it: a placeholder, not Python.
+            assert!(is_store_python_stub(&python));
+            assert!(!is_launchable_file(&python));
+            let idx = PathIndex::from_dirs([apps.clone()].into_iter(), ".EXE", true);
+            assert_eq!(idx.resolved.get("python3"), None);
+            assert_eq!(idx.resolved.get("unityhub"), Some(&other));
+
+            std::fs::create_dir_all(apps.join("PythonSoftwareFoundation.Python.3.14_qbz5n2kfra8p0"))
+                .expect("mkdir");
+            assert!(!is_store_python_stub(&python));
+            assert!(is_launchable_file(&python));
+        }
+        // A python.exe anywhere else is never treated as the placeholder.
+        let real = tmp.path().join("python.exe");
+        std::fs::write(&real, b"").expect("write");
+        assert!(!is_store_python_stub(&real));
+    }
+
+    #[test]
+    fn run_with_timeout_returns_output_and_kills_slow_processes() {
+        let cargo = which::which("cargo").expect("cargo on PATH");
+        let out = run_with_timeout(&cargo, &["--version"], Duration::from_secs(60))
+            .expect("cargo --version answers");
+        assert!(out.contains("cargo "));
+        assert!(probe_tool_version(&cargo, &["--version"]).is_some());
+
+        // A process that outlives the timeout is killed and reported as "no answer".
+        let (bin, args): (&str, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let slow = which::which(bin).expect("slow helper on PATH");
+        let started = Instant::now();
+        assert_eq!(run_with_timeout(&slow, args, Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(run_with_timeout(Path::new("no-such-binary-42"), &[], Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn scans_list_every_catalog_tool_in_catalog_order() {
+        let env = EnvironmentProbe::scan(PathBuf::from("."));
+        let ids: Vec<&str> = env.tools.iter().map(|t| t.id.as_str()).collect();
+        let expected: Vec<&str> = tool_catalog().iter().map(|e| e.id).collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// Same file, ignoring the letter case Windows does not care about.
+    fn same_path(a: Option<PathBuf>, b: Option<PathBuf>) -> bool {
+        let norm = |p: Option<PathBuf>| {
+            p.map(|p| {
+                let s = p.to_string_lossy().replace('/', "\\");
+                if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+            })
+        };
+        norm(a) == norm(b)
+    }
+
+    #[test]
+    fn path_index_agrees_with_which() {
+        let idx = PathIndex::from_env();
+        assert!(idx.which("cargo").is_some());
+        assert!(same_path(idx.which("cargo"), which::which("cargo").ok()));
+        assert_eq!(idx.which("definitely-not-a-real-binary-42"), None);
+        assert_eq!(find_on_path("definitely-not-a-real-binary-42"), None);
+        assert!(same_path(find_on_path("cargo"), which::which("cargo").ok()));
+        if cfg!(windows) {
+            // Case and extension are irrelevant on Windows, exactly as for `which`.
+            assert!(idx.which("CARGO.EXE").is_some());
+            assert!(same_path(idx.which("CARGO.EXE"), which::which("CARGO.EXE").ok()));
+        }
+        // Every catalog binary and package manager resolves like `which` does.
+        let extra = [
+            "winget", "scoop", "choco", "brew", "apt", "dnf", "pacman", "cargo", "pnpm", "npm",
+            "dotnet", "uv", "pip", "pwsh", "git", "node", "sqlite3",
+        ];
+        let catalog_bins = tool_catalog().iter().flat_map(|e| e.binaries.iter().copied());
+        for bin in catalog_bins.chain(extra) {
+            // Like `which`, except that the Store's Python placeholder is skipped.
+            let expected = which::which_all(bin)
+                .ok()
+                .and_then(|mut all| all.find(|p| !is_store_python_stub(p)));
+            assert!(
+                same_path(idx.which(bin), expected.clone()),
+                "{bin}: index={:?} which={expected:?}",
+                idx.which(bin)
+            );
+        }
+    }
+
+    #[test]
+    fn path_index_follows_path_order_then_pathext_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (first, second) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(&first).expect("mkdir");
+        std::fs::create_dir_all(&second).expect("mkdir");
+        for (dir, name) in [
+            (&first, "tool.cmd"),
+            (&first, "tool.exe"),
+            (&first, "notes.txt"),
+            (&first, "plain"),
+            (&second, "tool.com"),
+            (&second, "other.bat"),
+        ] {
+            std::fs::write(dir.join(name), b"").expect("write");
+        }
+        std::fs::create_dir_all(first.join("folder.exe")).expect("mkdir");
+
+        let idx = PathIndex::from_dirs(
+            [first.clone(), tmp.path().join("missing"), second.clone()].into_iter(),
+            ".COM;.EXE;.BAT;.CMD",
+            true,
         );
+        let get = |k: &str| idx.resolved.get(k).cloned();
+        // First directory wins even though `.com` ranks higher in the second one.
+        assert_eq!(get("tool"), Some(first.join("tool.exe")));
+        assert_eq!(get("tool.cmd"), Some(first.join("tool.cmd")));
+        assert_eq!(get("tool.com"), Some(second.join("tool.com")));
+        assert_eq!(get("other"), Some(second.join("other.bat")));
+        // Not executables: wrong extension, no extension, a directory.
+        assert_eq!(get("notes"), None);
+        assert_eq!(get("notes.txt"), None);
+        assert_eq!(get("plain"), None);
+        assert_eq!(get("folder"), None);
     }
 
     #[test]
