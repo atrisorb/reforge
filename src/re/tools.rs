@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Detected system or language package manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,37 +177,7 @@ impl EnvironmentProbe {
         let tools = tool_catalog()
             .iter()
             .map(|entry| {
-                let installed_path = resolve_tool_path(entry, dw_local.as_deref());
-                let installed_version = if probe_versions {
-                    installed_path
-                        .as_deref()
-                        .and_then(|p| probe_tool_version(p, entry.version_args))
-                } else {
-                    None
-                };
-                let version_satisfied = match (&installed_path, entry.min_version, &installed_version) {
-                    (None, _, _) => false,
-                    (Some(_), None, _) => true,
-                    (Some(_), Some(_), None) => true, // Found on disk; don't force reinstall if version unparseable
-                    (Some(_), Some(min), Some(found)) => semver_ge(found, min),
-                };
-                let install_command = resolve_install_command(entry.id, &os, &package_managers);
-
-                ToolProbeStatus {
-                    id: entry.id.to_owned(),
-                    name: entry.name.to_owned(),
-                    category: entry.category.to_owned(),
-                    purpose: entry.purpose.to_owned(),
-                    fallback: entry.fallback.to_owned(),
-                    recommended: entry.recommended,
-                    estimated_disk_mb: entry.estimated_disk_mb,
-                    is_visual: entry.is_visual,
-                    min_version: entry.min_version.map(ToOwned::to_owned),
-                    installed_path,
-                    installed_version,
-                    version_satisfied,
-                    install_command,
-                }
+                probe_entry(entry, dw_local.as_deref(), probe_versions, &os, &package_managers)
             })
             .collect();
 
@@ -219,6 +189,18 @@ impl EnvironmentProbe {
             package_managers,
             tools,
         }
+    }
+
+    /// Probe one tool again from scratch (fresh registry / PATH snapshot, version check
+    /// included). Used to verify an install instead of trusting the installer's exit code.
+    #[must_use]
+    pub fn reprobe_tool(&self, id: &str) -> Option<ToolProbeStatus> {
+        invalidate_detection_cache();
+        let dw_local = crate::integrations::DriftwatchBridge::discover().server_js_path;
+        tool_catalog()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| probe_entry(e, dw_local.as_deref(), true, &self.os, &self.package_managers))
     }
 
     /// Look up a single tool probe status by ID.
@@ -563,7 +545,7 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             id: "unity",
             name: "Unity Hub / Unity Editor",
             category: "Game Engines",
-            binaries: &["unity-hub", "Unity Hub", "Unity"],
+            binaries: &["unity-hub", "unityhub", "Unity Hub", "Unity"],
             purpose: "Visual Unity project inspection, scene/prefab verification, and clean-room rebuild validation",
             fallback: "`assetripper` + `il2cppdumper` / `ilspycmd` CLI inspection",
             recommended: false,
@@ -865,6 +847,50 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
     ]
 }
 
+fn probe_entry(
+    entry: &ToolCatalogEntry,
+    dw_local: Option<&Path>,
+    probe_versions: bool,
+    os: &str,
+    package_managers: &[PackageManager],
+) -> ToolProbeStatus {
+    let installed_path = resolve_tool_path(entry, dw_local);
+    let installed_version = if probe_versions {
+        installed_path
+            .as_deref()
+            .and_then(|p| probe_tool_version(p, entry.version_args))
+    } else {
+        None
+    };
+    let version_satisfied = match (&installed_path, entry.min_version, &installed_version) {
+        (None, _, _) => false,
+        // Found on disk; don't force a reinstall when the version cannot be parsed.
+        (Some(_), None, _) | (Some(_), Some(_), None) => true,
+        (Some(_), Some(min), Some(found)) => semver_ge(found, min),
+    };
+    ToolProbeStatus {
+        id: entry.id.to_owned(),
+        name: entry.name.to_owned(),
+        category: entry.category.to_owned(),
+        purpose: entry.purpose.to_owned(),
+        fallback: entry.fallback.to_owned(),
+        recommended: entry.recommended,
+        estimated_disk_mb: entry.estimated_disk_mb,
+        is_visual: entry.is_visual,
+        min_version: entry.min_version.map(ToOwned::to_owned),
+        installed_path,
+        installed_version,
+        version_satisfied,
+        install_command: resolve_install_command(entry.id, os, package_managers),
+    }
+}
+
+/// True for a regular file and, on Windows, for an MSIX *app execution alias* (a
+/// reparse point under `WindowsApps` that `Path::is_file` refuses to follow).
+fn is_launchable_file(p: &Path) -> bool {
+    p.is_file() || (cfg!(windows) && std::fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir()))
+}
+
 /// Deep cross-platform path resolution: checks `PATH` first, then OS-standard
 /// application/SDK install paths (Android SDK, Blender, Unity Hub/Editor, Godot,
 /// Ghidra, RenderDoc, LLVM, Wireshark, radare2/rizin, Homebrew, Cargo, Scoop,
@@ -1057,14 +1083,45 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
                 extra_paths.push(ra.join("npm").join(format!("{bin}.cmd")));
             }
         }
-        // Installers let the user pick any folder (e.g. `F:\Programmi\Blender`) and most
-        // GUI apps never touch PATH, so ask the registry where each app really lives.
-        let rel_paths = windows_install_rel_paths(entry.id);
-        if !rel_paths.is_empty() && !extra_paths.iter().any(|p| p.is_file()) {
-            for root in windows_install_locations() {
-                for rel in rel_paths {
-                    extra_paths.push(root.join(rel));
+        if let Some(ref h) = home {
+            for bin in entry.binaries {
+                let app = bin.to_ascii_lowercase();
+                extra_paths.push(h.join("scoop").join("apps").join(app).join("current").join(format!("{bin}.exe")));
+            }
+        }
+        // MSIX / Store packages expose their executables as aliases here.
+        if let Some(ref la) = local_app {
+            for bin in entry.binaries {
+                extra_paths.push(la.join(r"Microsoft\WindowsApps").join(format!("{bin}.exe")));
+            }
+        }
+        if let Some(p) = extra_paths.iter().find(|p| is_launchable_file(p)) {
+            return Some(p.clone());
+        }
+        extra_paths.clear();
+
+        // Nothing at the conventional places: ask Windows itself. Installers let the user
+        // pick any folder (e.g. `F:\Programmi\Blender`), most GUI apps never touch PATH,
+        // and a PATH edited by an installer is invisible to already-running processes.
+        let index = windows_install_index();
+        for bin in entry.binaries {
+            for dir in &index.path_dirs {
+                for ext in ["exe", "cmd", "bat"] {
+                    extra_paths.push(dir.join(format!("{bin}.{ext}")));
                 }
+            }
+            let exe = format!("{bin}.exe").to_ascii_lowercase();
+            extra_paths.extend(
+                index
+                    .app_paths
+                    .iter()
+                    .filter(|(name, _)| *name == exe)
+                    .map(|(_, path)| path.clone()),
+            );
+        }
+        for root in &index.roots {
+            for rel in windows_install_rel_paths(entry.id) {
+                extra_paths.push(root.join(rel));
             }
         }
     } else if cfg!(target_os = "macos") {
@@ -1249,7 +1306,7 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
         }
     }
 
-    extra_paths.into_iter().find(|p| p.is_file())
+    extra_paths.into_iter().find(|p| is_launchable_file(p))
 }
 
 /// Scan subdirectories of `parent` (optionally filtered by case-insensitive prefix)
@@ -1332,6 +1389,8 @@ fn windows_install_rel_paths(tool_id: &str) -> &'static [&'static str] {
     match tool_id {
         "blender" => &["blender.exe"],
         "dolphin" => &["Dolphin.exe"],
+        "unity" => &["Unity Hub.exe", r"Editor\Unity.exe"],
+        "godot" => &["godot.exe"],
         "renderdoc" => &["renderdoccmd.exe", "qrenderdoc.exe"],
         "qemu" => &["qemu-system-x86_64.exe"],
         "retroarch" => &["retroarch.exe"],
@@ -1343,48 +1402,169 @@ fn windows_install_rel_paths(tool_id: &str) -> &'static [&'static str] {
     }
 }
 
-/// Every `InstallLocation` registered under the Windows *Uninstall* keys (machine-wide,
-/// 32-bit and per-user), read once per process with `reg query`.
-fn windows_install_locations() -> &'static [PathBuf] {
-    static LOCATIONS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    LOCATIONS.get_or_init(|| {
-        let mut out = Vec::new();
-        for key in [
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        ] {
-            let Ok(output) = Command::new("reg")
-                .args(["query", key, "/s", "/v", "InstallLocation"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-            else {
+/// What Windows itself records about installed software, read with `reg query`.
+#[derive(Debug, Default)]
+struct WindowsInstallIndex {
+    /// Install folders: `InstallLocation` plus the folder of each `DisplayIcon`, from the
+    /// machine-wide, 32-bit and per-user *Uninstall* keys.
+    roots: Vec<PathBuf>,
+    /// *App Paths* registrations: lowercase `name.exe` -> full executable path.
+    app_paths: Vec<(String, PathBuf)>,
+    /// The persisted machine + user `Path`, which may be newer than this process' `PATH`.
+    path_dirs: Vec<PathBuf>,
+}
+
+static WINDOWS_INDEX: Mutex<Option<Arc<WindowsInstallIndex>>> = Mutex::new(None);
+
+/// Forget the cached registry snapshot so the next probe sees freshly installed software.
+pub fn invalidate_detection_cache() {
+    if let Ok(mut guard) = WINDOWS_INDEX.lock() {
+        *guard = None;
+    }
+}
+
+fn windows_install_index() -> Arc<WindowsInstallIndex> {
+    let Ok(mut guard) = WINDOWS_INDEX.lock() else {
+        return Arc::new(build_windows_install_index());
+    };
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(build_windows_install_index())))
+}
+
+fn reg_query(args: &[&str]) -> Vec<(String, String)> {
+    Command::new("reg")
+        .arg("query")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| parse_reg_values(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn build_windows_install_index() -> WindowsInstallIndex {
+    let mut index = WindowsInstallIndex::default();
+    if !cfg!(windows) {
+        return index;
+    }
+    const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    const UNINSTALL_32: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    const APP_PATHS: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+
+    let mut push_root = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !index.roots.contains(&p) {
+            index.roots.push(p);
+        }
+    };
+    for key in [
+        format!(r"HKLM\{UNINSTALL}"),
+        format!(r"HKLM\{UNINSTALL_32}"),
+        format!(r"HKCU\{UNINSTALL}"),
+    ] {
+        for (_, value) in reg_query(&[&key, "/s", "/v", "InstallLocation"]) {
+            push_root(PathBuf::from(value));
+        }
+        for (_, value) in reg_query(&[&key, "/s", "/v", "DisplayIcon"]) {
+            // `C:\App\app.exe,0` -> `C:\App`
+            let file = value.rsplit_once(',').map_or(value.as_str(), |(f, idx)| {
+                if idx.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) {
+                    f
+                } else {
+                    value.as_str()
+                }
+            });
+            if let Some(dir) = Path::new(file.trim().trim_matches('"')).parent() {
+                push_root(dir.to_path_buf());
+            }
+        }
+    }
+
+    for hive in ["HKLM", "HKCU"] {
+        let key = format!(r"{hive}\{APP_PATHS}");
+        for (subkey, value) in reg_query(&[&key, "/s", "/ve"]) {
+            // Only `App Paths\<name>.exe` itself, not deeper subkeys.
+            let Some((parent, name)) = subkey.rsplit_once('\\') else {
                 continue;
             };
-            for loc in parse_reg_install_locations(&String::from_utf8_lossy(&output.stdout)) {
-                if !out.contains(&loc) {
-                    out.push(loc);
+            if parent.ends_with("App Paths") {
+                index.app_paths.push((name.to_ascii_lowercase(), PathBuf::from(value)));
+            }
+        }
+    }
+
+    for key in [
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        r"HKCU\Environment",
+    ] {
+        for (_, value) in reg_query(&[key, "/v", "Path"]) {
+            for dir in value.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                let dir = PathBuf::from(expand_percent_vars(dir));
+                if !index.path_dirs.contains(&dir) {
+                    index.path_dirs.push(dir);
                 }
             }
         }
-        out
-    })
+    }
+    index
 }
 
-/// Pull the non-empty `InstallLocation` values out of `reg query … /s /v InstallLocation`.
-fn parse_reg_install_locations(reg_output: &str) -> Vec<PathBuf> {
-    reg_output
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix("InstallLocation")?;
-            let rest = rest.trim_start().strip_prefix("REG_")?;
-            // Skip the type suffix (`SZ` / `EXPAND_SZ`), keep the value.
-            let value = rest.split_once(char::is_whitespace)?.1.trim().trim_matches('"');
-            (!value.is_empty()).then(|| PathBuf::from(value))
-        })
-        .collect()
+/// Expand `%NAME%` references from the process environment (unknown names are kept).
+fn expand_percent_vars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(val) if !name.is_empty() => out.push_str(&val),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse `reg query` output into `(key, value data)` pairs, skipping empty values. The
+/// value name is not returned: callers always query a single name (`/v X` or `/ve`).
+fn parse_reg_values(reg_output: &str) -> Vec<(String, String)> {
+    let mut key = String::new();
+    let mut out = Vec::new();
+    for line in reg_output.lines() {
+        if line.starts_with("HKEY_") {
+            line.trim_end().clone_into(&mut key);
+            continue;
+        }
+        if !line.starts_with("    ") {
+            continue;
+        }
+        // `    <name>    REG_<TYPE>    <data>`; the name may contain spaces or be localized.
+        let Some(pos) = line.find("    REG_") else {
+            continue;
+        };
+        let after_type = &line[pos + 4..];
+        let Some((_, data)) = after_type.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let data = data.trim().trim_matches('"');
+        if !data.is_empty() {
+            out.push((key.clone(), data.to_owned()));
+        }
+    }
+    out
 }
 
 /// Shell prefix that clones `url` into `<home>/<dir>` only when no checkout exists there
@@ -1619,7 +1799,7 @@ pub fn resolve_install_command(
                     _ => None,
                 };
                 if let Some(id) = pkg {
-                    found = Some(format!("winget install --id {id} -e"));
+                    found = Some(format!("winget install --id {id} -e --source winget"));
                 }
             }
             if found.is_none() && has(PackageManager::Scoop) {
@@ -1828,15 +2008,29 @@ mod tests {
     }
 
     #[test]
-    fn reg_query_install_locations_are_parsed() {
-        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\{BCCB}\r\n    InstallLocation    REG_SZ    F:\\Programmi\\Blender\\\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Empty\r\n    InstallLocation    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Q\r\n    InstallLocation    REG_EXPAND_SZ    \"C:\\Program Files\\My App\"\r\n\r\nFine della ricerca: trovate 3 corrispondenze.\r\n";
+    fn reg_query_values_are_parsed() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\{BCCB}\r\n    InstallLocation    REG_SZ    F:\\Programmi\\Blender\\\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Empty\r\n    InstallLocation    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\App Paths\\my app.exe\r\n    (Predefinito)    REG_EXPAND_SZ    \"C:\\Program Files\\My App\\my app.exe\"\r\n\r\nFine della ricerca: trovate 3 corrispondenze.\r\n";
         assert_eq!(
-            parse_reg_install_locations(sample),
+            parse_reg_values(sample),
             vec![
-                PathBuf::from(r"F:\Programmi\Blender\"),
-                PathBuf::from(r"C:\Program Files\My App"),
+                (
+                    r"HKEY_LOCAL_MACHINE\SOFTWARE\X\Uninstall\{BCCB}".to_owned(),
+                    r"F:\Programmi\Blender\".to_owned()
+                ),
+                (
+                    r"HKEY_LOCAL_MACHINE\SOFTWARE\X\App Paths\my app.exe".to_owned(),
+                    r"C:\Program Files\My App\my app.exe".to_owned()
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn percent_vars_expand_from_the_environment() {
+        let home = std::env::var("PATH").expect("PATH is set");
+        assert_eq!(expand_percent_vars(r"%PATH%\bin"), format!(r"{home}\bin"));
+        assert_eq!(expand_percent_vars(r"C:\x\%NO_SUCH_VAR_42%\y"), r"C:\x\%NO_SUCH_VAR_42%\y");
+        assert_eq!(expand_percent_vars("100%"), "100%");
     }
 
     #[test]
@@ -1844,23 +2038,23 @@ mod tests {
         let win_winget = [PackageManager::Winget];
         assert_eq!(
             resolve_install_command("rizin", "windows", &win_winget).as_deref(),
-            Some("winget install --id Rizin.Rizin -e")
+            Some("winget install --id Rizin.Rizin -e --source winget")
         );
         assert_eq!(
             resolve_install_command("jadx", "windows", &win_winget).as_deref(),
-            Some("winget install --id Skylot.jadx -e")
+            Some("winget install --id Skylot.jadx -e --source winget")
         );
         assert_eq!(
             resolve_install_command("wabt", "windows", &win_winget).as_deref(),
-            Some("winget install --id WebAssembly.wabt -e")
+            Some("winget install --id WebAssembly.wabt -e --source winget")
         );
         assert_eq!(
             resolve_install_command("ipsw", "windows", &win_winget).as_deref(),
-            Some("winget install --id blacktop.ipsw -e")
+            Some("winget install --id blacktop.ipsw -e --source winget")
         );
         assert_eq!(
             resolve_install_command("mitmproxy", "windows", &win_winget).as_deref(),
-            Some("winget install --id mitmproxy.mitmproxy -e")
+            Some("winget install --id mitmproxy.mitmproxy -e --source winget")
         );
         // Radare2 has no official winget-pkgs ID; must fall through cleanly to Scoop.
         assert_eq!(resolve_install_command("radare2", "windows", &win_winget), None);
@@ -1895,7 +2089,7 @@ mod tests {
         );
         assert_eq!(
             resolve_install_command("gdre-tools", "windows", &win_winget).as_deref(),
-            Some("winget install --id GDRETools.gdsdecomp -e")
+            Some("winget install --id GDRETools.gdsdecomp -e --source winget")
         );
 
         // Re-running a clone recipe must not fail on an existing checkout.

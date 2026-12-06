@@ -222,7 +222,14 @@ fn pipeline_handbook_is_deterministically_generated_and_always_loaded_into_promp
     let dir = tempdir()?;
     let proj_reforge = dir.path().join(".reforge");
     let store = reforge::pipeline::PipelineStore::new(proj_reforge.join("pipelines"));
-    let env = EnvironmentProbe::scan(dir.path().to_path_buf());
+    let mut env = EnvironmentProbe::scan(dir.path().to_path_buf());
+    // The handbook only marks a tool as skipped when it is missing: make that true
+    // whatever happens to be installed on the machine running the test.
+    if let Some(unity) = env.tools.iter_mut().find(|t| t.id == "unity") {
+        unity.installed_path = None;
+        unity.installed_version = None;
+        unity.version_satisfied = false;
+    }
     let sandbox = SandboxManager::new(Some(&dir.path().join("sandbox")));
     let cfg = AppConfig::default();
     let cfg_mgr = ConfigManager {

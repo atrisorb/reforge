@@ -13,8 +13,14 @@ use std::process::Command;
 /// Summary returned after the interactive setup wizard completes.
 #[derive(Debug, Clone, Default)]
 pub struct SetupOutcome {
-    /// Tools newly installed during this run.
+    /// Tools installed during this run and then found on disk by a fresh probe.
     pub installed: Vec<String>,
+    /// Tools whose install command succeeded but whose executable could not be found
+    /// afterwards; they are not counted as installed.
+    pub unverified: Vec<String>,
+    /// Tools the package manager already lists as installed although Reforge cannot
+    /// locate their executable; no reinstall is attempted.
+    pub unlocated: Vec<String>,
     /// Tools skipped by user.
     pub skipped: Vec<String>,
     /// Tools where installation failed.
@@ -139,6 +145,18 @@ pub fn run_interactive_setup(
             writeln!(stdout, "  Fallback : {}", tool.fallback)?;
 
             match &tool.install_command {
+                Some(cmd) if tool.installed_path.is_none() && package_manager_lists(cmd) => {
+                    // Never reinstall on top of an existing package: say what is known.
+                    writeln!(
+                        stdout,
+                        "  Status   : the package manager already lists this package as installed,"
+                    )?;
+                    writeln!(
+                        stdout,
+                        "             but its executable could not be located. Not reinstalling."
+                    )?;
+                    outcome.unlocated.push(tool.id.clone());
+                }
                 Some(cmd) => {
                     writeln!(stdout, "  Command  : {cmd}")?;
                     let prompt = format!("  Install {}? [y] yes / [n] no / [q] quit setup: ", tool.id);
@@ -147,17 +165,45 @@ pub fn run_interactive_setup(
                             writeln!(stdout, "  -> Running: {cmd}")?;
                             stdout.flush()?;
                             match execute_install_command(cmd, &probe.shell) {
-                                Ok(InstallResult::Installed) => {
-                                    writeln!(stdout, "  [OK] {} installed.", tool.name)?;
-                                    outcome.installed.push(tool.id.clone());
-                                }
-                                Ok(InstallResult::AlreadyInstalled) => {
-                                    writeln!(
-                                        stdout,
-                                        "  [OK] {} is already installed and up to date.",
-                                        tool.name
-                                    )?;
-                                    outcome.installed.push(tool.id.clone());
+                                Ok(result) => {
+                                    // The exit code only says the command ran: look for
+                                    // the tool again before calling it installed.
+                                    let after = probe.reprobe_tool(&tool.id);
+                                    let found = after.as_ref().and_then(|t| t.installed_path.as_ref());
+                                    match (found, after.as_ref().is_some_and(|t| t.is_installed())) {
+                                        (Some(path), true) => {
+                                            let how = if result == InstallResult::AlreadyInstalled {
+                                                "was already installed"
+                                            } else {
+                                                "installed"
+                                            };
+                                            writeln!(
+                                                stdout,
+                                                "  [OK] {} {how}; verified at {}",
+                                                tool.name,
+                                                path.display()
+                                            )?;
+                                            outcome.installed.push(tool.id.clone());
+                                        }
+                                        (Some(path), false) => {
+                                            writeln!(
+                                                stdout,
+                                                "  [WARN] {} found at {} but still below the minimum version {}.",
+                                                tool.name,
+                                                path.display(),
+                                                tool.min_version.as_deref().unwrap_or("?")
+                                            )?;
+                                            outcome.unverified.push(tool.id.clone());
+                                        }
+                                        (None, _) => {
+                                            writeln!(
+                                                stdout,
+                                                "  [WARN] The command finished, but no {} executable was found. Not counted as installed.",
+                                                tool.name
+                                            )?;
+                                            outcome.unverified.push(tool.id.clone());
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     writeln!(stdout, "  [ERR] Failed to install {}: {err}", tool.name)?;
@@ -190,6 +236,26 @@ pub fn run_interactive_setup(
                 }
             }
         }
+    }
+
+    if !missing.is_empty() {
+        let list = |ids: &[String]| {
+            if ids.is_empty() {
+                "none".to_owned()
+            } else {
+                ids.join(", ")
+            }
+        };
+        let failed: Vec<String> = outcome.failed.iter().map(|(id, _)| id.clone()).collect();
+        writeln!(
+            stdout,
+            "\n------------------------------------------------------------------"
+        )?;
+        writeln!(stdout, "  Installed and verified : {}", list(&outcome.installed))?;
+        writeln!(stdout, "  Ran but not verified   : {}", list(&outcome.unverified))?;
+        writeln!(stdout, "  Listed but not located : {}", list(&outcome.unlocated))?;
+        writeln!(stdout, "  Failed                 : {}", list(&failed))?;
+        writeln!(stdout, "  Skipped                : {}", outcome.skipped.len())?;
     }
 
     // Quick LLM provider selection
@@ -273,6 +339,35 @@ fn ask_install_choice(
     }
 }
 
+/// The winget package ID inside a `winget install --id <ID> …` recipe.
+fn winget_package_id(cmd: &str) -> Option<&str> {
+    let mut words = cmd.split_whitespace();
+    if words.next()? != "winget" || words.next()? != "install" {
+        return None;
+    }
+    while let Some(w) = words.next() {
+        if w == "--id" {
+            return words.next();
+        }
+    }
+    None
+}
+
+/// True when the recipe's package manager already lists the package as installed.
+/// Only winget can be asked reliably; other managers answer `false`.
+fn package_manager_lists(cmd: &str) -> bool {
+    let Some(id) = winget_package_id(cmd) else {
+        return false;
+    };
+    Command::new("winget")
+        .args(["list", "--id", id, "-e", "--disable-interactivity"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// How a successful install command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallResult {
@@ -322,6 +417,16 @@ pub(crate) fn execute_install_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winget_id_is_read_from_the_recipe() {
+        assert_eq!(
+            winget_package_id("winget install --id Unity.UnityHub -e --source winget"),
+            Some("Unity.UnityHub")
+        );
+        assert_eq!(winget_package_id("scoop install games/dolphin"), None);
+        assert_eq!(winget_package_id("winget upgrade --id X"), None);
+    }
 
     #[test]
     fn install_prompt_accepts_only_y_n_q() {
