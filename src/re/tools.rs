@@ -921,7 +921,8 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
     if cfg!(windows) {
         let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
-        let prog_files = PathBuf::from(r"C:\Program Files");
+        let prog_files = std::env::var_os("ProgramFiles")
+            .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
 
         match entry.id {
             "adb" => {
@@ -954,41 +955,11 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
                 }
             }
             "godot" => {
-                if let Some(ref la) = local_app {
-                    let wg_pkgs = la.join(r"Microsoft\WinGet\Packages");
-                    if let Ok(rd) = std::fs::read_dir(&wg_pkgs) {
-                        let mut dirs_found: Vec<PathBuf> = rd
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.is_dir()
-                                    && p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| {
-                                            n.to_ascii_lowercase()
-                                                .starts_with("godotengine.godotengine")
-                                        })
-                            })
-                            .collect();
-                        dirs_found.sort();
-                        for pkg_dir in dirs_found.into_iter().rev() {
-                            if let Ok(inner) = std::fs::read_dir(&pkg_dir) {
-                                for f in inner.flatten() {
-                                    let fp = f.path();
-                                    if fp.is_file()
-                                        && fp.file_name().and_then(|n| n.to_str()).is_some_and(
-                                            |n| {
-                                                let nl = n.to_ascii_lowercase();
-                                                nl.starts_with("godot") && nl.ends_with(".exe")
-                                            },
-                                        )
-                                    {
-                                        return Some(fp);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if let Some(p) = local_app
+                    .as_deref()
+                    .and_then(|la| winget_package_binary(la, "godotengine.godotengine", "godot"))
+                {
+                    return Some(p);
                 }
                 extra_paths.push(prog_files.join(r"Godot\godot.exe"));
                 if let Some(ref h) = home {
@@ -1035,6 +1006,23 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
             }
             "dolphin" => {
                 extra_paths.push(prog_files.join(r"Dolphin\Dolphin.exe"));
+                extra_paths.push(prog_files.join(r"Dolphin-x64\Dolphin.exe"));
+                if let Some(ref h) = home {
+                    extra_paths.push(h.join(r"scoop\apps\dolphin\current\Dolphin.exe"));
+                }
+            }
+            "assetripper" | "il2cppdumper" | "gdre-tools" => {
+                let (pkg, exe) = match entry.id {
+                    "assetripper" => ("assetripper.assetripper", "assetripper"),
+                    "il2cppdumper" => ("perfare.il2cppdumper", "il2cppdumper"),
+                    _ => ("gdretools.gdsdecomp", "gdre_tools"),
+                };
+                if let Some(p) = local_app
+                    .as_deref()
+                    .and_then(|la| winget_package_binary(la, pkg, exe))
+                {
+                    return Some(p);
+                }
             }
             "qemu" => {
                 extra_paths.push(prog_files.join(r"qemu\qemu-system-x86_64.exe"));
@@ -1067,6 +1055,16 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
         {
             for bin in entry.binaries {
                 extra_paths.push(ra.join("npm").join(format!("{bin}.cmd")));
+            }
+        }
+        // Installers let the user pick any folder (e.g. `F:\Programmi\Blender`) and most
+        // GUI apps never touch PATH, so ask the registry where each app really lives.
+        let rel_paths = windows_install_rel_paths(entry.id);
+        if !rel_paths.is_empty() && !extra_paths.iter().any(|p| p.is_file()) {
+            for root in windows_install_locations() {
+                for rel in rel_paths {
+                    extra_paths.push(root.join(rel));
+                }
             }
         }
     } else if cfg!(target_os = "macos") {
@@ -1209,6 +1207,12 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
     if let Some(ref h) = home {
         match entry.id {
             "autocraft" => {
+                // The package does not link its own bins into `node_modules/.bin`, so a
+                // cloned checkout with dependencies installed is the real install marker.
+                let checkout = h.join(".autocraft");
+                if checkout.join("node_modules").is_dir() {
+                    extra_paths.push(checkout.join("src").join("cli.ts"));
+                }
                 for bin in entry.binaries {
                     if cfg!(windows) {
                         extra_paths.push(
@@ -1281,6 +1285,118 @@ fn latest_subdir_binary(
         }
     }
     None
+}
+
+/// Find `<exe_prefix>*.exe` inside the newest WinGet portable package folder whose name
+/// starts with `pkg_prefix` (both lowercase), looking at most two levels deep.
+fn winget_package_binary(local_app: &Path, pkg_prefix: &str, exe_prefix: &str) -> Option<PathBuf> {
+    fn find_exe(dir: &Path, exe_prefix: &str, depth: u8) -> Option<PathBuf> {
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+        let hit = entries.iter().find(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let nl = n.to_ascii_lowercase();
+                    nl.starts_with(exe_prefix) && nl.ends_with(".exe")
+                })
+        });
+        if let Some(p) = hit {
+            return Some(p.clone());
+        }
+        if depth == 0 {
+            return None;
+        }
+        entries
+            .iter()
+            .filter(|p| p.is_dir())
+            .find_map(|p| find_exe(p, exe_prefix, depth - 1))
+    }
+
+    let rd = std::fs::read_dir(local_app.join(r"Microsoft\WinGet\Packages")).ok()?;
+    let mut pkgs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with(pkg_prefix))
+        })
+        .collect();
+    pkgs.sort();
+    pkgs.into_iter().rev().find_map(|p| find_exe(&p, exe_prefix, 2))
+}
+
+/// Executable location, relative to an app's registered install folder, for tools whose
+/// Windows installer lets the user choose the destination.
+fn windows_install_rel_paths(tool_id: &str) -> &'static [&'static str] {
+    match tool_id {
+        "blender" => &["blender.exe"],
+        "dolphin" => &["Dolphin.exe"],
+        "renderdoc" => &["renderdoccmd.exe", "qrenderdoc.exe"],
+        "qemu" => &["qemu-system-x86_64.exe"],
+        "retroarch" => &["retroarch.exe"],
+        "tshark" => &["tshark.exe"],
+        "llvm-objdump" => &[r"bin\llvm-objdump.exe"],
+        "rizin" => &[r"bin\rizin.exe"],
+        "radare2" => &[r"bin\r2.exe"],
+        _ => &[],
+    }
+}
+
+/// Every `InstallLocation` registered under the Windows *Uninstall* keys (machine-wide,
+/// 32-bit and per-user), read once per process with `reg query`.
+fn windows_install_locations() -> &'static [PathBuf] {
+    static LOCATIONS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    LOCATIONS.get_or_init(|| {
+        let mut out = Vec::new();
+        for key in [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let Ok(output) = Command::new("reg")
+                .args(["query", key, "/s", "/v", "InstallLocation"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            for loc in parse_reg_install_locations(&String::from_utf8_lossy(&output.stdout)) {
+                if !out.contains(&loc) {
+                    out.push(loc);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Pull the non-empty `InstallLocation` values out of `reg query … /s /v InstallLocation`.
+fn parse_reg_install_locations(reg_output: &str) -> Vec<PathBuf> {
+    reg_output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("InstallLocation")?;
+            let rest = rest.trim_start().strip_prefix("REG_")?;
+            // Skip the type suffix (`SZ` / `EXPAND_SZ`), keep the value.
+            let value = rest.split_once(char::is_whitespace)?.1.trim().trim_matches('"');
+            (!value.is_empty()).then(|| PathBuf::from(value))
+        })
+        .collect()
+}
+
+/// Shell prefix that clones `url` into `<home>/<dir>` only when no checkout exists there
+/// yet, so re-running an install recipe never fails on a non-empty destination.
+fn clone_once(url: &str, dir: &str, os: &str) -> String {
+    if os == "windows" {
+        format!(
+            "git -C \"$HOME/{dir}\" rev-parse --git-dir 2>$null || git clone {url} \"$HOME/{dir}\""
+        )
+    } else {
+        format!("{{ [ -d ~/{dir}/.git ] || git clone {url} ~/{dir}; }}")
+    }
 }
 
 /// Extract the first `X.Y` or `X.Y.Z` semantic version emitted by `binary version_args`.
@@ -1370,6 +1486,16 @@ pub fn detect_package_managers() -> Vec<PackageManager> {
         .collect()
 }
 
+/// `<home>/<rel>` spelled for the host shell (`$HOME` is quoted on Windows because the
+/// profile folder may contain spaces; PowerShell does not expand `~` for native tools).
+fn home_dir_arg(rel: &str, os: &str) -> String {
+    if os == "windows" {
+        format!("\"$HOME/{rel}\"")
+    } else {
+        format!("~/{rel}")
+    }
+}
+
 /// Resolve the cleanest cross-platform install command for `tool_id` given
 /// the host OS and detected package managers.
 #[must_use]
@@ -1395,19 +1521,21 @@ pub fn resolve_install_command(
             return Some("npm install -g playwright && npx playwright install chromium".to_owned());
         }
         "driftwatch" if has(PackageManager::Npm) => {
-            if os == "windows" {
-                return Some("git clone https://github.com/atrisorb/driftwatch \"$HOME/.driftwatch\" && npm --prefix \"$HOME/.driftwatch\" install".to_owned());
-            }
-            return Some("git clone https://github.com/atrisorb/driftwatch ~/.driftwatch && npm --prefix ~/.driftwatch install".to_owned());
+            let clone = clone_once("https://github.com/atrisorb/driftwatch", ".driftwatch", os);
+            let dir = home_dir_arg(".driftwatch", os);
+            return Some(format!("{clone} && npm --prefix {dir} install"));
         }
         "craft-launcher" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/craft-launcher --locked".to_owned());
         }
         "craft-anything" if has(PackageManager::Cargo) => {
-            if os == "windows" {
-                return Some("git clone https://github.com/storytold/craft-anything \"$HOME/.craft-anything\" && cargo install --path \"$HOME/.craft-anything/apps/craft-anything-cli\"".to_owned());
-            }
-            return Some("git clone https://github.com/storytold/craft-anything ~/.craft-anything && cargo install --path ~/.craft-anything/apps/craft-anything-cli".to_owned());
+            let clone = clone_once(
+                "https://github.com/storytold/craft-anything",
+                ".craft-anything",
+                os,
+            );
+            let dir = home_dir_arg(".craft-anything/apps/craft-anything-cli", os);
+            return Some(format!("{clone} && cargo install --path {dir}"));
         }
         "indd-utils" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/indd-utils --locked".to_owned());
@@ -1415,17 +1543,14 @@ pub fn resolve_install_command(
         "tokencraft" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/tokencraft --locked tokencraft".to_owned());
         }
-        "autocraft" if has(PackageManager::Pnpm) => {
-            if os == "windows" {
-                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && pnpm --dir \"$HOME/.autocraft\" install && pnpm --dir \"$HOME/.autocraft/web\" install && pnpm --dir \"$HOME/.autocraft/web\" build".to_owned());
-            }
-            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && pnpm --dir ~/.autocraft install && pnpm --dir ~/.autocraft/web install && pnpm --dir ~/.autocraft/web build".to_owned());
-        }
-        "autocraft" if has(PackageManager::Npm) => {
-            if os == "windows" {
-                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && npx pnpm --dir \"$HOME/.autocraft\" install && npx pnpm --dir \"$HOME/.autocraft/web\" install && npx pnpm --dir \"$HOME/.autocraft/web\" build".to_owned());
-            }
-            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && npx pnpm --dir ~/.autocraft install && npx pnpm --dir ~/.autocraft/web install && npx pnpm --dir ~/.autocraft/web build".to_owned());
+        "autocraft" if has(PackageManager::Pnpm) || has(PackageManager::Npm) => {
+            let pnpm = if has(PackageManager::Pnpm) { "pnpm" } else { "npx pnpm" };
+            let clone = clone_once("https://github.com/storytold/autocraft", ".autocraft", os);
+            let root = home_dir_arg(".autocraft", os);
+            let web = home_dir_arg(".autocraft/web", os);
+            return Some(format!(
+                "{clone} && {pnpm} --dir {root} install && {pnpm} --dir {web} install && {pnpm} --dir {web} build"
+            ));
         }
         "python" if has(PackageManager::Uv) => {
             return Some("uv python install --default".to_owned());
@@ -1451,7 +1576,16 @@ pub fn resolve_install_command(
     let os_recipe = match os {
         "windows" => {
             let mut found = None;
-            if has(PackageManager::Winget) {
+            // winget-pkgs only carries Dolphin 5.0 (2016) and its download now answers
+            // HTTP 403; Scoop's `games` bucket and Chocolatey track current releases.
+            if tool_id == "dolphin" {
+                if has(PackageManager::Scoop) {
+                    found = Some("scoop bucket add games; scoop install games/dolphin".to_owned());
+                } else if has(PackageManager::Choco) {
+                    found = Some("choco install dolphin -y".to_owned());
+                }
+            }
+            if found.is_none() && has(PackageManager::Winget) {
                 let pkg = match tool_id {
                     "rg" => Some("BurntSushi.ripgrep.MSVC"),
                     "jq" => Some("jqlang.jq"),
@@ -1478,6 +1612,9 @@ pub fn resolve_install_command(
                     "qemu" => Some("SoftwareFreedomConservancy.QEMU"),
                     "retroarch" => Some("Libretro.RetroArch"),
                     "dolphin" => Some("DolphinEmulator.Dolphin"),
+                    "assetripper" => Some("AssetRipper.AssetRipper"),
+                    "il2cppdumper" => Some("Perfare.Il2CppDumper"),
+                    "gdre-tools" => Some("GDRETools.gdsdecomp"),
                     "android-emulator" => Some("Google.AndroidStudio"),
                     _ => None,
                 };
@@ -1691,6 +1828,18 @@ mod tests {
     }
 
     #[test]
+    fn reg_query_install_locations_are_parsed() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\{BCCB}\r\n    InstallLocation    REG_SZ    F:\\Programmi\\Blender\\\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Empty\r\n    InstallLocation    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\X\\Uninstall\\Q\r\n    InstallLocation    REG_EXPAND_SZ    \"C:\\Program Files\\My App\"\r\n\r\nFine della ricerca: trovate 3 corrispondenze.\r\n";
+        assert_eq!(
+            parse_reg_install_locations(sample),
+            vec![
+                PathBuf::from(r"F:\Programmi\Blender\"),
+                PathBuf::from(r"C:\Program Files\My App"),
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_install_commands_cover_winget_dnf_godot4_and_python() {
         let win_winget = [PackageManager::Winget];
         assert_eq!(
@@ -1724,6 +1873,42 @@ mod tests {
             .as_deref(),
             Some("scoop install radare2")
         );
+
+        // Dolphin: winget only has the dead 5.0 installer, so prefer Scoop / Chocolatey.
+        assert_eq!(
+            resolve_install_command(
+                "dolphin",
+                "windows",
+                &[PackageManager::Winget, PackageManager::Scoop, PackageManager::Choco]
+            )
+            .as_deref(),
+            Some("scoop bucket add games; scoop install games/dolphin")
+        );
+        assert_eq!(
+            resolve_install_command(
+                "dolphin",
+                "windows",
+                &[PackageManager::Winget, PackageManager::Choco]
+            )
+            .as_deref(),
+            Some("choco install dolphin -y")
+        );
+        assert_eq!(
+            resolve_install_command("gdre-tools", "windows", &win_winget).as_deref(),
+            Some("winget install --id GDRETools.gdsdecomp -e")
+        );
+
+        // Re-running a clone recipe must not fail on an existing checkout.
+        let ac_win = resolve_install_command("autocraft", "windows", &[PackageManager::Npm])
+            .expect("autocraft windows recipe");
+        assert!(ac_win.starts_with(
+            "git -C \"$HOME/.autocraft\" rev-parse --git-dir 2>$null || git clone "
+        ));
+        assert!(ac_win.contains("npx pnpm --dir \"$HOME/.autocraft/web\" build"));
+        let ac_nix = resolve_install_command("autocraft", "linux", &[PackageManager::Pnpm])
+            .expect("autocraft linux recipe");
+        assert!(ac_nix.starts_with("{ [ -d ~/.autocraft/.git ] || git clone "));
+        assert!(ac_nix.ends_with("pnpm --dir ~/.autocraft/web build"));
 
         // Windows npm driftwatch clone uses $HOME (not unexpanded ~)
         let dw_win = resolve_install_command("driftwatch", "windows", &[PackageManager::Npm])

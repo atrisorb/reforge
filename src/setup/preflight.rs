@@ -25,7 +25,6 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
 
 /// Safety headroom added to required install space (10% + 128 MiB minimum buffer).
 const SAFETY_BUFFER_MB: u64 = 128;
@@ -653,18 +652,7 @@ fn draw_preflight_ui(
 }
 
 fn run_shell_install(cmd: &str, shell: &str) -> bool {
-    let status = if cfg!(windows) {
-        if shell.eq_ignore_ascii_case("cmd") {
-            Command::new("cmd").args(["/C", cmd]).status()
-        } else {
-            Command::new(shell)
-                .args(["-NoProfile", "-Command", cmd])
-                .status()
-        }
-    } else {
-        Command::new("sh").args(["-c", cmd]).status()
-    };
-    status.is_ok_and(|s| s.success())
+    super::execute_install_command(cmd, shell).is_ok()
 }
 
 #[cfg(test)]

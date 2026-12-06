@@ -141,24 +141,22 @@ pub fn run_interactive_setup(
             match &tool.install_command {
                 Some(cmd) => {
                     writeln!(stdout, "  Command  : {cmd}")?;
-                    write!(
-                        stdout,
-                        "  Install {}? [y] Install / [N] Skip / [s] Skip remaining: ",
-                        tool.id
-                    )?;
-                    stdout.flush()?;
-
-                    let mut line = String::new();
-                    reader.read_line(&mut line)?;
-                    let choice = line.trim().to_ascii_lowercase();
-
-                    match choice.as_str() {
-                        "y" | "yes" => {
+                    let prompt = format!("  Install {}? [y] yes / [n] no / [q] quit setup: ", tool.id);
+                    match ask_install_choice(&mut reader, &mut stdout, &prompt)? {
+                        InstallChoice::Yes => {
                             writeln!(stdout, "  -> Running: {cmd}")?;
                             stdout.flush()?;
                             match execute_install_command(cmd, &probe.shell) {
-                                Ok(()) => {
+                                Ok(InstallResult::Installed) => {
                                     writeln!(stdout, "  [OK] {} installed.", tool.name)?;
+                                    outcome.installed.push(tool.id.clone());
+                                }
+                                Ok(InstallResult::AlreadyInstalled) => {
+                                    writeln!(
+                                        stdout,
+                                        "  [OK] {} is already installed and up to date.",
+                                        tool.name
+                                    )?;
                                     outcome.installed.push(tool.id.clone());
                                 }
                                 Err(err) => {
@@ -167,16 +165,19 @@ pub fn run_interactive_setup(
                                 }
                             }
                         }
-                        "s" | "skip-all" | "q" | "quit" => {
-                            writeln!(stdout, "  -> Skipping remaining optional tools.")?;
+                        InstallChoice::No => {
+                            writeln!(stdout, "  -> Skipped {}.", tool.id)?;
+                            outcome.skipped.push(tool.id.clone());
+                        }
+                        InstallChoice::Quit => {
+                            writeln!(
+                                stdout,
+                                "  -> Leaving the installer: no further tools will be proposed."
+                            )?;
                             for rest in &missing[idx..] {
                                 outcome.skipped.push(rest.id.clone());
                             }
                             break;
-                        }
-                        _ => {
-                            writeln!(stdout, "  -> Skipped {}.", tool.id)?;
-                            outcome.skipped.push(tool.id.clone());
                         }
                     }
                 }
@@ -230,13 +231,76 @@ pub fn run_interactive_setup(
     Ok(outcome)
 }
 
-fn execute_install_command(cmd: &str, shell: &str) -> std::result::Result<(), String> {
+/// Answer to the per-tool install prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallChoice {
+    /// Install this tool.
+    Yes,
+    /// Skip this tool and move on to the next one.
+    No,
+    /// Stop proposing tools altogether.
+    Quit,
+}
+
+/// Map one typed line to a choice; anything but y / n / q is not an answer.
+fn parse_install_choice(line: &str) -> Option<InstallChoice> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(InstallChoice::Yes),
+        "n" | "no" => Some(InstallChoice::No),
+        "q" | "quit" => Some(InstallChoice::Quit),
+        _ => None,
+    }
+}
+
+/// Ask until the user types y, n or q. A closed stdin counts as quit.
+fn ask_install_choice(
+    reader: &mut impl BufRead,
+    out: &mut impl Write,
+    prompt: &str,
+) -> io::Result<InstallChoice> {
+    loop {
+        write!(out, "{prompt}")?;
+        out.flush()?;
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            writeln!(out)?;
+            return Ok(InstallChoice::Quit);
+        }
+        if let Some(choice) = parse_install_choice(&line) {
+            return Ok(choice);
+        }
+        writeln!(out, "  Please answer y, n or q.")?;
+    }
+}
+
+/// How a successful install command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallResult {
+    /// The package manager installed (or upgraded) the tool.
+    Installed,
+    /// The package manager reported the tool is already present with nothing to upgrade.
+    AlreadyInstalled,
+}
+
+/// winget exit codes that mean "nothing to do": `UPDATE_NOT_APPLICABLE` (0x8A15002B)
+/// and `PACKAGE_ALREADY_INSTALLED` (0x8A150061).
+const WINGET_ALREADY_INSTALLED: [i32; 2] = [0x8A15_002B_u32 as i32, 0x8A15_0061_u32 as i32];
+
+pub(crate) fn execute_install_command(
+    cmd: &str,
+    shell: &str,
+) -> std::result::Result<InstallResult, String> {
     let status = if cfg!(windows) {
         if shell.eq_ignore_ascii_case("cmd") {
             Command::new("cmd").args(["/C", cmd]).status()
         } else {
+            // `-Command` flattens every native failure to exit code 1; hand back the real
+            // code so "already installed" can be told apart from a failed install.
+            let script = format!(
+                "$global:LASTEXITCODE = 0; {cmd}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}; exit 0"
+            );
             Command::new(shell)
-                .args(["-NoProfile", "-Command", cmd])
+                .args(["-NoProfile", "-Command", &script])
                 .status()
         }
     } else {
@@ -245,8 +309,39 @@ fn execute_install_command(cmd: &str, shell: &str) -> std::result::Result<(), St
     .map_err(|e| e.to_string())?;
 
     if status.success() {
-        Ok(())
+        Ok(InstallResult::Installed)
+    } else if cmd.trim_start().starts_with("winget ")
+        && status.code().is_some_and(|c| WINGET_ALREADY_INSTALLED.contains(&c))
+    {
+        Ok(InstallResult::AlreadyInstalled)
     } else {
         Err(format!("exited with status {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_prompt_accepts_only_y_n_q() {
+        assert_eq!(parse_install_choice("y\n"), Some(InstallChoice::Yes));
+        assert_eq!(parse_install_choice(" N \r\n"), Some(InstallChoice::No));
+        assert_eq!(parse_install_choice("q"), Some(InstallChoice::Quit));
+        assert_eq!(parse_install_choice("s"), None);
+        assert_eq!(parse_install_choice(""), None);
+    }
+
+    #[test]
+    fn install_prompt_reasks_until_valid_and_quits_on_eof() {
+        let mut out = Vec::new();
+        let mut input = io::Cursor::new(b"s\n\nn\n".to_vec());
+        let choice = ask_install_choice(&mut input, &mut out, "? ").expect("io");
+        assert_eq!(choice, InstallChoice::No);
+        assert_eq!(String::from_utf8_lossy(&out).matches("Please answer").count(), 2);
+
+        let mut empty = io::Cursor::new(Vec::new());
+        let choice = ask_install_choice(&mut empty, &mut Vec::new(), "? ").expect("io");
+        assert_eq!(choice, InstallChoice::Quit);
     }
 }
