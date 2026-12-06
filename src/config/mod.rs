@@ -1282,7 +1282,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             default_model: "grok-4.7".to_owned(),
             models: vec![
                 "grok-4.7".to_owned(),
-                "grok-build-0.1".to_owned(),
+                "grok-4.6".to_owned(),
                 "grok-4.3".to_owned(),
             ],
             extra_headers: BTreeMap::new(),

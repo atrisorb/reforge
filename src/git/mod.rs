@@ -16,7 +16,7 @@ pub use diff::{
 
 use crate::config::AppConfig;
 use crate::error::{ReforgeError, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -1014,7 +1014,7 @@ pub fn git_stash_pop(cwd: &Path, reference: Option<&str>) -> Result<String> {
 /// # Errors
 /// Returns an error if not inside a Git repo or git fails.
 pub fn git_checkpoint(cwd: &Path, label: Option<&str>) -> Result<GitCheckpointResult> {
-    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let ts = Timestamp::now().strftime("%Y%m%d-%H%M%S");
     let slug: String = label
         .unwrap_or("snap")
         .chars()

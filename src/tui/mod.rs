@@ -1242,7 +1242,7 @@ fn execute_slash_command(
         }
         "/handoff" => {
             let dest = if arg.is_empty() {
-                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
                 app.cfg_mgr
                     .project_dir
                     .join(format!("HANDOFF-{ts}.md"))
@@ -1279,7 +1279,7 @@ fn execute_slash_command(
                             let _ = writeln!(
                                 info,
                                 "- [{}] `{}` ({}) — {}",
-                                ev.timestamp.format("%H:%M:%S UTC"),
+                                ev.timestamp.strftime("%H:%M:%S UTC"),
                                 ev.source,
                                 ev.risk.label(),
                                 ev.summary

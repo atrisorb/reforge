@@ -4,7 +4,7 @@
 use crate::agent::defense::TaintLedger;
 use crate::config::SecurityProfile;
 use crate::error::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -52,6 +52,11 @@ pub struct ChatMessage {
     /// Tool calls requested by an assistant message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// Signed provider reasoning blocks (Anthropic `thinking` / `redacted_thinking`)
+    /// that the API requires back, unmodified, while a tool-use turn is in progress.
+    /// Each entry is `{ "at": <index of the content block it precedes>, "block": {...} }`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_blocks: Vec<serde_json::Value>,
     /// Tool call ID this `Tool` message responds to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -59,7 +64,7 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
     /// Creation timestamp (UTC).
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl ChatMessage {
@@ -71,9 +76,10 @@ impl ChatMessage {
             content: content.into(),
             thinking: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -89,10 +95,18 @@ impl ChatMessage {
             content: content.into(),
             thinking,
             tool_calls,
+            reasoning_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
+    }
+
+    /// Attach the signed reasoning blocks returned alongside this assistant message.
+    #[must_use]
+    pub fn with_reasoning_blocks(mut self, blocks: Vec<serde_json::Value>) -> Self {
+        self.reasoning_blocks = blocks;
+        self
     }
 
     /// Create a tool result message.
@@ -107,9 +121,10 @@ impl ChatMessage {
             content: content.into(),
             thinking: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_name: Some(tool_name.into()),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -121,9 +136,10 @@ impl ChatMessage {
             content: content.into(),
             thinking: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
             tool_call_id: None,
             tool_name: None,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 }
@@ -193,9 +209,9 @@ pub struct Session {
     /// Human-readable session title.
     pub title: String,
     /// Creation time.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Last modification time.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Provider ID used in this session.
     pub provider_id: String,
     /// Model ID used in this session.
@@ -232,10 +248,10 @@ impl Session {
         security_profile: SecurityProfile,
         enabled_connectors: BTreeSet<String>,
     ) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: Uuid::new_v4().to_string(),
-            title: format!("RE Session {}", now.format("%Y-%m-%d %H:%M")),
+            title: format!("RE Session {}", now.strftime("%Y-%m-%d %H:%M")),
             created_at: now,
             updated_at: now,
             provider_id: provider_id.into(),
@@ -266,7 +282,7 @@ impl Session {
             }
         }
         self.messages.push(msg);
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Toggle a connector ON or OFF inside this live conversation; returns new state.
@@ -278,7 +294,7 @@ impl Session {
             self.enabled_connectors.insert(connector_id.to_owned());
             true
         };
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
         now_enabled
     }
 
@@ -306,7 +322,7 @@ impl Session {
         let mut out = String::with_capacity(4096);
         let _ = writeln!(out, "# Reforge RE Report: {}\n", self.title);
         let _ = writeln!(out, "- **Session ID**: `{}`", self.id);
-        let _ = writeln!(out, "- **Created**: {}", self.created_at.to_rfc3339());
+        let _ = writeln!(out, "- **Created**: {}", self.created_at);
         let _ = writeln!(out, "- **Provider / Model**: `{}` / `{}`", self.provider_id, self.model);
         let _ = writeln!(
             out,
@@ -340,7 +356,7 @@ impl Session {
                 out,
                 "## {} ({})\n",
                 role_header,
-                msg.timestamp.format("%H:%M:%S UTC")
+                msg.timestamp.strftime("%H:%M:%S UTC")
             );
             if let Some(ref thought) = msg.thinking
                 && !thought.trim().is_empty()
@@ -375,7 +391,7 @@ pub struct SessionSummary {
     /// Display title.
     pub title: String,
     /// Last updated timestamp.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Model name.
     pub model: String,
     /// Number of messages.

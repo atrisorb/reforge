@@ -28,7 +28,7 @@ use crate::integrations::{
 use crate::re::{DiskVolume, EnvironmentProbe, SandboxManager, extract_strings, triage_file};
 use crate::session::{ChatMessage, Session};
 use crate::web::{playwright_capture, web_static_recon};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -114,7 +114,7 @@ pub struct StageRecord {
     pub status: StageStatus,
     pub summary: String,
     pub artifacts: Vec<PathBuf>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
 }
 
 /// Target kind (local artifact/directory or live web URL).
@@ -138,8 +138,8 @@ pub struct PipelineRun {
     pub mode: PipelineMode,
     pub target_stack: String,
     pub use_playwright: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
     pub run_dir: PathBuf,
     pub staged_copy: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,9 +169,9 @@ impl PipelineRun {
             slot.status = status;
             slot.summary = summary;
             slot.artifacts = artifacts;
-            slot.completed_at = Some(Utc::now());
+            slot.completed_at = Some(Timestamp::now());
         }
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Format a compact Markdown/CLI status card for this run.
@@ -284,9 +284,9 @@ impl PipelineStore {
     /// Create a new initialized `PipelineRun` manifest.
     #[must_use]
     pub fn create_run(&self, opts: &PipelineOptions) -> PipelineRun {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let short_id = Uuid::new_v4().to_string()[..8].to_owned();
-        let run_id = format!("{}-{short_id}", now.format("%Y%m%d-%H%M%S"));
+        let run_id = format!("{}-{short_id}", now.strftime("%Y%m%d-%H%M%S"));
         let target_kind = classify_target_kind(&opts.target);
         let run_dir = self.root.join(&run_id);
 
@@ -854,7 +854,7 @@ pub async fn execute_pipeline(
             "schema": "reforge.verify.gate.v1",
             "pipeline_id": run.id,
             "archetype": run.kind.blueprint().slug,
-            "generated_at": Utc::now().to_rfc3339(),
+            "generated_at": Timestamp::now().to_string(),
             "target": run.target,
             "mode": run.mode.label(),
             "goal": run.goal,

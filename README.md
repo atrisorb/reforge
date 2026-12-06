@@ -16,10 +16,10 @@ Built in Rust (`ratatui` + `tokio` + `goblin` + `reqwest`) as a single fast nati
 
 - **Universal Multi-Protocol LLM Support**:
   - **OpenAI Responses API** (`/v1/responses`) + **OpenAI-Compatible Chat Completions** (`/v1/chat/completions`) for OpenAI, xAI, Mistral, DeepSeek, Groq, OpenRouter, TokenCraft, LM Studio, vLLM, or any custom endpoint — with 5-level `reasoning.effort` (`none|low|medium|high|xhigh`) and reasoning summary streaming
-  - **Anthropic Messages API (`2026-10-21`)** (`/v1/messages` with `Authorization: Bearer` auth) with **Adaptive Thinking** (`thinking: { type: "adaptive" }`, `output_config.effort`) and multi-breakpoint prompt caching (`cache_control: ephemeral`)
+  - **Anthropic Messages API (`2026-10-21`)** (`/v1/messages` with `Authorization: Bearer` auth) with **Adaptive Thinking** (`thinking: { type: "adaptive", display: "summarized" }`, `output_config.effort`, signed `thinking` blocks replayed across tool-use turns) and multi-breakpoint prompt caching (`cache_control: ephemeral`)
   - **Google Gemini Native API** with `x-goog-api-key` header auth, `thinkingConfig.thinkingLevel`, thought streaming, and multi-turn `thoughtSignature` preservation
   - **Ollama Native API** (`/api/chat` + `/api/tags`) with local model discovery and native `think` / `message.thinking` streaming
-  - **MCP 2.0 (`2026-07-28`) Streamable HTTP & Stdio Bridge** (`Mcp-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, JSON + SSE response parsing)
+  - **MCP 2.0 (`2026-07-28`) Streamable HTTP & Stdio Bridge**: stateless per-request `_meta` (protocol version, client info, capabilities), mirrored `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*` headers, `server/discover` probing, JSON + SSE response parsing, and automatic fallback to the `initialize` handshake for legacy (`2025-11-25` and earlier) servers
 - **Built for Reverse Engineering (LeanREA-Native)**:
   - Zero-dependency pure-Rust triage (`re_triage`, `re_strings`, `re_hexdump`) for PE/ELF/Mach-O/Fat binaries, WebAssembly, Android APK/DEX, Electron ASAR, Flutter AOT snapshots (auto-extracts Dart snapshot hash), Hermes bytecode, SQLite3, PCAP/PCAPNG, SquashFS firmware, and minified JS bundles.
   - Isolated copy sandbox (`$TMPDIR/reforge-re/<target-hash>/`) so originals are never modified.

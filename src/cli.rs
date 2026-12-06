@@ -1203,7 +1203,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 no_screenshots,
                 wait_ms,
             } => {
-                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
                 let out_dir = sandbox.root().join("playwright").join(ts.to_string());
                 let rep = playwright_capture(&url, &out_dir, !no_screenshots, wait_ms).await?;
                 println!("{}", rep.to_markdown());

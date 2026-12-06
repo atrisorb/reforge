@@ -544,6 +544,7 @@ impl LlmClient {
             tool_calls,
             usage,
             finish_reason,
+            ..LlmResponse::default()
         })
     }
 
@@ -764,6 +765,7 @@ impl LlmClient {
             tool_calls,
             usage,
             finish_reason: Some("completed".to_owned()),
+            ..LlmResponse::default()
         })
     }
 
@@ -866,8 +868,10 @@ impl LlmClient {
         }
 
         // Wire Adaptive Thinking + Effort Controls (Anthropic Messages API 2026-10-21).
+        // Claude 5 models default `display` to "omitted" (empty thinking text), so ask for
+        // the summarized form explicitly to keep the live reasoning pane populated.
         if req.reasoning_effort != ReasoningEffort::None {
-            body["thinking"] = json!({ "type": "adaptive" });
+            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
             body["output_config"] = json!({ "effort": req.reasoning_effort.label() });
         }
 
@@ -916,6 +920,9 @@ impl LlmClient {
         };
         let mut finish_reason = None;
         let mut blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        // Signed thinking blocks keyed by stream index: (position among replayed blocks, block).
+        let mut reasoning: BTreeMap<usize, (usize, Value)> = BTreeMap::new();
+        let mut seen_text = false;
 
         let mut stream = resp.bytes_stream();
         let mut line_buf = String::new();
@@ -950,13 +957,23 @@ impl LlmClient {
                     }
                     "content_block_start" => {
                         let idx = val["index"].as_u64().unwrap_or(0) as usize;
-                        if val["content_block"]["type"].as_str() == Some("tool_use") {
-                            let id = val["content_block"]["id"].as_str().unwrap_or("").to_owned();
-                            let name = val["content_block"]["name"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_owned();
-                            blocks.insert(idx, (id, name, String::new()));
+                        match val["content_block"]["type"].as_str() {
+                            Some("tool_use") => {
+                                let id =
+                                    val["content_block"]["id"].as_str().unwrap_or("").to_owned();
+                                let name = val["content_block"]["name"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_owned();
+                                blocks.insert(idx, (id, name, String::new()));
+                            }
+                            Some("text") => seen_text = true,
+                            Some("thinking" | "redacted_thinking") => {
+                                // Replayed assistant content is `[text?, tool_use...]`.
+                                let at = usize::from(seen_text) + blocks.len();
+                                reasoning.insert(idx, (at, val["content_block"].clone()));
+                            }
+                            _ => {}
                         }
                     }
                     "content_block_delta" => {
@@ -971,8 +988,21 @@ impl LlmClient {
                                     }
                                 }
                             }
+                            "signature_delta" => {
+                                if let Some(sig) = delta["signature"].as_str()
+                                    && let Some((_, block)) = reasoning.get_mut(&idx)
+                                {
+                                    block["signature"] = Value::String(sig.to_owned());
+                                }
+                            }
                             "thinking_delta" => {
                                 if let Some(th) = delta["thinking"].as_str() {
+                                    if let Some((_, block)) = reasoning.get_mut(&idx) {
+                                        let mut full =
+                                            block["thinking"].as_str().unwrap_or("").to_owned();
+                                        full.push_str(th);
+                                        block["thinking"] = Value::String(full);
+                                    }
                                     thinking.push_str(th);
                                     if let Some(sender) = tx {
                                         let _ =
@@ -1001,10 +1031,24 @@ impl LlmClient {
                             let _ = sender.send(StreamEvent::Usage(usage.clone()));
                         }
                     }
+                    "error" => {
+                        let kind = val["error"]["type"].as_str().unwrap_or("error");
+                        let msg = val["error"]["message"].as_str().unwrap_or("stream error");
+                        return Err(llm_err(provider, format!("{kind}: {msg}")));
+                    }
                     _ => {}
                 }
             }
         }
+
+        let reasoning_blocks = reasoning
+            .into_values()
+            .filter(|(_, block)| {
+                block["type"].as_str() == Some("redacted_thinking")
+                    || block["signature"].as_str().is_some_and(|s| !s.is_empty())
+            })
+            .map(|(at, block)| json!({ "at": at, "block": block }))
+            .collect();
 
         let tool_calls = blocks
             .into_values()
@@ -1023,6 +1067,7 @@ impl LlmClient {
             tool_calls,
             usage,
             finish_reason,
+            reasoning_blocks,
         })
     }
 
@@ -1203,6 +1248,7 @@ impl LlmClient {
             tool_calls,
             usage,
             finish_reason,
+            ..LlmResponse::default()
         })
     }
 
@@ -1345,6 +1391,7 @@ impl LlmClient {
             tool_calls,
             usage,
             finish_reason: Some("stop".to_owned()),
+            ..LlmResponse::default()
         })
     }
 }
@@ -1451,6 +1498,7 @@ fn parse_openai_non_streaming(
         tool_calls,
         usage,
         finish_reason: choice["finish_reason"].as_str().map(ToOwned::to_owned),
+        ..LlmResponse::default()
     })
 }
 
@@ -1485,6 +1533,8 @@ fn build_anthropic_messages(messages: &[ChatMessage], enable_rolling_cache: bool
                 }
                 if blocks.is_empty() {
                     blocks.push(json!({ "type": "text", "text": "" }));
+                } else {
+                    blocks = interleave_reasoning_blocks(blocks, &m.reasoning_blocks);
                 }
                 out.push(json!({ "role": "assistant", "content": blocks }));
             }
@@ -1516,6 +1566,27 @@ fn build_anthropic_messages(messages: &[ChatMessage], enable_rolling_cache: bool
         }
     }
 
+    out
+}
+
+/// Re-insert signed `thinking` / `redacted_thinking` blocks, unmodified and in their
+/// original order, ahead of the content block each one preceded. The Messages API
+/// requires them back while a tool-use turn is in progress.
+fn interleave_reasoning_blocks(content: Vec<Value>, reasoning: &[Value]) -> Vec<Value> {
+    if reasoning.is_empty() {
+        return content;
+    }
+    let last = content.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(content.len() + reasoning.len());
+    for (i, block) in content.into_iter().enumerate() {
+        for entry in reasoning {
+            let at = entry["at"].as_u64().map_or(0, |a| a as usize).min(last);
+            if at == i && entry["block"].is_object() {
+                out.push(entry["block"].clone());
+            }
+        }
+        out.push(block);
+    }
     out
 }
 
@@ -1599,6 +1670,8 @@ fn is_retryable_error(err: &ReforgeError) -> bool {
             || message.contains("HTTP 502")
             || message.contains("HTTP 503")
             || message.contains("HTTP 504")
+            || message.contains("HTTP 529")
+            || message.contains("overloaded_error")
             || message.contains("timed out")
             || message.contains("connection reset");
     }
@@ -1609,5 +1682,53 @@ fn llm_err(provider: &ProviderConfig, message: String) -> ReforgeError {
     ReforgeError::Llm {
         provider: provider.id.clone(),
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::ToolCall;
+
+    #[test]
+    fn anthropic_replays_signed_thinking_blocks_before_their_tool_use() {
+        let thinking = json!({ "type": "thinking", "thinking": "plan", "signature": "sig-1" });
+        let between = json!({ "type": "redacted_thinking", "data": "opaque" });
+        let call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            name: "strings".to_owned(),
+            arguments: json!({}),
+            thought_signature: None,
+        };
+        let assistant = ChatMessage::assistant("Looking.", None, vec![call("t1"), call("t2")])
+            .with_reasoning_blocks(vec![
+                json!({ "at": 0, "block": thinking }),
+                json!({ "at": 2, "block": between }),
+            ]);
+        let msgs = vec![
+            ChatMessage::user("triage app.bin"),
+            assistant,
+            ChatMessage::tool_result("t1", "strings", "out"),
+        ];
+
+        let built = build_anthropic_messages(&msgs, false);
+        let types: Vec<&str> = built[1]["content"]
+            .as_array()
+            .expect("assistant content")
+            .iter()
+            .filter_map(|b| b["type"].as_str())
+            .collect();
+        assert_eq!(
+            types,
+            ["thinking", "text", "tool_use", "redacted_thinking", "tool_use"]
+        );
+        assert_eq!(built[1]["content"][0]["signature"], "sig-1");
+        assert_eq!(built[1]["content"][0]["thinking"], "plan");
+    }
+
+    #[test]
+    fn assistant_messages_without_reasoning_are_unchanged() {
+        let built = build_anthropic_messages(&[ChatMessage::assistant("hi", None, vec![])], false);
+        assert_eq!(built[0]["content"], json!([{ "type": "text", "text": "hi" }]));
     }
 }

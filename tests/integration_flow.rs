@@ -757,3 +757,16 @@ async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> re
     assert!(!failed_packet.to_string().contains("ArtCraft"));
     Ok(())
 }
+
+#[test]
+fn sessions_written_with_chrono_timestamps_still_load() {
+    // Sessions saved before the chrono -> jiff migration carry RFC 3339 timestamps
+    // with nanoseconds and either a `Z` or `+00:00` suffix.
+    for ts in ["2026-12-05T22:33:01.123456789Z", "2026-12-05T22:33:01+00:00"] {
+        let raw = format!(r#"{{"role":"user","content":"hi","timestamp":"{ts}"}}"#);
+        let msg: reforge::session::ChatMessage =
+            serde_json::from_str(&raw).expect("legacy timestamp parses");
+        assert_eq!(msg.timestamp.strftime("%Y%m%d-%H%M%S").to_string(), "20261205-223301");
+        assert!(msg.reasoning_blocks.is_empty());
+    }
+}

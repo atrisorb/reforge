@@ -7,7 +7,7 @@
 //! a deterministic defense-in-depth perimeter between untrusted data and the LLM.
 
 use crate::config::{AppConfig, PromptDefenseMode, SecretRedactionMode};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -119,7 +119,7 @@ pub struct InjectionScanReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaintEvent {
     /// UTC timestamp when taint occurred.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Source tool or imported file path.
     pub source: String,
     /// Severity level.
@@ -157,7 +157,7 @@ impl TaintLedger {
             .into_iter()
             .collect();
         self.events.push(TaintEvent {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             source: source.into(),
             risk: report.risk,
             summary: if cats.is_empty() {

@@ -335,11 +335,10 @@ impl AgentEngine {
             let _ = event_tx.send(AgentEvent::UsageUpdated(session.usage.clone()));
 
             let tool_calls = resp.tool_calls.clone();
-            session.push_message(ChatMessage::assistant(
-                resp.content,
-                resp.thinking,
-                resp.tool_calls,
-            ));
+            session.push_message(
+                ChatMessage::assistant(resp.content, resp.thinking, resp.tool_calls)
+                    .with_reasoning_blocks(resp.reasoning_blocks),
+            );
 
             if tool_calls.is_empty() {
                 break;

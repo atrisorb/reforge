@@ -687,7 +687,7 @@ fn render_chat_transcript(
     let mut lines: Vec<Line<'static>> = Vec::new();
     for msg in &app.session.messages {
         let ts = if app.cfg.ui.show_timestamps {
-            format!(" {}", msg.timestamp.format("%H:%M:%S"))
+            format!(" {}", msg.timestamp.strftime("%H:%M:%S"))
         } else {
             String::new()
         };
@@ -1736,7 +1736,7 @@ fn render_sessions_tab(
                         format!(
                             "{} msgs  {}",
                             s.message_count,
-                            s.updated_at.format("%Y-%m-%d %H:%M")
+                            s.updated_at.strftime("%Y-%m-%d %H:%M")
                         ),
                         theme.muted_style(),
                     ),

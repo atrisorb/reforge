@@ -67,4 +67,7 @@ pub struct LlmResponse {
     pub usage: TokenUsage,
     /// Provider stop/finish reason.
     pub finish_reason: Option<String>,
+    /// Opaque provider reasoning blocks that must be replayed verbatim on the next
+    /// request (see `ChatMessage::reasoning_blocks`).
+    pub reasoning_blocks: Vec<serde_json::Value>,
 }

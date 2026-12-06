@@ -6,7 +6,7 @@
 //! It is strictly opt-in in Reforge pipelines (`--autocraft` or `reforge autocraft handoff`).
 
 use crate::error::{ReforgeError, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -198,7 +198,7 @@ impl AutoCraftBridge {
             "schema": "reforge.autocraft.packet.v2",
             "tool": "storytold/autocraft",
             "pipeline_id": input.pipeline_id,
-            "generated_at": Utc::now().to_rfc3339(),
+            "generated_at": Timestamp::now().to_string(),
             "target": input.target,
             "mode": input.mode,
             "goal": input.goal,

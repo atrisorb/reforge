@@ -6,7 +6,8 @@
 //! enforces single-concept RE-scoped queries.
 
 use crate::error::{ReforgeError, Result};
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use crate::connectors::mcp;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -164,19 +165,6 @@ impl Context7Client {
 
     async fn call_mcp_tool(&self, tool_name: &str, arguments: Value) -> Result<String> {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            ACCEPT,
-            HeaderValue::from_static("application/json, text/event-stream"),
-        );
-        headers.insert(
-            "Mcp-Protocol-Version",
-            HeaderValue::from_static(crate::connectors::mcp::MCP_PROTOCOL_VERSION),
-        );
-        headers.insert("Mcp-Method", HeaderValue::from_static("tools/call"));
-        if let Ok(name_val) = HeaderValue::from_str(tool_name) {
-            headers.insert("Mcp-Name", name_val);
-        }
         if let Some(ref key) = self.api_key {
             let bearer = if key.len() >= 7 && key[..7].eq_ignore_ascii_case("bearer ") {
                 key.clone()
@@ -188,62 +176,35 @@ impl Context7Client {
             }
         }
 
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments,
-            }
-        });
+        // The shared bridge speaks stateless MCP 2026-07-28 (per-request `_meta` plus the
+        // mirrored `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` headers) and falls
+        // back to the `initialize` handshake for older deployments.
+        let response = mcp::http_roundtrip(
+            &self.http,
+            &self.endpoint,
+            &headers,
+            "tools/call",
+            json!({ "name": tool_name, "arguments": arguments }),
+        )
+        .await
+        .map_err(|e| ReforgeError::Connector(format!("Context7: {e}")))?;
 
-        let resp = self
-            .http
-            .post(&self.endpoint)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ReforgeError::Connector(format!("Context7 HTTP error: {e}")))?;
+        let result = mcp::into_result(response)
+            .map_err(|e| ReforgeError::Connector(format!("Context7: {e}")))?;
 
-        let status = resp.status();
-        let raw_body = resp
-            .text()
-            .await
-            .map_err(|e| ReforgeError::Connector(format!("Context7 body read error: {e}")))?;
-
-        if !status.is_success() {
-            return Err(ReforgeError::Connector(format!(
-                "Context7 HTTP {status}: {}",
-                clip_text(&raw_body, 400)
-            )));
-        }
-
-        let json_val = parse_json_or_sse(&raw_body).ok_or_else(|| {
-            ReforgeError::Connector(format!(
-                "Context7 returned unexpected payload: {}",
-                clip_text(&raw_body, 300)
-            ))
-        })?;
-
-        if let Some(err) = json_val.get("error") {
-            return Err(ReforgeError::Connector(format!(
-                "Context7 RPC error: {err}"
-            )));
-        }
-
-        if let Some(arr) = json_val["result"]["content"].as_array() {
+        if let Some(arr) = result["content"].as_array() {
             let texts: Vec<&str> = arr
                 .iter()
                 .filter_map(|blk| blk["text"].as_str())
                 .collect();
             if !texts.is_empty() {
-                return Ok(texts.join("\n\n"));
+                return Ok(texts.join("
+
+"));
             }
         }
 
-        Ok(serde_json::to_string_pretty(&json_val["result"]).unwrap_or(raw_body))
+        Ok(serde_json::to_string_pretty(&result).unwrap_or_default())
     }
 
     fn read_cache(&self, key: &str) -> Option<String> {
@@ -280,27 +241,6 @@ pub fn extract_first_library_id(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_json_or_sse(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        return Some(v);
-    }
-    // Streamable HTTP MCP often wraps JSON-RPC in `event: message\ndata: {...}`
-    let mut last_json = None;
-    for line in trimmed.lines() {
-        if let Some(data) = line.trim().strip_prefix("data:") {
-            let payload = data.trim();
-            if !payload.is_empty()
-                && payload != "[DONE]"
-                && let Ok(v) = serde_json::from_str::<Value>(payload)
-            {
-                last_json = Some(v);
-            }
-        }
-    }
-    last_json
 }
 
 fn cache_hash(kind: &str, a: &str, b: &str) -> String {
@@ -349,7 +289,7 @@ mod tests {
     #[test]
     fn parses_sse_framed_mcp_response() {
         let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n\n";
-        let val = parse_json_or_sse(sse).expect("should parse sse");
+        let val = mcp::parse_mcp_json_or_sse(sse).expect("should parse sse");
         assert_eq!(val["result"]["content"][0]["text"], "ok");
     }
 }

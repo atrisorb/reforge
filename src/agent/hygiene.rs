@@ -5,7 +5,7 @@
 use crate::config::{AppConfig, ReasoningEffort};
 use crate::re::SandboxManager;
 use crate::session::{ChatMessage, MessageRole, Session};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -600,7 +600,7 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
     let ck = extract_checkpoint(&session.messages);
     let mut out = String::with_capacity(3072);
     let _ = writeln!(out, "# Reforge Context Handoff: {}\n", session.title);
-    let _ = writeln!(out, "- **Generated**: {}", Utc::now().to_rfc3339());
+    let _ = writeln!(out, "- **Generated**: {}", Timestamp::now());
     let _ = writeln!(out, "- **Session ID**: `{}`", session.id);
     let _ = writeln!(out, "- **Working Directory**: `{}`", cwd.display());
     let _ = writeln!(out, "- **Provider / Model**: `{}` / `{}`", session.provider_id, session.model);
@@ -709,7 +709,7 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
             let _ = writeln!(
                 out,
                 "- [{}] `{}` -> **{}** ({})",
-                ev.timestamp.format("%H:%M:%S UTC"),
+                ev.timestamp.strftime("%H:%M:%S UTC"),
                 ev.source,
                 ev.risk.label(),
                 ev.summary

@@ -888,7 +888,7 @@ async fn tool_web_playwright_capture(args: &Value, ctx: &ToolContext) -> Result<
     let url = required_str(args, "url", "web_playwright_capture")?;
     let screenshots = args["screenshots"].as_bool().unwrap_or(true);
     let wait_ms = args["wait_ms"].as_u64().unwrap_or(1500);
-    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
     let out_dir = ctx.sandbox.root().join("playwright").join(ts.to_string());
     let report = playwright_capture(url, &out_dir, screenshots, wait_ms).await?;
     Ok(report.to_markdown())

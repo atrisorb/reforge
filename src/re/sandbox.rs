@@ -93,7 +93,7 @@ impl SandboxManager {
     pub fn save_overflow_output(&self, label: &str, full_output: &str) -> Result<PathBuf> {
         let out_dir = self.root.join("outputs");
         std::fs::create_dir_all(&out_dir)?;
-        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
         let slug = sanitize_slug(label);
         let path = out_dir.join(format!("{ts}-{slug}.txt"));
         std::fs::write(&path, full_output)?;
