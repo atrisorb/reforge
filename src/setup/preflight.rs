@@ -7,6 +7,7 @@
 //!   asking the user to clean space and press `[r]` to **refresh disk space live**
 //!   without closing or reopening the terminal!
 
+use super::InstallVerdict;
 use crate::error::Result;
 use crate::pipeline::classifier::PipelineBlueprint;
 use crate::re::{DiskVolume, EnvironmentProbe, StorageSnapshot, format_mb};
@@ -391,8 +392,8 @@ pub fn run_interactive_preflight(
     }
 
     // Execute confirmed installations transparently with live terminal output!
-    let mut installed_tools = Vec::new();
     let to_install: Vec<PreflightToolItem> = plan.tools_to_install().into_iter().cloned().collect();
+    let mut installed_tools = Vec::new();
     if !to_install.is_empty() {
         let mut out = io::stdout();
         writeln!(out, "\n=== Reforge Preflight Installer ({} tool(s)) ===", to_install.len())?;
@@ -404,45 +405,13 @@ pub fn run_interactive_preflight(
                 format_mb(vol.available_mb)
             )?;
         }
-        for item in &to_install {
-            match &item.install_command {
-                Some(cmd) => {
-                    writeln!(out, "\n-> Installing {} ({})...", item.name, format_mb(item.needed_mb))?;
-                    writeln!(out, "   Command: {cmd}")?;
-                    out.flush()?;
-                    let ok = run_shell_install(cmd, &env.shell);
-                    // The exit code only says the command ran: look for the tool again.
-                    let verified = ok
-                        && env
-                            .reprobe_tool(&item.id)
-                            .is_some_and(|t| t.is_installed());
-                    if verified {
-                        writeln!(out, "   [OK] {} installed and verified.", item.name)?;
-                        installed_tools.push(item.id.clone());
-                    } else if ok {
-                        writeln!(
-                            out,
-                            "   [WARN] The command finished, but {} was not found afterwards (fallback: {}).",
-                            item.name, item.fallback
-                        )?;
-                    } else {
-                        writeln!(
-                            out,
-                            "   [WARN] Installation command returned non-zero for {} (fallback: {}).",
-                            item.name, item.fallback
-                        )?;
-                    }
-                }
-                None => {
-                    writeln!(
-                        out,
-                        "\n-> [MANUAL] {} has no automatic package-manager recipe on {}. Fallback: {}",
-                        item.name, env.os, item.fallback
-                    )?;
-                }
-            }
-        }
-        out.flush()?;
+        installed_tools = install_confirmed_tools(
+            &mut out,
+            &to_install,
+            &env.os,
+            |cmd| super::execute_install_command(cmd, &env.shell),
+            |id| env.reprobe_tool(id),
+        )?;
     }
 
     // Re-scan environment deeply so newly installed binaries & versions are resolved immediately!
@@ -662,8 +631,60 @@ fn draw_preflight_ui(
     frame.render_widget(footer, layout[3]);
 }
 
-fn run_shell_install(cmd: &str, shell: &str) -> bool {
-    super::execute_install_command(cmd, shell).is_ok()
+/// Install every confirmed tool with `run`, verify each one with `reprobe` (by tool ID)
+/// and return the IDs that are installed and new enough afterwards.
+fn install_confirmed_tools(
+    out: &mut impl Write,
+    to_install: &[PreflightToolItem],
+    os: &str,
+    mut run: impl FnMut(&str) -> std::result::Result<super::InstallResult, String>,
+    mut reprobe: impl FnMut(&str) -> Option<crate::re::ToolProbeStatus>,
+) -> io::Result<Vec<String>> {
+    let mut installed_tools = Vec::new();
+    for item in to_install {
+        let Some(cmd) = &item.install_command else {
+            writeln!(
+                out,
+                "\n-> [MANUAL] {} has no automatic package-manager recipe on {os}. Fallback: {}",
+                item.name, item.fallback
+            )?;
+            continue;
+        };
+        writeln!(out, "\n-> Installing {} ({})...", item.name, format_mb(item.needed_mb))?;
+        writeln!(out, "   Command: {cmd}")?;
+        out.flush()?;
+        match super::install_and_verify(cmd, &mut run, || reprobe(&item.id)) {
+            InstallVerdict::Verified { path, .. } => {
+                writeln!(out, "   [OK] {} installed and verified at {}.", item.name, path.display())?;
+                installed_tools.push(item.id.clone());
+            }
+            InstallVerdict::BelowMinimum { path } => {
+                writeln!(
+                    out,
+                    "   [WARN] The command finished, but {} at {} is still below the minimum version (fallback: {}).",
+                    item.name,
+                    path.display(),
+                    item.fallback
+                )?;
+            }
+            InstallVerdict::NotFound => {
+                writeln!(
+                    out,
+                    "   [WARN] The command finished, but {} was not found afterwards (fallback: {}).",
+                    item.name, item.fallback
+                )?;
+            }
+            InstallVerdict::Failed(err) => {
+                writeln!(
+                    out,
+                    "   [WARN] Installation command failed for {} ({err}; fallback: {}).",
+                    item.name, item.fallback
+                )?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(installed_tools)
 }
 
 #[cfg(test)]
@@ -707,5 +728,109 @@ mod tests {
         // Simulate user freeing disk space -> live check now unlocks proceed!
         plan.storage.volumes[0].available_mb = 5_000;
         assert!(plan.can_proceed_with_install());
+    }
+
+    fn item(id: &str, cmd: Option<&str>) -> PreflightToolItem {
+        PreflightToolItem {
+            id: id.to_owned(),
+            name: format!("{id}-name"),
+            category: "test".to_owned(),
+            purpose: String::new(),
+            fallback: format!("{id}-fallback"),
+            is_visual: false,
+            required: true,
+            already_satisfied: false,
+            status_label: "NOT INSTALLED".to_owned(),
+            needed_mb: 10,
+            selected: true,
+            install_command: cmd.map(ToOwned::to_owned),
+        }
+    }
+
+    fn found(id: &str, satisfied: bool) -> crate::re::ToolProbeStatus {
+        crate::re::ToolProbeStatus {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            category: String::new(),
+            purpose: String::new(),
+            fallback: String::new(),
+            recommended: false,
+            estimated_disk_mb: 0,
+            is_visual: false,
+            min_version: Some("2.0.0".to_owned()),
+            installed_path: Some(std::path::PathBuf::from(format!("/opt/{id}/bin/{id}"))),
+            installed_version: Some(if satisfied { "2.1.0" } else { "1.0.0" }.to_owned()),
+            version_satisfied: satisfied,
+            install_command: None,
+        }
+    }
+
+    #[test]
+    fn preflight_counts_only_tools_found_after_their_install() {
+        use super::super::InstallResult;
+        let items = [
+            item("ok", Some("install ok")),
+            item("already", Some("winget install --id Already -e")),
+            item("vanished", Some("install vanished")),
+            item("old", Some("install old")),
+            item("broken", Some("install broken")),
+            item("manual", None),
+        ];
+        let mut ran = Vec::new();
+        let mut reprobed = Vec::new();
+        let mut out = Vec::new();
+        let installed = install_confirmed_tools(
+            &mut out,
+            &items,
+            "linux",
+            |cmd| {
+                ran.push(cmd.to_owned());
+                match cmd {
+                    "install broken" => Err("exited with code 2 (0x00000002)".to_owned()),
+                    c if c.starts_with("winget") => Ok(InstallResult::AlreadyInstalled),
+                    _ => Ok(InstallResult::Installed),
+                }
+            },
+            |id| {
+                reprobed.push(id.to_owned());
+                match id {
+                    "ok" | "already" => Some(found(id, true)),
+                    "old" => Some(found(id, false)),
+                    _ => None,
+                }
+            },
+        )
+        .expect("io");
+
+        assert_eq!(installed, ["ok", "already"]);
+        // Every recipe ran once; the manual tool has none.
+        assert_eq!(ran.len(), 5);
+        // Only tools whose command succeeded are looked for again.
+        assert_eq!(reprobed, ["ok", "already", "vanished", "old"]);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("[OK] ok-name installed and verified at /opt/ok/bin/ok."), "{text}");
+        assert!(text.contains("vanished-name was not found afterwards (fallback: vanished-fallback)"), "{text}");
+        assert!(text.contains("old-name at /opt/old/bin/old is still below the minimum version"), "{text}");
+        assert!(text.contains("Installation command failed for broken-name (exited with code 2"), "{text}");
+        assert!(text.contains("[MANUAL] manual-name has no automatic package-manager recipe on linux"), "{text}");
+    }
+
+    #[test]
+    fn preflight_verifies_a_real_command_against_a_real_probe() {
+        // A harmless command that succeeds, then a real re-probe of a catalog tool that is
+        // certainly present (cargo runs these tests): counted as installed.
+        let env = EnvironmentProbe::scan(std::env::current_dir().expect("cwd"));
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let mut out = Vec::new();
+        let installed = install_confirmed_tools(
+            &mut out,
+            &[item("cargo", Some("exit 0")), item("cargo", Some("exit 9"))],
+            &env.os,
+            |cmd| super::super::execute_install_command(cmd, shell),
+            |id| env.reprobe_tool(id),
+        )
+        .expect("io");
+        assert_eq!(installed, ["cargo"], "{}", String::from_utf8_lossy(&out));
+        assert!(String::from_utf8_lossy(&out).contains("exited with code 9"));
     }
 }

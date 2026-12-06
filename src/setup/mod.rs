@@ -8,6 +8,7 @@ use crate::config::{AppConfig, ConfigManager, ConfigScope};
 use crate::error::Result;
 use crate::re::{EnvironmentProbe, ToolProbeStatus, format_mb};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Summary returned after the interactive setup wizard completes.
@@ -171,52 +172,12 @@ pub fn run_interactive_setup(
                         InstallChoice::Yes => {
                             writeln!(stdout, "  -> Running: {cmd}")?;
                             stdout.flush()?;
-                            match execute_install_command(cmd, &probe.shell) {
-                                Ok(result) => {
-                                    // The exit code only says the command ran: look for
-                                    // the tool again before calling it installed.
-                                    let after = probe.reprobe_tool(&tool.id);
-                                    let found = after.as_ref().and_then(|t| t.installed_path.as_ref());
-                                    match (found, after.as_ref().is_some_and(|t| t.is_installed())) {
-                                        (Some(path), true) => {
-                                            let how = if result == InstallResult::AlreadyInstalled {
-                                                "was already installed"
-                                            } else {
-                                                "installed"
-                                            };
-                                            writeln!(
-                                                stdout,
-                                                "  [OK] {} {how}; verified at {}",
-                                                tool.name,
-                                                path.display()
-                                            )?;
-                                            outcome.installed.push(tool.id.clone());
-                                        }
-                                        (Some(path), false) => {
-                                            writeln!(
-                                                stdout,
-                                                "  [WARN] {} found at {} but still below the minimum version {}.",
-                                                tool.name,
-                                                path.display(),
-                                                tool.min_version.as_deref().unwrap_or("?")
-                                            )?;
-                                            outcome.unverified.push(tool.id.clone());
-                                        }
-                                        (None, _) => {
-                                            writeln!(
-                                                stdout,
-                                                "  [WARN] The command finished, but no {} executable was found. Not counted as installed.",
-                                                tool.name
-                                            )?;
-                                            outcome.unverified.push(tool.id.clone());
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    writeln!(stdout, "  [ERR] Failed to install {}: {err}", tool.name)?;
-                                    outcome.failed.push((tool.id.clone(), err));
-                                }
-                            }
+                            let verdict = install_and_verify(
+                                cmd,
+                                |c| execute_install_command(c, &probe.shell),
+                                || probe.reprobe_tool(&tool.id),
+                            );
+                            record_install_verdict(&mut stdout, tool, verdict, &mut outcome)?;
                         }
                         InstallChoice::No => {
                             writeln!(stdout, "  -> Skipped {}.", tool.id)?;
@@ -302,6 +263,89 @@ pub fn run_interactive_setup(
     stdout.flush()?;
 
     Ok(outcome)
+}
+
+/// What a confirmed install amounted to once the tool was looked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallVerdict {
+    /// Found afterwards and new enough. `already`: the package manager said there was
+    /// nothing to do.
+    Verified { path: PathBuf, already: bool },
+    /// Found afterwards, but still below the catalog's minimum version.
+    BelowMinimum { path: PathBuf },
+    /// The command succeeded, but no executable was found afterwards.
+    NotFound,
+    /// The command failed or could not be started.
+    Failed(String),
+}
+
+/// Run one install recipe with `run`, then look for the tool again with `reprobe`:
+/// an exit code only says the command ran, not that the tool is now usable.
+pub(crate) fn install_and_verify(
+    cmd: &str,
+    run: impl FnOnce(&str) -> std::result::Result<InstallResult, String>,
+    reprobe: impl FnOnce() -> Option<ToolProbeStatus>,
+) -> InstallVerdict {
+    let result = match run(cmd) {
+        Ok(result) => result,
+        Err(err) => return InstallVerdict::Failed(err),
+    };
+    match reprobe() {
+        Some(ToolProbeStatus {
+            installed_path: Some(path),
+            version_satisfied,
+            ..
+        }) => {
+            if version_satisfied {
+                InstallVerdict::Verified {
+                    path,
+                    already: result == InstallResult::AlreadyInstalled,
+                }
+            } else {
+                InstallVerdict::BelowMinimum { path }
+            }
+        }
+        _ => InstallVerdict::NotFound,
+    }
+}
+
+/// Tell the user how the install of `tool` ended and file it in `outcome`.
+fn record_install_verdict(
+    out: &mut impl Write,
+    tool: &ToolProbeStatus,
+    verdict: InstallVerdict,
+    outcome: &mut SetupOutcome,
+) -> io::Result<()> {
+    match verdict {
+        InstallVerdict::Verified { path, already } => {
+            let how = if already { "was already installed" } else { "installed" };
+            writeln!(out, "  [OK] {} {how}; verified at {}", tool.name, path.display())?;
+            outcome.installed.push(tool.id.clone());
+        }
+        InstallVerdict::BelowMinimum { path } => {
+            writeln!(
+                out,
+                "  [WARN] {} found at {} but still below the minimum version {}.",
+                tool.name,
+                path.display(),
+                tool.min_version.as_deref().unwrap_or("?")
+            )?;
+            outcome.unverified.push(tool.id.clone());
+        }
+        InstallVerdict::NotFound => {
+            writeln!(
+                out,
+                "  [WARN] The command finished, but no {} executable was found. Not counted as installed.",
+                tool.name
+            )?;
+            outcome.unverified.push(tool.id.clone());
+        }
+        InstallVerdict::Failed(err) => {
+            writeln!(out, "  [ERR] Failed to install {}: {err}", tool.name)?;
+            outcome.failed.push((tool.id.clone(), err));
+        }
+    }
+    Ok(())
 }
 
 /// Answer to the per-tool install prompt.
@@ -433,32 +477,51 @@ fn powershell_script(cmd: &str) -> String {
 /// and `PACKAGE_ALREADY_INSTALLED` (0x8A150061).
 const WINGET_ALREADY_INSTALLED: [i32; 2] = [0x8A15_002B_u32 as i32, 0x8A15_0061_u32 as i32];
 
+/// Run an install recipe through `shell` (inheriting the terminal) and classify its exit.
 pub(crate) fn execute_install_command(
     cmd: &str,
     shell: &str,
 ) -> std::result::Result<InstallResult, String> {
-    let status = if cfg!(windows) {
+    let status = install_process(cmd, shell)
+        .status()
+        .map_err(|e| e.to_string())?;
+    classify_install_exit(cmd, status.code())
+}
+
+/// The process that runs `cmd`: `cmd /C` or `<powershell> -Command` on Windows, `sh -c`
+/// elsewhere.
+fn install_process(cmd: &str, shell: &str) -> Command {
+    let mut process;
+    if cfg!(windows) {
         if shell.eq_ignore_ascii_case("cmd") {
-            Command::new("cmd").args(["/C", cmd]).status()
+            process = Command::new("cmd");
+            process.args(["/C", cmd]);
         } else {
-            let script = powershell_script(cmd);
-            Command::new(shell)
-                .args(["-NoProfile", "-Command", &script])
-                .status()
+            process = Command::new(shell);
+            process.args(["-NoProfile", "-Command", &powershell_script(cmd)]);
         }
     } else {
-        Command::new("sh").args(["-c", cmd]).status()
+        process = Command::new("sh");
+        process.args(["-c", cmd]);
     }
-    .map_err(|e| e.to_string())?;
+    process
+}
 
-    if status.success() {
-        Ok(InstallResult::Installed)
-    } else if cmd.trim_start().starts_with("winget ")
-        && status.code().is_some_and(|c| WINGET_ALREADY_INSTALLED.contains(&c))
-    {
-        Ok(InstallResult::AlreadyInstalled)
-    } else {
-        Err(format!("exited with status {status}"))
+/// Turn the exit code of `cmd` into an outcome. `None` means the process was killed by a
+/// signal. winget's "nothing to do" codes count as success.
+fn classify_install_exit(
+    cmd: &str,
+    code: Option<i32>,
+) -> std::result::Result<InstallResult, String> {
+    match code {
+        Some(0) => Ok(InstallResult::Installed),
+        Some(c)
+            if cmd.trim_start().starts_with("winget ") && WINGET_ALREADY_INSTALLED.contains(&c) =>
+        {
+            Ok(InstallResult::AlreadyInstalled)
+        }
+        Some(c) => Err(format!("exited with code {c} (0x{:08X})", c.cast_unsigned())),
+        None => Err("was terminated by a signal".to_owned()),
     }
 }
 
@@ -478,6 +541,209 @@ mod tests {
              if ($LASTEXITCODE -eq 0) { c }; if ($LASTEXITCODE -eq 0) { d }; exit $LASTEXITCODE"
         );
         assert!(!chained.contains("&&") && !chained.contains("||"));
+    }
+
+    const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32.cast_signed();
+    const PACKAGE_ALREADY_INSTALLED: i32 = 0x8A15_0061_u32.cast_signed();
+
+    /// A probe result for `id`, found at `path` (or not found) with the given verdict.
+    fn probed(id: &str, path: Option<&str>, version_satisfied: bool) -> ToolProbeStatus {
+        ToolProbeStatus {
+            id: id.to_owned(),
+            name: format!("{id} tool"),
+            category: "test".to_owned(),
+            purpose: String::new(),
+            fallback: String::new(),
+            recommended: false,
+            estimated_disk_mb: 1,
+            is_visual: false,
+            min_version: Some("2.0.0".to_owned()),
+            installed_path: path.map(PathBuf::from),
+            installed_version: path.map(|_| "1.0.0".to_owned()),
+            version_satisfied: path.is_some() && version_satisfied,
+            install_command: Some(format!("winget install --id Test.{id} -e")),
+        }
+    }
+
+    #[test]
+    fn exit_codes_are_classified() {
+        let winget = "winget install --id X -e";
+        assert_eq!(classify_install_exit(winget, Some(0)), Ok(InstallResult::Installed));
+        assert_eq!(classify_install_exit("scoop install x", Some(0)), Ok(InstallResult::Installed));
+        for code in [UPDATE_NOT_APPLICABLE, PACKAGE_ALREADY_INSTALLED] {
+            assert_eq!(classify_install_exit(winget, Some(code)), Ok(InstallResult::AlreadyInstalled));
+            assert_eq!(
+                classify_install_exit(&format!("  {winget}"), Some(code)),
+                Ok(InstallResult::AlreadyInstalled)
+            );
+            // Only winget gives these codes that meaning.
+            assert!(classify_install_exit("choco install x -y", Some(code)).is_err());
+        }
+        let err = classify_install_exit(winget, Some(1)).expect_err("plain failure");
+        assert_eq!(err, "exited with code 1 (0x00000001)");
+        // Any other winget error stays a failure.
+        let err = classify_install_exit(winget, Some(0x8A15_0014_u32.cast_signed())).expect_err("winget error");
+        assert!(err.contains("0x8A150014"), "{err}");
+        assert!(classify_install_exit(winget, None).is_err());
+    }
+
+    #[test]
+    fn install_is_only_counted_when_the_tool_is_found_afterwards() {
+        let ok = |_: &str| Ok(InstallResult::Installed);
+        let already = |_: &str| Ok(InstallResult::AlreadyInstalled);
+        let path = PathBuf::from(r"C:\Tools\x.exe");
+
+        // Success and found with a good version.
+        assert_eq!(
+            install_and_verify("i", ok, || Some(probed("x", Some(r"C:\Tools\x.exe"), true))),
+            InstallVerdict::Verified { path: path.clone(), already: false }
+        );
+        // winget said "already installed" and the tool is there.
+        assert_eq!(
+            install_and_verify("i", already, || Some(probed("x", Some(r"C:\Tools\x.exe"), true))),
+            InstallVerdict::Verified { path: path.clone(), already: true }
+        );
+        // Success, but nothing to be found afterwards: not installed.
+        assert_eq!(install_and_verify("i", ok, || Some(probed("x", None, true))), InstallVerdict::NotFound);
+        assert_eq!(install_and_verify("i", already, || None), InstallVerdict::NotFound);
+        // Found, but still too old.
+        assert_eq!(
+            install_and_verify("i", ok, || Some(probed("x", Some(r"C:\Tools\x.exe"), false))),
+            InstallVerdict::BelowMinimum { path }
+        );
+        // A failed command is reported as is, without probing.
+        let mut probed_after_failure = false;
+        let verdict = install_and_verify(
+            "i",
+            |c| Err(format!("{c}: exited with code 1")),
+            || {
+                probed_after_failure = true;
+                None
+            },
+        );
+        assert_eq!(verdict, InstallVerdict::Failed("i: exited with code 1".to_owned()));
+        assert!(!probed_after_failure);
+    }
+
+    #[test]
+    fn verdicts_land_in_the_right_outcome_list() {
+        let mut outcome = SetupOutcome::default();
+        let mut out = Vec::new();
+        let p = PathBuf::from(r"C:\Tools\t.exe");
+        let cases = [
+            ("a", InstallVerdict::Verified { path: p.clone(), already: false }),
+            ("b", InstallVerdict::Verified { path: p.clone(), already: true }),
+            ("c", InstallVerdict::BelowMinimum { path: p }),
+            ("d", InstallVerdict::NotFound),
+            ("e", InstallVerdict::Failed("exited with code 5 (0x00000005)".to_owned())),
+        ];
+        for (id, verdict) in cases {
+            record_install_verdict(&mut out, &probed(id, None, false), verdict, &mut outcome).expect("io");
+        }
+        assert_eq!(outcome.installed, ["a", "b"]);
+        assert_eq!(outcome.unverified, ["c", "d"]);
+        assert_eq!(outcome.failed, [("e".to_owned(), "exited with code 5 (0x00000005)".to_owned())]);
+        assert!(outcome.skipped.is_empty() && outcome.unlocated.is_empty());
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(r"[OK] a tool installed; verified at C:\Tools\t.exe"), "{text}");
+        assert!(text.contains("[OK] b tool was already installed"), "{text}");
+        assert!(text.contains("below the minimum version 2.0.0"), "{text}");
+        assert!(text.contains("no d tool executable was found"), "{text}");
+        assert!(text.contains("[ERR] Failed to install e tool: exited with code 5"), "{text}");
+    }
+
+    /// The PowerShells present on this host: `pwsh` (7.x) and Windows `powershell` (5.1).
+    fn powershells() -> Vec<String> {
+        ["pwsh", "powershell"]
+            .into_iter()
+            .filter(|s| which::which(s).is_ok())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn recipes_run_through_the_real_shells_report_the_real_exit_code() {
+        if !cfg!(windows) {
+            assert_eq!(execute_install_command("exit 0", "sh"), Ok(InstallResult::Installed));
+            let err = execute_install_command("false || exit 7", "sh").expect_err("exit 7");
+            assert!(err.contains("code 7"), "{err}");
+            return;
+        }
+        assert_eq!(execute_install_command("exit 0", "cmd"), Ok(InstallResult::Installed));
+        let err = execute_install_command("exit 3", "cmd").expect_err("exit 3");
+        assert_eq!(err, "exited with code 3 (0x00000003)");
+
+        let shells = powershells();
+        assert!(!shells.is_empty(), "no PowerShell on this Windows host");
+        for shell in &shells {
+            let run = |cmd: &str| execute_install_command(cmd, shell);
+            let code = |cmd: &str| match run(cmd) {
+                Ok(InstallResult::Installed) => 0,
+                Ok(InstallResult::AlreadyInstalled) => panic!("{shell}: {cmd}: not winget"),
+                Err(e) => e
+                    .strip_prefix("exited with code ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|c| c.parse::<i32>().ok())
+                    .unwrap_or_else(|| panic!("{shell}: {cmd}: {e}")),
+            };
+            // A single native step hands back its own code, not PowerShell's flat 1.
+            assert_eq!(code("cmd /c exit 0"), 0, "{shell}");
+            assert_eq!(code("cmd /c exit 5"), 5, "{shell}");
+            // A failing cmdlet (no native exit code) still fails.
+            assert_eq!(code(r"Get-Item C:\no\such\reforge-path-42 2>$null"), 1, "{shell}");
+            // Chains, as the recipes use them, evaluated left to right.
+            assert_eq!(code("cmd /c exit 3 || cmd /c exit 0 && cmd /c exit 7"), 7, "{shell}");
+            assert_eq!(code("cmd /c exit 3 && cmd /c exit 0"), 3, "{shell}");
+            assert_eq!(code("cmd /c exit 0 || cmd /c exit 9"), 0, "{shell}");
+            assert_eq!(code("cmd /c exit 0 && cmd /c exit 0 && cmd /c exit 4"), 4, "{shell}");
+            // The `;` recipes (scoop bucket add ...; scoop install ...) end with the last step.
+            assert_eq!(code("cmd /c exit 2; cmd /c exit 6"), 6, "{shell}");
+        }
+    }
+
+    /// Run `cmd` like [`execute_install_command`] does, with `dir` first on `PATH` and as
+    /// the working directory, so a fake `winget.cmd` there answers instead of winget.
+    fn run_with_fake_winget(cmd: &str, shell: &str, dir: &std::path::Path) -> std::result::Result<InstallResult, String> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))
+            .expect("join PATH");
+        let status = install_process(cmd, shell)
+            .env("PATH", joined)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        classify_install_exit(cmd, status.code())
+    }
+
+    #[test]
+    fn winget_already_installed_codes_survive_cmd_and_powershell() {
+        if !cfg!(windows) {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Never the real winget: a script in a folder searched first, for a package ID
+        // that does not exist anyway.
+        std::fs::write(
+            tmp.path().join("winget.cmd"),
+            "@echo off\r\nif \"%3\"==\"Reforge.Test.Already\" exit /b -1978335189\r\nif \"%3\"==\"Reforge.Test.Present\" exit /b -1978335135\r\nif \"%3\"==\"Reforge.Test.Fresh\" exit /b 0\r\nexit /b 1\r\n",
+        )
+        .expect("write fake winget");
+        let joined = std::env::join_paths([tmp.path().to_path_buf()]).expect("join");
+        let fake = which::which_in("winget", Some(joined), tmp.path()).expect("fake winget resolves");
+        assert!(fake.starts_with(tmp.path()), "{fake:?}");
+
+        let mut shells = vec!["cmd".to_owned()];
+        shells.extend(powershells());
+        for shell in &shells {
+            let run = |id: &str| {
+                run_with_fake_winget(&format!("winget install --id {id} -e --source winget"), shell, tmp.path())
+            };
+            assert_eq!(run("Reforge.Test.Already"), Ok(InstallResult::AlreadyInstalled), "{shell}");
+            assert_eq!(run("Reforge.Test.Present"), Ok(InstallResult::AlreadyInstalled), "{shell}");
+            assert_eq!(run("Reforge.Test.Fresh"), Ok(InstallResult::Installed), "{shell}");
+            assert_eq!(run("Reforge.Test.Broken"), Err("exited with code 1 (0x00000001)".to_owned()), "{shell}");
+        }
     }
 
     #[test]

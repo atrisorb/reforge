@@ -899,6 +899,8 @@ struct PathIndex {
     /// A `PATH` directory exists but could not be listed, so the snapshot may be missing
     /// names: misses are then double-checked with `which`.
     incomplete: bool,
+    /// Built with the Windows rules (`resolved`) rather than the Unix ones (`names`).
+    windows: bool,
 }
 
 impl PathIndex {
@@ -918,7 +920,10 @@ impl PathIndex {
             .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|e| !e.is_empty())
             .collect();
-        let mut index = Self::default();
+        let mut index = Self {
+            windows,
+            ..Self::default()
+        };
         for dir in dirs {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
@@ -977,7 +982,7 @@ impl PathIndex {
         if bin.contains(['/', '\\']) {
             return which::which(bin).ok();
         }
-        let found = if cfg!(windows) {
+        let found = if self.windows {
             self.resolved.get(&bin.to_ascii_lowercase()).cloned()
         } else if self.names.contains(&bin.to_lowercase()) {
             which::which(bin).ok()
@@ -1031,34 +1036,52 @@ fn probe_entry(
     os: &str,
     package_managers: &[PackageManager],
 ) -> ToolProbeStatus {
-    let mut installed_path = resolve_tool_path(entry, dw_local, path_index);
-    let mut installed_version = if probe_versions {
+    let installed_path = resolve_tool_path(entry, dw_local, path_index);
+    let installed_version = if probe_versions {
         installed_path
             .as_deref()
             .and_then(|p| probe_tool_version(p, entry.version_args))
     } else {
         None
     };
-
-    // Several copies can be registered (say Blender 3.6 and 5.3 in two custom folders)
-    // and the first one found may be too old: before calling the tool outdated, look for
-    // a registered copy that is new enough and prefer the newest of those.
-    if let (Some(min), Some(found)) = (entry.min_version, installed_version.as_deref())
-        && !semver_ge(found, min)
-    {
-        let best = registered_tool_paths(entry)
-            .into_iter()
-            .filter(|p| Some(p) != installed_path.as_ref())
-            .filter_map(|p| probe_tool_version(&p, entry.version_args).map(|v| (p, v)))
-            .filter(|(_, v)| semver_ge(v, min))
-            .reduce(|best, cand| if semver_ge(&best.1, &cand.1) { best } else { cand });
-        if let Some((path, version)) = best {
-            installed_path = Some(path);
-            installed_version = Some(version);
-        }
-    }
-
+    let (installed_path, installed_version) = prefer_new_enough_copy(
+        installed_path,
+        installed_version,
+        entry.min_version,
+        || registered_tool_paths(entry),
+        |p| probe_tool_version(p, entry.version_args),
+    );
     build_status(entry, installed_path, installed_version, os, package_managers)
+}
+
+/// Several copies can be registered (say Blender 3.6 and 5.3 in two custom folders) and
+/// the first one found may be too old. When `found` is below `min_version`, every other
+/// copy from `candidates` is asked its version with `probe` and the newest one that is
+/// new enough wins (the earliest on a tie). With none new enough, or nothing to compare,
+/// `found` is kept as is and is then reported as outdated.
+fn prefer_new_enough_copy(
+    found: Option<PathBuf>,
+    found_version: Option<String>,
+    min_version: Option<&str>,
+    candidates: impl FnOnce() -> Vec<PathBuf>,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> (Option<PathBuf>, Option<String>) {
+    let (Some(min), Some(version)) = (min_version, found_version.as_deref()) else {
+        return (found, found_version);
+    };
+    if semver_ge(version, min) {
+        return (found, found_version);
+    }
+    let best = candidates()
+        .into_iter()
+        .filter(|p| Some(p) != found.as_ref())
+        .filter_map(|p| probe(&p).map(|v| (p, v)))
+        .filter(|(_, v)| semver_ge(v, min))
+        .reduce(|best, cand| if semver_ge(&best.1, &cand.1) { best } else { cand });
+    match best {
+        Some((path, version)) => (Some(path), Some(version)),
+        None => (found, found_version),
+    }
 }
 
 fn build_status(
@@ -1800,7 +1823,9 @@ fn read_windows_install_index() -> WindowsInstallIndex {
 }
 
 /// Folder of a `DisplayIcon` value: `"C:\App\app.exe",0`, `C:\App\app.exe,-101` or a
-/// bare path (which may itself contain commas).
+/// bare path (which may itself contain commas). Windows paths only: elsewhere `\` is not
+/// a separator.
+#[cfg(windows)]
 fn display_icon_dir(value: &str) -> Option<PathBuf> {
     let value = value.trim();
     let file = if let Some(rest) = value.strip_prefix('"') {
@@ -1821,6 +1846,7 @@ fn display_icon_dir(value: &str) -> Option<PathBuf> {
 }
 
 /// Expand `%NAME%` references from the process environment (unknown names are kept).
+#[cfg(any(windows, test))]
 fn expand_percent_vars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -2338,7 +2364,9 @@ pub fn resolve_install_command(
                 }
             }
             if found.is_none() && has(PackageManager::Brew) {
-                found = resolve_install_command(tool_id, "macos", pms);
+                // Homebrew on Linux has formulae only: casks are macOS apps.
+                found = resolve_install_command(tool_id, "macos", &[PackageManager::Brew])
+                    .filter(|recipe| !recipe.contains("--cask"));
             }
             found
         }
@@ -2369,6 +2397,7 @@ mod tests {
         assert!(semver_ge("14.0.0", "14.0.0"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn display_icon_values_yield_their_folder() {
         let dir = |v: &str| display_icon_dir(v);
@@ -2634,5 +2663,190 @@ mod tests {
             resolve_install_command("python", "macos", &[PackageManager::Brew]).as_deref(),
             Some("brew install python")
         );
+    }
+
+    #[test]
+    fn macos_and_linux_package_managers_get_their_own_recipes() {
+        use PackageManager::{Apt, Brew, Cargo, Dnf, Pacman, Uv};
+        let r = |id: &str, os: &str, pms: &[PackageManager]| resolve_install_command(id, os, pms);
+
+        // macOS: Homebrew formulae and casks.
+        assert_eq!(r("rg", "macos", &[Brew]).as_deref(), Some("brew install ripgrep"));
+        assert_eq!(r("blender", "macos", &[Brew]).as_deref(), Some("brew install --cask blender"));
+        assert_eq!(r("ipsw", "macos", &[Brew]).as_deref(), Some("brew install blacktop/tap/ipsw"));
+        assert_eq!(r("rg", "macos", &[]), None);
+        // Linux package managers are never offered on macOS.
+        assert_eq!(r("rg", "macos", &[Apt, Dnf, Pacman]), None);
+
+        // Linux: apt first, then dnf, then pacman, then Linuxbrew.
+        assert_eq!(r("fd", "linux", &[Apt, Dnf, Pacman]).as_deref(), Some("sudo apt-get install -y fd-find"));
+        assert_eq!(r("adb", "linux", &[Dnf, Pacman]).as_deref(), Some("sudo dnf install -y android-tools"));
+        assert_eq!(r("qemu", "linux", &[Pacman]).as_deref(), Some("sudo pacman -S --needed qemu-full"));
+        // apt has no rustup package: the next manager that has one answers.
+        assert_eq!(r("cargo", "linux", &[Apt, Pacman]).as_deref(), Some("sudo pacman -S --needed rustup"));
+        assert_eq!(r("rg", "linux", &[Brew]).as_deref(), Some("brew install ripgrep"));
+        // Casks are macOS-only: Linuxbrew gets no recipe for GUI apps.
+        assert_eq!(r("blender", "linux", &[Brew]), None);
+        assert_eq!(r("ghidra", "linux", &[Brew]), None);
+        assert_eq!(r("ghidra", "linux", &[Pacman, Brew]).as_deref(), Some("sudo pacman -S --needed ghidra"));
+        // winget / scoop never apply off Windows.
+        assert_eq!(r("rizin", "linux", &[PackageManager::Winget, PackageManager::Scoop]), None);
+        // Cross-platform installers win over the system package manager.
+        assert_eq!(r("python", "linux", &[Apt, Uv]).as_deref(), Some("uv python install --default"));
+        assert_eq!(r("binwalk", "linux", &[Cargo]).as_deref(), Some("cargo install binwalk"));
+        assert_eq!(r("binwalk", "linux", &[Apt, Cargo]).as_deref(), Some("sudo apt-get install -y binwalk"));
+        // Unix recipes use `~`, never PowerShell's `$HOME` / `2>$null`.
+        let dw = r("driftwatch", "macos", &[PackageManager::Npm]).expect("driftwatch macOS recipe");
+        assert!(dw.contains("~/.driftwatch") && !dw.contains("$HOME") && !dw.contains("$null"), "{dw}");
+    }
+
+    #[test]
+    fn unix_path_index_keeps_lowercase_names_and_defers_hits_to_which() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(bin.join("SubDir")).expect("mkdir");
+        for name in ["Radare2", "rizin", "notes.txt"] {
+            std::fs::write(bin.join(name), b"").expect("write");
+        }
+        let not_a_dir = tmp.path().join("file-in-path");
+        std::fs::write(&not_a_dir, b"").expect("write");
+
+        // Unix rules: every entry name, lowercased; no PATHEXT, nothing resolved here.
+        let idx = PathIndex::from_dirs([bin.clone(), tmp.path().join("missing")].into_iter(), ".EXE", false);
+        assert!(!idx.windows && idx.resolved.is_empty());
+        let mut names: Vec<&str> = idx.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["notes.txt", "radare2", "rizin", "subdir"]);
+        // A missing PATH directory is normal and keeps the snapshot complete.
+        assert!(!idx.incomplete);
+        // Names no directory has are answered without asking `which`.
+        assert_eq!(idx.which("definitely-not-a-real-binary-42"), None);
+        assert_eq!(idx.which("cargo"), None, "cargo's folder is not in this snapshot");
+
+        // A PATH entry that exists but cannot be listed makes the snapshot incomplete,
+        // and then misses fall back to `which` on the real PATH.
+        let partial = PathIndex::from_dirs([not_a_dir, bin].into_iter(), "", false);
+        assert!(partial.incomplete);
+        assert!(same_path(partial.which("cargo"), which::which("cargo").ok()));
+        assert_eq!(partial.which("definitely-not-a-real-binary-42"), None);
+
+        // Hits are confirmed by `which`: build the snapshot from cargo's own folder.
+        let cargo = which::which("cargo").expect("cargo on PATH");
+        let cargo_dir = cargo.parent().expect("cargo dir").to_path_buf();
+        let real = PathIndex::from_dirs([cargo_dir].into_iter(), "", false);
+        let file = cargo.file_name().and_then(|n| n.to_str()).expect("name").to_owned();
+        assert!(real.names.contains(&file.to_lowercase()));
+        assert!(same_path(real.which(&file), which::which(&file).ok()));
+        let upper = file.to_uppercase();
+        assert!(same_path(real.which(&upper), which::which(&upper).ok()));
+    }
+
+    #[test]
+    fn windows_path_index_resolves_without_which() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("Tool.EXE"), b"").expect("write");
+        let idx = PathIndex::from_dirs([tmp.path().to_path_buf()].into_iter(), ".EXE", true);
+        assert!(idx.windows && idx.names.is_empty());
+        // Resolved from the snapshot on any host: case and extension do not matter.
+        assert_eq!(idx.which("tool"), Some(tmp.path().join("Tool.EXE")));
+        assert_eq!(idx.which("TOOL.exe"), Some(tmp.path().join("Tool.EXE")));
+        assert_eq!(idx.which("other"), None);
+    }
+
+    /// Version probe answering from a fixed table, counting how often it is asked.
+    fn table_probe<'a>(
+        table: &'a [(&'a str, &'a str)],
+        asked: &'a std::cell::Cell<usize>,
+    ) -> impl Fn(&Path) -> Option<String> + 'a {
+        move |p: &Path| {
+            asked.set(asked.get() + 1);
+            table
+                .iter()
+                .find(|(path, _)| Path::new(path) == p)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn a_new_enough_registered_copy_replaces_an_outdated_first_hit() {
+        let asked = std::cell::Cell::new(0);
+        let p = |s: &str| Some(PathBuf::from(s));
+        let v = |s: &str| Some(s.to_owned());
+        let cands = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+        // Old copy found first, newer registered copy second: the newer one wins.
+        let table = [("old", "3.6.1"), ("new", "5.3.0")];
+        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["old", "new"]), table_probe(&table, &asked));
+        assert_eq!(chosen, (p("new"), v("5.3.0")));
+        // The first hit is not asked again.
+        assert_eq!(asked.get(), 1);
+
+        // Two copies new enough: the highest version wins, wherever it is listed.
+        let table = [("a", "4.1.0"), ("b", "5.3.0"), ("c", "4.5"), ("broken", "")];
+        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["a", "broken", "b", "c"]), table_probe(&table, &asked));
+        assert_eq!(chosen, (p("b"), v("5.3.0")));
+        // Same version twice: the earliest registered copy is kept.
+        let table = [("x", "4.2.0"), ("y", "4.2.0")];
+        let chosen = prefer_new_enough_copy(p("old"), v("1.0"), Some("4.0.0"), || cands(&["x", "y"]), table_probe(&table, &asked));
+        assert_eq!(chosen, (p("x"), v("4.2.0")));
+
+        // None new enough (or none answering): the original stays and stays outdated.
+        let table = [("x", "3.0.0"), ("y", "2.9")];
+        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["x", "y", "silent"]), table_probe(&table, &asked));
+        assert_eq!(chosen, (p("old"), v("3.6.1")));
+        let entry = tool_catalog().iter().find(|e| e.min_version.is_some()).expect("entry with a minimum");
+        let status = build_status(entry, chosen.0, Some("0.0.1".to_owned()), "windows", &[]);
+        assert!(status.needs_upgrade() && !status.is_installed());
+
+        // Nothing to look for when the first hit is fine, has no version or no minimum.
+        let before = asked.get();
+        let never = || -> Vec<PathBuf> { panic!("candidates must not be listed") };
+        assert_eq!(prefer_new_enough_copy(p("ok"), v("4.0.0"), Some("4.0.0"), never, table_probe(&[], &asked)), (p("ok"), v("4.0.0")));
+        assert_eq!(prefer_new_enough_copy(p("ok"), None, Some("4.0.0"), never, table_probe(&[], &asked)), (p("ok"), None));
+        assert_eq!(prefer_new_enough_copy(p("ok"), v("1.0"), None, never, table_probe(&[], &asked)), (p("ok"), v("1.0")));
+        assert_eq!(prefer_new_enough_copy(None, None, Some("4.0.0"), never, table_probe(&[], &asked)), (None, None));
+        assert_eq!(asked.get(), before);
+    }
+
+    /// A tiny executable script in `dir` that prints `Tool <version>` and exits.
+    fn version_script(dir: &Path, version: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        if cfg!(windows) {
+            let path = dir.join("tool.cmd");
+            std::fs::write(&path, format!("@echo Tool {version}\r\n")).expect("write");
+            path
+        } else {
+            let path = dir.join("tool");
+            std::fs::write(&path, format!("#!/bin/sh\necho Tool {version}\n")).expect("write");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+            path
+        }
+    }
+
+    #[test]
+    fn newest_copy_selection_runs_the_real_version_probe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let old = version_script(&tmp.path().join("old"), "3.6.1");
+        let mid = version_script(&tmp.path().join("mid"), "4.2.0");
+        let new = version_script(&tmp.path().join("new"), "5.3.0");
+        let probe = |p: &Path| probe_tool_version(p, &["--version"]);
+        assert_eq!(probe(&old).as_deref(), Some("3.6.1"));
+
+        let first_version = probe(&old);
+        let chosen = prefer_new_enough_copy(
+            Some(old.clone()),
+            first_version.clone(),
+            Some("4.0.0"),
+            || vec![old.clone(), mid.clone(), new.clone()],
+            probe,
+        );
+        assert_eq!(chosen, (Some(new), Some("5.3.0".to_owned())));
+
+        let chosen = prefer_new_enough_copy(Some(old.clone()), first_version, Some("6.0.0"), || vec![mid], probe);
+        assert_eq!(chosen, (Some(old), Some("3.6.1".to_owned())));
     }
 }

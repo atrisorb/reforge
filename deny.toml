@@ -1,0 +1,20 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+#
+# Only permissive licenses that the dependency tree actually needs are allowed.
+# Copyleft licenses (GPL, AGPL, LGPL) are deliberately absent: a crate offered only
+# under one of them fails the check instead of being let through. `r-efi` lists
+# LGPL-2.1-or-later as one alternative, but it is also offered as MIT OR Apache-2.0,
+# which is what satisfies the policy.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",        # subtle, encoding_rs, aws-lc-sys
+    "ISC",                 # ring, rustls-webpki, untrusted, aws-lc-rs / aws-lc-sys
+    "Unicode-3.0",         # icu_* (via idna / url), unicode-ident
+    "Zlib",                # foldhash
+    "MPL-2.0",             # option-ext (via dirs)
+    "CDLA-Permissive-2.0", # webpki-root-certs
+]
+confidence-threshold = 0.9
