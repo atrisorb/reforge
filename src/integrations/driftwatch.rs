@@ -427,12 +427,10 @@ impl DriftwatchBridge {
     async fn fetch_github_latest(&self, repo: &str) -> Option<(String, String)> {
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let mut req = self.http.get(&url);
-        if let Some(tok) = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .or_else(|| std::env::var("GH_TOKEN").ok())
-            .filter(|s| !s.trim().is_empty())
+        if let Some(tok) = crate::config::resolve_env_with_registry_fallback("GITHUB_TOKEN")
+            .or_else(|| crate::config::resolve_env_with_registry_fallback("GH_TOKEN"))
         {
-            req = req.bearer_auth(tok.trim());
+            req = req.bearer_auth(tok);
         }
         let resp = req.send().await.ok()?;
         if !resp.status().is_success() {

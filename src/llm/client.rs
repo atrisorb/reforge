@@ -236,10 +236,7 @@ impl LlmClient {
             }
             ProviderProtocol::GoogleGemini => {
                 let Some(key) = provider.resolve_api_key() else {
-                    return Err(llm_err(
-                        provider,
-                        format!("missing API key ({})", provider.api_key_env),
-                    ));
+                    return Err(llm_err(provider, provider.missing_key_hint()));
                 };
                 let mut headers = build_extra_headers(provider)?;
                 headers.insert(
@@ -311,13 +308,7 @@ impl LlmClient {
                     .map_err(|e| llm_err(provider, e.to_string()))?,
             );
         } else if !is_local_url(base) {
-            return Err(llm_err(
-                provider,
-                format!(
-                    "missing API key: set environment variable {} or configure key in Settings (F3)",
-                    provider.api_key_env
-                ),
-            ));
+            return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
         let mut msgs = Vec::with_capacity(req.messages.len() + 1);
@@ -534,10 +525,7 @@ impl LlmClient {
                     .map_err(|e| llm_err(provider, e.to_string()))?,
             );
         } else if !is_local_url(base) {
-            return Err(llm_err(
-                provider,
-                format!("missing API key ({})", provider.api_key_env),
-            ));
+            return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
         let mut input = Vec::with_capacity(req.messages.len());
@@ -783,10 +771,7 @@ impl LlmClient {
                 );
             }
         } else if !is_local_url(base) {
-            return Err(llm_err(
-                provider,
-                format!("missing API key ({})", provider.api_key_env),
-            ));
+            return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
         let use_cache = req.enable_prompt_caching && provider.supports_prompt_caching;
@@ -1047,10 +1032,7 @@ impl LlmClient {
         cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let Some(key) = provider.resolve_api_key() else {
-            return Err(llm_err(
-                provider,
-                format!("missing API key ({})", provider.api_key_env),
-            ));
+            return Err(llm_err(provider, provider.missing_key_hint()));
         };
         let base = provider.base_url.trim_end_matches('/');
         let url = format!("{base}/models/{}:streamGenerateContent?alt=sse", req.model);

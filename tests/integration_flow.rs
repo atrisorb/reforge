@@ -784,3 +784,72 @@ fn sessions_written_with_chrono_timestamps_still_load() {
         assert!(msg.reasoning_blocks.is_empty());
     }
 }
+
+#[test]
+fn credential_discovery_aliases_dotenv_winreg_autoselect_and_dlp_redaction() -> reforge::error::Result<()> {
+    use reforge::agent::redact_secrets;
+    use reforge::config::{CredentialSource, CredentialStore, SecretRedactionMode};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let dir = tempdir()?;
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("user"),
+        project_dir: dir.path().join("repo").join(".reforge"),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+
+    // Simulate:
+    // - No OPENAI_API_KEY in process env (placeholder only in .env)
+    // - GOOGLE_API_KEY alias in project .env -> resolves for `gemini`
+    // - GROK_API_KEY alias in Windows Registry HKCU -> resolves for `xai`
+    // - MISTRAL_API_KEY in Windows Registry HKLM -> resolves for `mistral`
+    let store = Arc::new(CredentialStore::from_synthetic(
+        vec![],
+        vec![(
+            PathBuf::from("repo/.env"),
+            false,
+            vec![
+                ("OPENAI_API_KEY".to_owned(), "<YOUR_OPENAI_KEY>".to_owned()),
+                ("GOOGLE_API_KEY".to_owned(), "AIzaSyIntegrationAlias987654".to_owned()),
+            ],
+        )],
+        vec![("GROK_API_KEY".to_owned(), "xai-hkcu-registry-key-555555".to_owned())],
+        vec![("MISTRAL_API_KEY".to_owned(), "mst-hklm-registry-key-444444".to_owned())],
+    ));
+
+    let cfg = cfg_mgr.load_with_store(store)?;
+
+    // Auto-selects `gemini` (higher priority than xai/mistral) because active_provider wasn't explicit.
+    assert_eq!(cfg.active_provider, "gemini");
+    let auto = cfg.auto_selected_provider.as_ref().expect("auto selected");
+    assert_eq!(auto.provider_id, "gemini");
+    assert_eq!(auto.var_name.as_deref(), Some("GOOGLE_API_KEY"));
+    assert!(auto.is_alias);
+    assert!(auto.source.is_dotenv());
+
+    // OpenAI placeholder must be ignored.
+    assert!(cfg.providers["openai"].resolve_api_key().is_none());
+    assert!(cfg.providers["openai"].missing_key_hint().contains("OPENAI_KEY"));
+
+    // Registry fallbacks resolve cleanly with exact provenance.
+    let xai = cfg.providers["xai"]
+        .resolve_api_key_detailed()
+        .expect("xai resolved");
+    assert_eq!(xai.source, CredentialSource::WindowsRegistryUser);
+    assert!(xai.is_alias);
+    let mistral = cfg.providers["mistral"]
+        .resolve_api_key_detailed()
+        .expect("mistral resolved");
+    assert_eq!(mistral.source, CredentialSource::WindowsRegistryMachine);
+
+    // DLP must redact keys coming from .env and Windows Registry even in HostOnly mode.
+    let raw = "leak AIzaSyIntegrationAlias987654 and xai-hkcu-registry-key-555555 and mst-hklm-registry-key-444444";
+    let (clean, count) = redact_secrets(raw, SecretRedactionMode::HostOnly, &cfg, false);
+    assert_eq!(count, 3);
+    assert!(!clean.contains("AIzaSyIntegrationAlias987654"));
+    assert!(!clean.contains("xai-hkcu-registry-key-555555"));
+    assert!(!clean.contains("mst-hklm-registry-key-444444"));
+    Ok(())
+}

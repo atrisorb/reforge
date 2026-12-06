@@ -7,11 +7,20 @@
 //! Every setting can be inspected, modified, and saved to either User or
 //! Project scope directly from the TUI Settings UI or via `reforge config`.
 
+pub mod credentials;
+
+pub use credentials::{
+    AUTO_SELECT_PRIORITY, AutoSelectedProvider, CredentialSource, CredentialStore, ResolvedKey,
+    builtin_env_aliases, is_placeholder_secret, is_sensitive_env_name, normalize_ollama_host,
+    resolve_env_with_registry_fallback,
+};
+
 use crate::error::{ReforgeError, Result};
 use crate::theme::AccessibilityMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Scope where a configuration change or connector is persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +109,9 @@ pub struct ProviderConfig {
     /// Environment variable containing the API key (preferred over inline key).
     #[serde(default)]
     pub api_key_env: String,
+    /// Additional fallback environment variable names checked when `api_key_env` is unset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_env_aliases: Vec<String>,
     /// Optional inline API key stored in local config (masked in all UI/logs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -129,47 +141,136 @@ pub struct ProviderConfig {
     /// Context window token limit for context meter and compaction.
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+    /// Runtime-only override from `REFORGE_API_KEY` (never persisted to `config.toml`).
+    #[serde(skip)]
+    pub env_override_api_key: Option<ResolvedKey>,
+    /// Runtime-only snapshot of discovered process env, `.env` files, and Windows Registry.
+    #[serde(skip)]
+    pub credential_store: Option<Arc<CredentialStore>>,
 }
 
 impl ProviderConfig {
-    /// Resolve the active API key from inline config or environment variable.
+    /// Whether this provider targets a local/self-hosted endpoint.
     #[must_use]
-    pub fn resolve_api_key(&self) -> Option<String> {
+    pub fn is_local(&self) -> bool {
+        self.protocol == ProviderProtocol::Ollama
+            || self.base_url.contains("localhost")
+            || self.base_url.contains("127.0.0.1")
+    }
+
+    /// Ordered, deduplicated list of environment variable names checked for this provider:
+    /// primary `api_key_env`, explicit `api_key_env_aliases`, then built-in fallback aliases.
+    #[must_use]
+    pub fn candidate_env_vars(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |name: &str| {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                out.push(trimmed.to_owned());
+            }
+        };
+
+        push_unique(&self.api_key_env);
+        for alias in &self.api_key_env_aliases {
+            push_unique(alias);
+        }
+        for alias in builtin_env_aliases(&self.id, &self.api_key_env) {
+            push_unique(alias);
+        }
+        out
+    }
+
+    /// Fallback alias env var names (all `candidate_env_vars` except the primary `api_key_env`).
+    #[must_use]
+    pub fn fallback_env_aliases(&self) -> Vec<String> {
+        self.candidate_env_vars()
+            .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case(self.api_key_env.trim()))
+            .collect()
+    }
+
+    /// Resolve the active API key with full provenance (runtime override, inline config,
+    /// process env, `.env` files, and Windows Registry, checking primary + aliases).
+    #[must_use]
+    pub fn resolve_api_key_detailed(&self) -> Option<ResolvedKey> {
+        if let Some(ref override_key) = self.env_override_api_key
+            && !override_key.value.trim().is_empty()
+        {
+            return Some(override_key.clone());
+        }
         if let Some(ref key) = self.api_key
             && !key.trim().is_empty()
         {
-            return Some(key.trim().to_owned());
+            return Some(ResolvedKey {
+                value: key.trim().to_owned(),
+                var_name: None,
+                source: CredentialSource::InlineConfig,
+                is_alias: false,
+            });
         }
-        if !self.api_key_env.is_empty()
-            && let Ok(val) = std::env::var(&self.api_key_env)
-            && !val.trim().is_empty()
-        {
-            return Some(val.trim().to_owned());
+        let candidates = self.candidate_env_vars();
+        if candidates.is_empty() {
+            return None;
         }
-        None
+        if let Some(ref store) = self.credential_store {
+            store.resolve_candidates(&candidates, &self.api_key_env)
+        } else {
+            CredentialStore::process_and_registry()
+                .resolve_candidates(&candidates, &self.api_key_env)
+        }
+    }
+
+    /// Resolve the active API key value from inline config, env vars (with aliases),
+    /// `.env` files, or Windows Registry.
+    #[must_use]
+    pub fn resolve_api_key(&self) -> Option<String> {
+        self.resolve_api_key_detailed().map(|k| k.value)
+    }
+
+    /// Actionable error message when a cloud provider has no resolved API key.
+    #[must_use]
+    pub fn missing_key_hint(&self) -> String {
+        let cands = self.candidate_env_vars();
+        match cands.as_slice() {
+            [] => "missing API key: configure a key in Settings (F3) or set REFORGE_API_KEY"
+                .to_owned(),
+            [primary] => format!(
+                "missing API key: set {primary} in environment/.env (or REFORGE_API_KEY) or configure in Settings (F3)"
+            ),
+            [primary, rest @ ..] => format!(
+                "missing API key: set {primary} (aliases: {}) in environment/.env or configure in Settings (F3)",
+                rest.join(", ")
+            ),
+        }
     }
 
     /// Return a safe redacted summary of authentication status for UI display.
     #[must_use]
     pub fn auth_status_label(&self) -> String {
-        if self.protocol == ProviderProtocol::Ollama || self.base_url.contains("localhost") || self.base_url.contains("127.0.0.1") {
-            if self.resolve_api_key().is_some() {
-                return "Local (key set)".to_owned();
+        if self.is_local() {
+            if let Some(key) = self.resolve_api_key_detailed() {
+                if key.source == CredentialSource::InlineConfig {
+                    return "Local (key set)".to_owned();
+                }
+                return format!("Local (key via {})", key.source_description());
             }
             return "Local (no key required)".to_owned();
         }
-        if let Some(key) = self.resolve_api_key() {
-            let prefix: String = key.chars().take(4).collect();
-            let source = if self.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
-                "config"
-            } else {
-                self.api_key_env.as_str()
-            };
-            format!("Configured ({prefix}... via {source})")
-        } else if !self.api_key_env.is_empty() {
-            format!("Missing ({})", self.api_key_env)
-        } else {
-            "Not configured".to_owned()
+        if let Some(key) = self.resolve_api_key_detailed() {
+            return format!(
+                "Configured ({} via {})",
+                key.masked_prefix(),
+                key.source_description()
+            );
+        }
+        let cands = self.candidate_env_vars();
+        match cands.as_slice() {
+            [] => "Not configured".to_owned(),
+            [primary] => format!("Missing ({primary})"),
+            [primary, alias] => format!("Missing ({primary} | {alias})"),
+            [primary, alias, rest @ ..] => {
+                format!("Missing ({primary} | {alias} +{})", rest.len())
+            }
         }
     }
 }
@@ -610,6 +711,12 @@ pub struct AppConfig {
     /// Unified connector settings.
     #[serde(default)]
     pub connectors: ConnectorSettings,
+    /// Runtime-only snapshot of discovered env, `.env` files, and Windows Registry.
+    #[serde(skip)]
+    pub credential_store: Option<Arc<CredentialStore>>,
+    /// Runtime-only record when `active_provider` was auto-selected from discovered keys.
+    #[serde(skip)]
+    pub auto_selected_provider: Option<AutoSelectedProvider>,
 }
 
 impl Default for AppConfig {
@@ -622,11 +729,95 @@ impl Default for AppConfig {
             agent: AgentConfig::default(),
             re: ReConfig::default(),
             connectors: ConnectorSettings::default(),
+            credential_store: None,
+            auto_selected_provider: None,
         }
     }
 }
 
 impl AppConfig {
+    /// Attach a shared `CredentialStore` snapshot to this config and all registered providers.
+    pub fn attach_credential_store(&mut self, store: Arc<CredentialStore>) {
+        self.credential_store = Some(Arc::clone(&store));
+        for prov in self.providers.values_mut() {
+            prov.credential_store = Some(Arc::clone(&store));
+        }
+    }
+
+    /// Return all non-local providers that currently have a resolved API key, ordered by
+    /// `AUTO_SELECT_PRIORITY` first and then any remaining providers in key order.
+    #[must_use]
+    pub fn detected_cloud_providers(&self) -> Vec<(&ProviderConfig, ResolvedKey)> {
+        let mut found: Vec<(&ProviderConfig, ResolvedKey)> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+        for &priority_id in AUTO_SELECT_PRIORITY {
+            if let Some(prov) = self.providers.get(priority_id)
+                && !prov.is_local()
+                && let Some(key) = prov.resolve_api_key_detailed()
+            {
+                seen.insert(prov.id.as_str());
+                found.push((prov, key));
+            }
+        }
+        for prov in self.providers.values() {
+            if !seen.contains(prov.id.as_str())
+                && !prov.is_local()
+                && let Some(key) = prov.resolve_api_key_detailed()
+            {
+                found.push((prov, key));
+            }
+        }
+        found
+    }
+
+    /// If the current active provider is a cloud provider with no resolved API key,
+    /// automatically switch to the highest-priority cloud provider that DOES have a key.
+    pub fn auto_select_provider_if_unconfigured(&mut self) -> Option<AutoSelectedProvider> {
+        let current_needs_key = self
+            .current_provider()
+            .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+        if !current_needs_key {
+            return None;
+        }
+        let (target_id, key) = self
+            .detected_cloud_providers()
+            .into_iter()
+            .next()
+            .map(|(p, k)| (p.id.clone(), k))?;
+
+        self.active_provider = target_id.clone();
+        let info = AutoSelectedProvider {
+            provider_id: target_id,
+            var_name: key.var_name,
+            source: key.source,
+            is_alias: key.is_alias,
+        };
+        self.auto_selected_provider = Some(info.clone());
+        Some(info)
+    }
+
+    /// Apply a CLI `--provider <id>` override, clearing any auto-selection record and
+    /// re-binding `REFORGE_API_KEY` (if present in trusted env) to the newly active provider.
+    pub fn apply_cli_provider_override(&mut self, provider_id: &str) {
+        self.active_provider = provider_id.to_owned();
+        self.auto_selected_provider = None;
+        for prov in self.providers.values_mut() {
+            prov.env_override_api_key = None;
+        }
+        if let Some(ref store) = self.credential_store
+            && let Some((orig, val, source)) = store.get_trusted("REFORGE_API_KEY")
+            && !is_placeholder_secret(&val)
+            && let Some(prov) = self.providers.get_mut(&self.active_provider)
+        {
+            prov.env_override_api_key = Some(ResolvedKey {
+                value: val,
+                var_name: Some(orig),
+                source,
+                is_alias: false,
+            });
+        }
+    }
     /// Return the currently selected provider configuration, falling back to
     /// the first registered provider if `active_provider` is missing.
     #[must_use]
@@ -820,6 +1011,14 @@ impl AppConfig {
                 match parts[2] {
                     "base_url" => prov.base_url = value.trim_end_matches('/').to_owned(),
                     "api_key_env" => prov.api_key_env = value.to_owned(),
+                    "api_key_env_aliases" => {
+                        prov.api_key_env_aliases = value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                    }
                     "api_key" => {
                         prov.api_key = if value.is_empty() {
                             None
@@ -1059,6 +1258,7 @@ impl ConfigManager {
     pub fn discover(cwd: &Path) -> Self {
         let user_dir = std::env::var_os("REFORGE_HOME")
             .map(PathBuf::from)
+            .or_else(|| resolve_env_with_registry_fallback("REFORGE_HOME").map(PathBuf::from))
             .or_else(|| dirs::config_dir().map(|d| d.join("reforge")))
             .unwrap_or_else(|| cwd.join(".reforge-user"));
 
@@ -1102,17 +1302,50 @@ impl ConfigManager {
         }
     }
 
-    /// Load and merge `Default <- User <- Project <- Env`.
+    /// Load and merge `Default <- User <- Project <- Env/.env/Registry`.
     ///
     /// # Errors
     /// Returns an error if an existing TOML config file is malformed.
     pub fn load(&self) -> Result<AppConfig> {
+        self.load_internal(None, None)
+    }
+
+    /// Load and merge configuration while also discovering `.env` / `.env.local` in `cwd`.
+    ///
+    /// # Errors
+    /// Returns an error if an existing TOML config file is malformed.
+    pub fn load_for_cwd(&self, cwd: &Path) -> Result<AppConfig> {
+        self.load_internal(Some(cwd), None)
+    }
+
+    /// Load and merge configuration using an explicit `CredentialStore` snapshot
+    /// (ideal for deterministic tests isolated from the host environment).
+    ///
+    /// # Errors
+    /// Returns an error if an existing TOML config file is malformed.
+    pub fn load_with_store(&self, store: Arc<CredentialStore>) -> Result<AppConfig> {
+        self.load_internal(None, Some(store))
+    }
+
+    fn load_internal(
+        &self,
+        cwd: Option<&Path>,
+        explicit_store: Option<Arc<CredentialStore>>,
+    ) -> Result<AppConfig> {
         let mut merged = toml::Value::try_from(AppConfig::default())?;
+        let mut explicit_active_provider_in_toml = false;
 
         let user_path = self.config_path(ConfigScope::User);
         if user_path.is_file() {
             let raw = std::fs::read_to_string(&user_path)?;
             let user_val: toml::Value = toml::from_str(&raw)?;
+            if user_val
+                .get("active_provider")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                explicit_active_provider_in_toml = true;
+            }
             merge_toml(&mut merged, user_val);
         }
 
@@ -1120,11 +1353,30 @@ impl ConfigManager {
         if project_path.is_file() {
             let raw = std::fs::read_to_string(&project_path)?;
             let proj_val: toml::Value = toml::from_str(&raw)?;
+            if proj_val
+                .get("active_provider")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                explicit_active_provider_in_toml = true;
+            }
             merge_toml(&mut merged, proj_val);
         }
 
         let mut cfg: AppConfig = merged.try_into()?;
-        apply_env_overrides(&mut cfg);
+        let store = explicit_store.unwrap_or_else(|| {
+            Arc::new(CredentialStore::discover(
+                cwd,
+                &self.project_dir,
+                &self.user_dir,
+            ))
+        });
+        cfg.attach_credential_store(Arc::clone(&store));
+
+        let explicit_provider_from_env = apply_env_overrides(&mut cfg, &store);
+        if !explicit_active_provider_in_toml && !explicit_provider_from_env {
+            cfg.auto_select_provider_if_unconfigured();
+        }
         Ok(cfg)
     }
 
@@ -1151,8 +1403,14 @@ impl ConfigManager {
     /// # Errors
     /// Returns an error if writing fails.
     pub fn reset(&mut self, scope: ConfigScope) -> Result<AppConfig> {
-        let defaults = AppConfig::default();
+        let mut defaults = AppConfig::default();
         self.save(&defaults, scope)?;
+        let store = Arc::new(CredentialStore::discover(
+            None,
+            &self.project_dir,
+            &self.user_dir,
+        ));
+        defaults.attach_credential_store(store);
         Ok(defaults)
     }
 }
@@ -1167,6 +1425,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiResponses,
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key_env: "OPENAI_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "gpt-6.2-sol".to_owned(),
             models: vec![
@@ -1184,6 +1443,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "anthropic".to_owned(),
@@ -1191,6 +1452,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::Anthropic,
             base_url: "https://api.anthropic.com".to_owned(),
             api_key_env: "ANTHROPIC_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "claude-sonnet-5-5".to_owned(),
             models: vec![
@@ -1206,6 +1468,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "gemini".to_owned(),
@@ -1213,6 +1477,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::GoogleGemini,
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
             api_key_env: "GEMINI_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "gemini-4-neon".to_owned(),
             models: vec![
@@ -1228,6 +1493,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "openrouter".to_owned(),
@@ -1235,6 +1502,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "https://openrouter.ai/api/v1".to_owned(),
             api_key_env: "OPENROUTER_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "anthropic/claude-sonnet-5.5".to_owned(),
             models: vec![
@@ -1254,6 +1522,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "deepseek".to_owned(),
@@ -1261,6 +1531,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "https://api.deepseek.com".to_owned(),
             api_key_env: "DEEPSEEK_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "deepseek-v4-pro".to_owned(),
             models: vec!["deepseek-v4-pro".to_owned(), "deepseek-flash".to_owned()],
@@ -1271,6 +1542,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "xai".to_owned(),
@@ -1278,6 +1551,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "https://api.x.ai/v1".to_owned(),
             api_key_env: "XAI_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "grok-4.7".to_owned(),
             models: vec![
@@ -1292,6 +1566,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 500_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "mistral".to_owned(),
@@ -1299,6 +1575,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "https://api.mistral.ai/v1".to_owned(),
             api_key_env: "MISTRAL_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "mistral-large-latest".to_owned(),
             models: vec![
@@ -1314,6 +1591,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 256_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "groq".to_owned(),
@@ -1321,6 +1600,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "https://api.groq.com/openai/v1".to_owned(),
             api_key_env: "GROQ_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "openai/gpt-oss-120b".to_owned(),
             models: vec![
@@ -1336,6 +1616,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 131_072,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "ollama".to_owned(),
@@ -1343,6 +1625,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::Ollama,
             base_url: "http://127.0.0.1:11434".to_owned(),
             api_key_env: String::new(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "qwen3-coder:30b".to_owned(),
             models: vec![
@@ -1358,6 +1641,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 128_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "lmstudio".to_owned(),
@@ -1365,6 +1650,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "http://127.0.0.1:1234/v1".to_owned(),
             api_key_env: String::new(),
+            api_key_env_aliases: Vec::new(),
             api_key: Some("lm-studio".to_owned()),
             default_model: "local-model".to_owned(),
             models: vec!["local-model".to_owned()],
@@ -1375,6 +1661,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 128_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "custom-openai".to_owned(),
@@ -1382,6 +1670,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "http://127.0.0.1:8000/v1".to_owned(),
             api_key_env: "CUSTOM_OPENAI_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "default".to_owned(),
             models: vec!["default".to_owned()],
@@ -1392,6 +1681,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 256_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
         ProviderConfig {
             id: "custom-anthropic".to_owned(),
@@ -1399,6 +1690,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             protocol: ProviderProtocol::Anthropic,
             base_url: "http://127.0.0.1:8080".to_owned(),
             api_key_env: "CUSTOM_ANTHROPIC_API_KEY".to_owned(),
+            api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "claude-sonnet-5-5".to_owned(),
             models: vec![
@@ -1412,6 +1704,8 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: true,
             context_window: 1_000_000,
+            env_override_api_key: None,
+            credential_store: None,
         },
     ];
 
@@ -1445,25 +1739,42 @@ fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
-fn apply_env_overrides(cfg: &mut AppConfig) {
-    if let Ok(prov) = std::env::var("REFORGE_PROVIDER")
+fn apply_env_overrides(cfg: &mut AppConfig, store: &CredentialStore) -> bool {
+    let mut explicit_provider = false;
+    if let Some((_, prov, _)) = store.get_trusted("REFORGE_PROVIDER")
         && cfg.providers.contains_key(&prov)
     {
         cfg.active_provider = prov;
+        explicit_provider = true;
     }
-    if let Ok(model) = std::env::var("REFORGE_MODEL")
-        && !model.trim().is_empty()
-    {
+    if let Some((_, model, _)) = store.get_trusted("REFORGE_MODEL") {
         cfg.active_model = Some(model);
     }
-    if let Ok(theme) = std::env::var("REFORGE_THEME")
-        && !theme.trim().is_empty()
-    {
+    if let Some((_, theme, _)) = store.get_trusted("REFORGE_THEME") {
         cfg.ui.theme = theme;
     }
-    if std::env::var_os("NO_COLOR").is_some() {
+    if store.has_trusted_var("NO_COLOR") {
         cfg.ui.theme = "monochrome".to_owned();
     }
+    if let Some((_, host, _)) = store.get_trusted("OLLAMA_HOST")
+        && let Some(normalized) = normalize_ollama_host(&host)
+        && let Some(ollama) = cfg.providers.get_mut("ollama")
+        && ollama.base_url == "http://127.0.0.1:11434"
+    {
+        ollama.base_url = normalized;
+    }
+    if let Some((orig, val, source)) = store.get_trusted("REFORGE_API_KEY")
+        && !is_placeholder_secret(&val)
+        && let Some(prov) = cfg.providers.get_mut(&cfg.active_provider)
+    {
+        prov.env_override_api_key = Some(ResolvedKey {
+            value: val,
+            var_name: Some(orig),
+            source,
+            is_alias: false,
+        });
+    }
+    explicit_provider
 }
 
 fn parse_bool(key: &str, value: &str) -> Result<bool> {
@@ -1584,6 +1895,7 @@ mod tests {
                 protocol: ProviderProtocol::OpenAiChat,
                 base_url: "http://10.0.0.5:8000/v1".to_owned(),
                 api_key_env: String::new(),
+                api_key_env_aliases: Vec::new(),
                 api_key: None,
                 default_model: "custom-model".to_owned(),
                 models: vec!["custom-model".to_owned()],
@@ -1594,6 +1906,8 @@ mod tests {
                 supports_streaming: true,
                 supports_prompt_caching: false,
                 context_window: 128_000,
+                env_override_api_key: None,
+                credential_store: None,
             },
         );
         if let Some(ollama) = cfg.providers.get_mut("ollama") {
@@ -1640,5 +1954,194 @@ mod tests {
         // Non-destructive guarantee: config remains untouched.
         assert_eq!(cfg.active_model.as_deref(), Some("o3"));
         assert_eq!(cfg.providers["openai"].default_model, "gpt-4.1");
+    }
+
+    #[test]
+    fn auto_selects_discovered_provider_when_active_not_explicit() -> Result<()> {
+        let dir = tempdir()?;
+        let mgr = ConfigManager {
+            user_dir: dir.path().join("user"),
+            project_dir: dir.path().join("project").join(".reforge"),
+            project_config_exists: false,
+            user_config_exists: false,
+        };
+
+        // Only Gemini alias GOOGLE_API_KEY is set -> must auto-select gemini (not lmstudio!).
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![("GOOGLE_API_KEY".to_owned(), "AIzaSyTestAutoSelect12345".to_owned())],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let cfg = mgr.load_with_store(store)?;
+        assert_eq!(cfg.active_provider, "gemini");
+        let auto = cfg.auto_selected_provider.as_ref().expect("auto selected");
+        assert_eq!(auto.provider_id, "gemini");
+        assert_eq!(auto.var_name.as_deref(), Some("GOOGLE_API_KEY"));
+        assert!(auto.is_alias);
+        assert!(cfg.providers["gemini"].auth_status_label().contains("GOOGLE_API_KEY [alias, env]"));
+
+        // When both Anthropic and Gemini are set, priority prefers Anthropic over Gemini.
+        let store2 = Arc::new(CredentialStore::from_synthetic(
+            vec![
+                ("GOOGLE_API_KEY".to_owned(), "AIzaSyTestAutoSelect12345".to_owned()),
+                ("CLAUDE_API_KEY".to_owned(), "sk-ant-test-priority-12345".to_owned()),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let cfg2 = mgr.load_with_store(store2)?;
+        assert_eq!(cfg2.active_provider, "anthropic");
+        assert_eq!(
+            cfg2.detected_cloud_providers()
+                .iter()
+                .map(|(p, _)| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["anthropic", "gemini"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_active_provider_in_toml_is_never_silently_overridden() -> Result<()> {
+        let dir = tempdir()?;
+        let user_dir = dir.path().join("user");
+        let project_dir = dir.path().join("project").join(".reforge");
+        let mut mgr = ConfigManager {
+            user_dir,
+            project_dir,
+            project_config_exists: false,
+            user_config_exists: false,
+        };
+        mgr.save(&AppConfig::default(), ConfigScope::User)?;
+
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![("GEMINI_API_KEY".to_owned(), "AIzaSyExplicitCheck12345".to_owned())],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let cfg = mgr.load_with_store(store)?;
+        assert_eq!(cfg.active_provider, "openai");
+        assert!(cfg.auto_selected_provider.is_none());
+        assert_eq!(cfg.detected_cloud_providers().len(), 1);
+        assert_eq!(cfg.detected_cloud_providers()[0].0.id, "gemini");
+        Ok(())
+    }
+
+    #[test]
+    fn dotenv_files_load_across_cwd_project_and_user_scopes() -> Result<()> {
+        let dir = tempdir()?;
+        let user_dir = dir.path().join("user-reforge");
+        let project_root = dir.path().join("repo");
+        let cwd = project_root.join("subdir");
+        let project_dir = project_root.join(".reforge");
+        std::fs::create_dir_all(&user_dir)?;
+        std::fs::create_dir_all(&cwd)?;
+        std::fs::create_dir_all(&project_dir)?;
+
+        // User-scoped .env provides xAI alias and a fallback DeepSeek key.
+        std::fs::write(
+            user_dir.join(".env"),
+            "GROK_API_KEY=xai-user-dotenv-12345\nDEEPSEEK_API_KEY=ds-user-dotenv-12345\n",
+        )?;
+        // Project root .env overrides DeepSeek.
+        std::fs::write(
+            project_root.join(".env"),
+            "DEEPSEEK_API_KEY=ds-project-dotenv-12345\n",
+        )?;
+        // CWD .env.local overrides DeepSeek again with highest dotenv precedence.
+        std::fs::write(
+            cwd.join(".env.local"),
+            "export DEEPSEEK_API_KEY=\"ds-cwd-local-12345\" # local override\n",
+        )?;
+
+        let store = Arc::new(CredentialStore::discover_dotenv_only(
+            Some(&cwd),
+            &project_dir,
+            &user_dir,
+        ));
+        assert_eq!(store.loaded_dotenv_paths().len(), 3);
+
+        let mut cfg = AppConfig::default();
+        cfg.attach_credential_store(store);
+        assert_eq!(
+            cfg.providers["deepseek"].resolve_api_key().as_deref(),
+            Some("ds-cwd-local-12345")
+        );
+        assert_eq!(
+            cfg.providers["xai"].resolve_api_key().as_deref(),
+            Some("xai-user-dotenv-12345")
+        );
+        assert!(cfg.providers["xai"].auth_status_label().contains("GROK_API_KEY [alias,"));
+
+        // Saving config.toml must NEVER persist secrets loaded from .env.
+        let mut mgr = ConfigManager {
+            user_dir: user_dir.clone(),
+            project_dir,
+            project_config_exists: false,
+            user_config_exists: false,
+        };
+        let saved = mgr.save(&cfg, ConfigScope::User)?;
+        let saved_raw = std::fs::read_to_string(saved)?;
+        assert!(!saved_raw.contains("ds-cwd-local-12345"));
+        assert!(!saved_raw.contains("xai-user-dotenv-12345"));
+        Ok(())
+    }
+
+    #[test]
+    fn reforge_api_key_and_cli_override_do_not_persist_secrets() -> Result<()> {
+        let dir = tempdir()?;
+        let mut mgr = ConfigManager {
+            user_dir: dir.path().join("user"),
+            project_dir: dir.path().join("project").join(".reforge"),
+            project_config_exists: false,
+            user_config_exists: false,
+        };
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![("REFORGE_API_KEY".to_owned(), "sk-runtime-override-98765".to_owned())],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let mut cfg = mgr.load_with_store(store)?;
+        assert_eq!(
+            cfg.providers["openai"].resolve_api_key().as_deref(),
+            Some("sk-runtime-override-98765")
+        );
+
+        // CLI --provider gemini must move the REFORGE_API_KEY override to gemini.
+        cfg.apply_cli_provider_override("gemini");
+        assert_eq!(cfg.active_provider, "gemini");
+        assert!(cfg.providers["openai"].resolve_api_key().is_none());
+        assert_eq!(
+            cfg.providers["gemini"].resolve_api_key().as_deref(),
+            Some("sk-runtime-override-98765")
+        );
+
+        let saved = mgr.save(&cfg, ConfigScope::User)?;
+        let raw = std::fs::read_to_string(saved)?;
+        assert!(!raw.contains("sk-runtime-override-98765"));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_aliases_via_set_by_key_and_missing_key_hint() -> Result<()> {
+        let mut cfg = AppConfig::default();
+        cfg.set_by_key(
+            "providers.openai.api_key_env_aliases",
+            "CORP_OPENAI_KEY, SHARED_LLM_KEY",
+        )?;
+        let cands = cfg.providers["openai"].candidate_env_vars();
+        assert_eq!(cands[0], "OPENAI_API_KEY");
+        assert_eq!(cands[1], "CORP_OPENAI_KEY");
+        assert_eq!(cands[2], "SHARED_LLM_KEY");
+        assert!(cands.iter().any(|c| c == "OPENAI_KEY"));
+
+        let hint = cfg.providers["gemini"].missing_key_hint();
+        assert!(hint.contains("GEMINI_API_KEY"));
+        assert!(hint.contains("GOOGLE_API_KEY"));
+        Ok(())
     }
 }

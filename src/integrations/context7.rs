@@ -62,9 +62,7 @@ impl Context7Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let api_key = std::env::var("CONTEXT7_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let api_key = crate::config::resolve_env_with_registry_fallback("CONTEXT7_API_KEY");
 
         Self {
             http,

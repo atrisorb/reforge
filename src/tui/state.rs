@@ -414,6 +414,21 @@ impl TuiApp {
             toast = Some(format!(
                 "Auto-converted {total} connector(s) from inbox into Reforge standard."
             ));
+        } else if let Some(ref auto) = cfg.auto_selected_provider {
+            toast = Some(auto.summary());
+        } else if cfg
+            .current_provider()
+            .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none())
+        {
+            let detected = cfg.detected_cloud_providers();
+            if !detected.is_empty() {
+                let ready: Vec<&str> = detected.iter().map(|(p, _)| p.id.as_str()).collect();
+                toast = Some(format!(
+                    "Active '{}' missing key — ready: {} (/provider or F3)",
+                    cfg.active_provider,
+                    ready.join(", ")
+                ));
+            }
         }
 
         let git_snapshot = inspect_repo(&cwd);

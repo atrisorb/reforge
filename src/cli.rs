@@ -600,11 +600,11 @@ pub enum ConfigCmd {
 pub async fn run_cli(cli: Cli) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let mut cfg_mgr = ConfigManager::discover(&cwd);
-    let mut cfg = cfg_mgr.load()?;
+    let mut cfg = cfg_mgr.load_for_cwd(&cwd)?;
 
     // Apply global CLI overrides
     if let Some(ref prov) = cli.provider {
-        cfg.active_provider = prov.clone();
+        cfg.apply_cli_provider_override(prov);
     }
     if let Some(ref model) = cli.model {
         cfg.active_model = Some(model.clone());
@@ -837,6 +837,24 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     vol.display_space()
                 );
             }
+            println!("\nCredential Discovery:");
+            if let Some(ref store) = cfg.credential_store {
+                let dotenvs = store.loaded_dotenv_paths();
+                if dotenvs.is_empty() {
+                    println!("  .env files      : none found (checked CWD, project root, .reforge/, user config dir)");
+                } else {
+                    for p in dotenvs {
+                        println!("  .env loaded     : {}", p.display());
+                    }
+                }
+                if cfg!(windows) {
+                    let (hkcu, hklm) = store.windows_registry_counts();
+                    println!("  Windows Registry: active fallback ({hkcu} HKCU + {hklm} HKLM env vars)");
+                }
+            }
+            if let Some(ref auto) = cfg.auto_selected_provider {
+                println!("  Auto-Selection  : {}", auto.summary());
+            }
             println!("\nProviders:");
             for p in cfg.providers.values() {
                 let active = if p.id == cfg.active_provider { "*" } else { " " };
@@ -846,6 +864,27 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     p.protocol.label(),
                     p.auth_status_label()
                 );
+            }
+            let active_missing = cfg
+                .current_provider()
+                .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+            if active_missing {
+                let detected = cfg.detected_cloud_providers();
+                if !detected.is_empty() {
+                    let ready: Vec<String> = detected
+                        .iter()
+                        .map(|(p, k)| format!("{} ({})", p.id, k.source_description()))
+                        .collect();
+                    println!(
+                        "  [HINT] Active provider '{}' has no API key, but detected keys for: {}",
+                        cfg.active_provider,
+                        ready.join(", ")
+                    );
+                    println!(
+                        "         -> Switch with: reforge config set active_provider {} (or pass --provider {})",
+                        detected[0].0.id, detected[0].0.id
+                    );
+                }
             }
             let config_warnings = cfg.audit_legacy_config();
             if !config_warnings.is_empty() {

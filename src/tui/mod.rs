@@ -969,11 +969,24 @@ fn execute_slash_command(
         }
         "/provider" => {
             if arg.is_empty() {
-                let ids: Vec<String> = app.cfg.providers.keys().cloned().collect();
-                app.notify(format!("Providers: {}", ids.join(", ")));
+                let ids: Vec<String> = app
+                    .cfg
+                    .providers
+                    .values()
+                    .map(|p| {
+                        let ready = p.is_local() || p.resolve_api_key_detailed().is_some();
+                        if ready {
+                            format!("*{}", p.id)
+                        } else {
+                            p.id.clone()
+                        }
+                    })
+                    .collect();
+                app.notify(format!("Providers (*ready): {}", ids.join(", ")));
             } else if app.cfg.providers.contains_key(arg) {
                 app.cfg.active_provider = arg.to_owned();
                 app.cfg.active_model = None;
+                app.cfg.auto_selected_provider = None;
                 app.session.provider_id = arg.to_owned();
                 app.session.model = app.cfg.current_model();
                 app.notify(format!(
@@ -1518,6 +1531,28 @@ fn handle_settings_key(
                 PromptPurpose::AddCustomProvider,
             ));
         }
+        KeyCode::Char('r') if app.settings_cat == SettingsCategory::Providers => {
+            let store = std::sync::Arc::new(crate::config::CredentialStore::discover(
+                Some(&app.cwd),
+                &app.cfg_mgr.project_dir,
+                &app.cfg_mgr.user_dir,
+            ));
+            app.cfg.attach_credential_store(store);
+            let detected: Vec<&str> = app
+                .cfg
+                .detected_cloud_providers()
+                .into_iter()
+                .map(|(p, _)| p.id.as_str())
+                .collect();
+            if detected.is_empty() {
+                app.notify("Reloaded env/.env/Registry credentials (no cloud keys detected).");
+            } else {
+                app.notify(format!(
+                    "Reloaded env/.env/Registry credentials — ready: {}",
+                    detected.join(", ")
+                ));
+            }
+        }
         KeyCode::Char('t') if app.settings_cat == SettingsCategory::Providers => {
             if let Some(pid) = app.focused_provider_id()
                 && let Some(prov) = app.cfg.providers.get(&pid).cloned()
@@ -1549,6 +1584,7 @@ fn activate_setting_row(app: &mut TuiApp) {
                 0 => {
                     app.cfg.active_provider = pid.clone();
                     app.cfg.active_model = None;
+                    app.cfg.auto_selected_provider = None;
                     app.session.provider_id = pid.clone();
                     app.session.model = app.cfg.current_model();
                     app.notify(format!(
@@ -1951,6 +1987,7 @@ fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
                                     "{}_API_KEY",
                                     slug.replace('-', "_").to_ascii_uppercase()
                                 ),
+                                api_key_env_aliases: Vec::new(),
                                 api_key: None,
                                 default_model: "default".to_owned(),
                                 models: vec!["default".to_owned()],
@@ -1961,6 +1998,8 @@ fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
                                 supports_streaming: true,
                                 supports_prompt_caching: false,
                                 context_window: 128_000,
+                                env_override_api_key: None,
+                                credential_store: app.cfg.credential_store.clone(),
                             },
                         );
                         app.selected_provider_idx = app

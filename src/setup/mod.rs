@@ -4,12 +4,13 @@ pub mod preflight;
 
 pub use preflight::{PreflightOutcome, PreflightPlan, PreflightToolItem, run_interactive_preflight};
 
-use crate::config::{AppConfig, ConfigManager, ConfigScope};
+use crate::config::{AppConfig, ConfigManager, ConfigScope, CredentialStore};
 use crate::error::Result;
 use crate::re::{EnvironmentProbe, ToolProbeStatus, format_mb};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 /// Summary returned after the interactive setup wizard completes.
 #[derive(Debug, Clone, Default)]
@@ -234,28 +235,17 @@ pub fn run_interactive_setup(
         writeln!(stdout, "  Skipped                : {}", outcome.skipped.len())?;
     }
 
-    // Quick LLM provider selection
-    writeln!(
-        stdout,
-        "\n------------------------------------------------------------------"
-    )?;
-    writeln!(
-        stdout,
-        "  Active LLM Provider: {} (model: {})",
-        cfg.active_provider,
-        cfg.current_model()
-    )?;
-    if let Some(prov) = cfg.current_provider() {
-        writeln!(stdout, "  Auth status: {}", prov.auth_status_label())?;
-    }
-    writeln!(
-        stdout,
-        "  Tip: Press F3 (or /settings) anytime inside Reforge TUI to configure"
-    )?;
-    writeln!(
-        stdout,
-        "       any OpenAI/Anthropic/Gemini/Ollama provider, theme, or scope."
-    )?;
+    // Refresh credential discovery so keys/dotenv/Registry entries added right before
+    // setup are reflected immediately.
+    let fresh_store = Arc::new(CredentialStore::discover(
+        Some(cwd),
+        &cfg_mgr.project_dir,
+        &cfg_mgr.user_dir,
+    ));
+    cfg.attach_credential_store(fresh_store);
+
+    // Quick LLM provider discovery & interactive selection
+    run_provider_setup_section(&mut reader, &mut stdout, cfg, &cfg_mgr.user_dir)?;
 
     cfg.re.setup_completed = true;
     let saved_path = cfg_mgr.save(cfg, ConfigScope::User)?;
@@ -271,6 +261,176 @@ pub fn run_interactive_setup(
     stdout.flush()?;
 
     Ok(outcome)
+}
+
+/// Inspect discovered LLM credentials across process env, `.env` files, and Windows
+/// Registry, display a safe redacted summary, and let the user select an active provider.
+pub(crate) fn run_provider_setup_section(
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+    cfg: &mut AppConfig,
+    user_dir: &Path,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "\n------------------------------------------------------------------"
+    )?;
+    writeln!(out, "  LLM Provider & Credential Discovery")?;
+
+    if let Some(ref store) = cfg.credential_store {
+        let dotenvs = store.loaded_dotenv_paths();
+        if !dotenvs.is_empty() {
+            let joined = dotenvs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(out, "  Loaded .env   : {joined}")?;
+        }
+    }
+    if let Some(ref auto) = cfg.auto_selected_provider {
+        writeln!(out, "  Auto-detected : {}", auto.summary())?;
+    }
+
+    let detected_ids: Vec<(String, String, String)> = cfg
+        .detected_cloud_providers()
+        .into_iter()
+        .map(|(p, _)| (p.id.clone(), p.default_model.clone(), p.auth_status_label()))
+        .collect();
+
+    writeln!(
+        out,
+        "  Active LLM    : {} (model: {})",
+        cfg.active_provider,
+        cfg.current_model()
+    )?;
+    if let Some(prov) = cfg.current_provider() {
+        writeln!(out, "  Auth status   : {}", prov.auth_status_label())?;
+    }
+
+    if detected_ids.is_empty() {
+        writeln!(
+            out,
+            "\n  No cloud LLM API keys were detected in process env, .env files, or OS env."
+        )?;
+        writeln!(
+            out,
+            "  Supported env vars (incl. aliases): OPENAI_API_KEY, ANTHROPIC_API_KEY/CLAUDE_API_KEY,"
+        )?;
+        writeln!(
+            out,
+            "    GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, XAI_API_KEY/GROK_API_KEY."
+        )?;
+        writeln!(
+            out,
+            "  You can place keys in ./.env, .reforge/.env, or {}",
+            user_dir.join(".env").display()
+        )?;
+        writeln!(
+            out,
+            "  Local Ollama/LM Studio require no API key; press F3 (or /settings) anytime."
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "\n  Detected ready cloud provider(s) ({}):",
+        detected_ids.len()
+    )?;
+    for (idx, (id, model, status)) in detected_ids.iter().enumerate() {
+        let marker = if *id == cfg.active_provider { "*" } else { " " };
+        writeln!(out, "   {marker}[{}] {:<12} ({}) — {}", idx + 1, id, model, status)?;
+    }
+
+    let active_missing = cfg
+        .current_provider()
+        .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+
+    if active_missing {
+        let default_id = &detected_ids[0].0;
+        let prompt = format!(
+            "  Switch active provider? [Enter={default_id}] / [1-{}] / [k] keep '{}': ",
+            detected_ids.len(),
+            cfg.active_provider
+        );
+        if let Some(chosen) = ask_provider_choice(reader, out, &prompt, &detected_ids, true)? {
+            cfg.active_provider = chosen;
+            cfg.active_model = None;
+            cfg.auto_selected_provider = None;
+            writeln!(
+                out,
+                "  -> Active provider set to '{}' (model: {}).",
+                cfg.active_provider,
+                cfg.current_model()
+            )?;
+        }
+    } else if detected_ids.len() > 1 {
+        let prompt = format!(
+            "  Keep '{}' or switch? [Enter=keep] / [1-{}] / provider id: ",
+            cfg.active_provider,
+            detected_ids.len()
+        );
+        if let Some(chosen) = ask_provider_choice(reader, out, &prompt, &detected_ids, false)? {
+            cfg.active_provider = chosen;
+            cfg.active_model = None;
+            cfg.auto_selected_provider = None;
+            writeln!(
+                out,
+                "  -> Active provider set to '{}' (model: {}).",
+                cfg.active_provider,
+                cfg.current_model()
+            )?;
+        }
+    }
+
+    writeln!(
+        out,
+        "  Tip: Press F3 (or /settings) anytime inside Reforge TUI to edit providers or scope."
+    )?;
+    Ok(())
+}
+
+fn ask_provider_choice(
+    reader: &mut dyn BufRead,
+    out: &mut dyn Write,
+    prompt: &str,
+    detected: &[(String, String, String)],
+    enter_picks_first: bool,
+) -> io::Result<Option<String>> {
+    loop {
+        write!(out, "{prompt}")?;
+        out.flush()?;
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line)?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let ans = line.trim();
+        if ans.is_empty() {
+            return Ok(if enter_picks_first {
+                detected.first().map(|(id, _, _)| id.clone())
+            } else {
+                None
+            });
+        }
+        if ans.eq_ignore_ascii_case("k") || ans.eq_ignore_ascii_case("keep") {
+            return Ok(None);
+        }
+        if let Ok(num) = ans.parse::<usize>()
+            && (1..=detected.len()).contains(&num)
+        {
+            return Ok(Some(detected[num - 1].0.clone()));
+        }
+        if let Some((id, _, _)) = detected.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(ans)) {
+            return Ok(Some(id.clone()));
+        }
+        writeln!(
+            out,
+            "  Please enter a number 1-{}, a provider id, 'k' to keep current, or Enter.",
+            detected.len()
+        )?;
+    }
 }
 
 /// What a confirmed install amounted to once the tool was looked for again.
@@ -784,5 +944,68 @@ mod tests {
         let mut empty = io::Cursor::new(Vec::new());
         let choice = ask_install_choice(&mut empty, &mut Vec::new(), "? ").expect("io");
         assert_eq!(choice, InstallChoice::Quit);
+    }
+
+    #[test]
+    fn provider_setup_section_switches_on_enter_when_active_missing() {
+        let mut cfg = AppConfig::default();
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![("GOOGLE_API_KEY".to_owned(), "AIzaSySetupTest123456".to_owned())],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        cfg.attach_credential_store(store);
+        assert_eq!(cfg.active_provider, "openai");
+
+        let mut input = io::Cursor::new(b"\n".to_vec());
+        let mut out = Vec::new();
+        run_provider_setup_section(&mut input, &mut out, &mut cfg, Path::new("/tmp/reforge"))
+            .expect("io");
+
+        assert_eq!(cfg.active_provider, "gemini");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("GOOGLE_API_KEY [alias, env]"));
+        assert!(text.contains("Active provider set to 'gemini'"));
+    }
+
+    #[test]
+    fn provider_setup_section_allows_selecting_among_multiple_detected() {
+        let mut cfg = AppConfig::default();
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![
+                ("OPENAI_API_KEY".to_owned(), "sk-openai-setup-123456".to_owned()),
+                ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-setup-123456".to_owned()),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        cfg.attach_credential_store(store);
+
+        let mut input = io::Cursor::new(b"2\n".to_vec());
+        let mut out = Vec::new();
+        run_provider_setup_section(&mut input, &mut out, &mut cfg, Path::new("/tmp/reforge"))
+            .expect("io");
+
+        assert_eq!(cfg.active_provider, "anthropic");
+    }
+
+    #[test]
+    fn provider_setup_section_shows_guidance_when_no_keys_found() {
+        let mut cfg = AppConfig::default();
+        let store = Arc::new(CredentialStore::from_synthetic(vec![], vec![], vec![], vec![]));
+        cfg.attach_credential_store(store);
+
+        let mut input = io::Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        run_provider_setup_section(&mut input, &mut out, &mut cfg, Path::new("/tmp/reforge"))
+            .expect("io");
+
+        assert_eq!(cfg.active_provider, "openai");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("No cloud LLM API keys were detected"));
+        assert!(text.contains("GEMINI_API_KEY/GOOGLE_API_KEY"));
+        assert!(text.contains(".env"));
     }
 }

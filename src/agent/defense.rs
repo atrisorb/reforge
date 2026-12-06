@@ -544,19 +544,12 @@ pub fn redact_secrets(
         if env_val.len() < 12 {
             continue;
         }
-        let upper = env_name.to_ascii_uppercase();
-        let is_sensitive_env = upper.ends_with("_API_KEY")
-            || upper.ends_with("_SECRET")
-            || upper.ends_with("_TOKEN")
-            || upper.ends_with("_PASSWORD")
-            || upper.contains("SECRET_KEY")
-            || upper.contains("PRIVATE_KEY")
-            || upper == "GH_TOKEN"
-            || upper == "GITHUB_TOKEN"
-            || upper == "AWS_SECRET_ACCESS_KEY";
-        if is_sensitive_env {
+        if crate::config::is_sensitive_env_name(&env_name) {
             host_secrets.push(("HOST_ENV_SECRET", env_val));
         }
+    }
+    if let Some(ref store) = cfg.credential_store {
+        host_secrets.extend(store.sensitive_secret_values());
     }
 
     // Replace longest secrets first so substrings don't cause partial leaks.
@@ -833,5 +826,31 @@ mod tests {
         assert!(!clean.contains("MIIE"));
         assert!(clean.contains("[REDACTED:ANTHROPIC_KEY]"));
         assert!(clean.contains("[REDACTED:PRIVATE_KEY_PEM]"));
+    }
+
+    #[test]
+    fn redacts_dotenv_and_winreg_secrets_even_in_host_only_mode() {
+        let mut cfg = AppConfig::default();
+        let store = std::sync::Arc::new(crate::config::CredentialStore::from_synthetic(
+            vec![],
+            vec![(
+                std::path::PathBuf::from(".env"),
+                false,
+                vec![
+                    ("GOOGLE_API_KEY".to_owned(), "AIzaSyDotEnvSecretValue9999".to_owned()),
+                    ("STRIPE_SECRET_KEY".to_owned(), "rk_live_dotenv_secret_88888".to_owned()),
+                ],
+            )],
+            vec![("MY_CUSTOM_TOKEN".to_owned(), "tok_winreg_secret_77777".to_owned())],
+            vec![],
+        ));
+        cfg.attach_credential_store(store);
+
+        let text = "leaked AIzaSyDotEnvSecretValue9999 and rk_live_dotenv_secret_88888 and tok_winreg_secret_77777";
+        let (clean, count) = redact_secrets(text, SecretRedactionMode::HostOnly, &cfg, false);
+        assert_eq!(count, 3);
+        assert!(!clean.contains("AIzaSyDotEnvSecretValue9999"));
+        assert!(!clean.contains("rk_live_dotenv_secret_88888"));
+        assert!(!clean.contains("tok_winreg_secret_77777"));
     }
 }

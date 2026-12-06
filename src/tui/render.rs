@@ -1251,7 +1251,7 @@ fn render_settings_tab(
         .borders(Borders::ALL)
         .border_type(border_type)
         .border_style(theme.border_active())
-        .title(" Enter/Space/Click: edit or toggle | a: Add Custom Provider | t: Test Connection ")
+        .title(" Enter/Space/Click: edit or toggle | a: Add Custom | r: Reload Env/.env | t: Test Connection ")
         .title_bottom(Line::from(Span::styled(scope_info, theme.muted_style())));
     app.hitboxes.list_inner = list_block.inner(list_area);
     let list = List::new(items).block(list_block);
@@ -1318,10 +1318,16 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
                     p.base_url.clone(),
                     "Enter: edit endpoint URL".to_owned(),
                 ));
+                let aliases = p.fallback_env_aliases();
+                let env_hint = if aliases.is_empty() {
+                    "Enter: edit env var name (also loads .env / OS env)".to_owned()
+                } else {
+                    format!("Enter: edit env var (aliases: {})", aliases.join(", "))
+                };
                 rows.push((
                     "API Key Env Var".to_owned(),
                     p.api_key_env.clone(),
-                    "Enter: edit env var name".to_owned(),
+                    env_hint,
                 ));
                 rows.push((
                     "Inline API Key".to_owned(),
