@@ -6,9 +6,8 @@ use crate::config::{AppConfig, ConfigManager, ConfigScope, SecurityProfile};
 use crate::connectors::{ConnectorRegistry, ConversionAction};
 use crate::error::Result;
 use crate::integrations::{
-    AutoCraftBridge, AutoCraftHandoffInput, Context7Client, CraftAnythingBridge, CraftSuiteBridge,
-    DriftwatchBridge, InddCliBridge, TokenCraftClient, inspect_indd_native,
-    validate_and_inspect_craft_theme,
+    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge, InddCliBridge,
+    inspect_indd_native, validate_and_inspect_craft_theme,
 };
 use crate::pipeline::{
     ClassificationConfidence, PipelineKind, PipelineMode, PipelineOptions, PipelineStage,
@@ -224,16 +223,6 @@ pub enum Commands {
         #[command(subcommand)]
         action: CraftAnythingCmd,
     },
-    /// Standalone `storytold/tokencraft` multi-modal AI Gateway: `/ready`, `/v1/catalog/models`, & `/v1/quotes`.
-    Tokencraft {
-        #[command(subcommand)]
-        action: TokencraftCmd,
-    },
-    /// Standalone `storytold/autocraft` GitHub backlog harness & `craft-repo-status-app` (opt-in handoff & read-only `mirror.db`).
-    Autocraft {
-        #[command(subcommand)]
-        action: AutocraftCmd,
-    },
 }
 
 /// Craft App Suite (ArtCraft collection) + standalone `indd-utils` CLI subcommands.
@@ -287,43 +276,6 @@ pub enum CraftAnythingCmd {
         after_png: PathBuf,
         #[arg(long)]
         json: bool,
-    },
-}
-
-/// Standalone `storytold/tokencraft` AI Gateway subcommands.
-#[derive(Debug, Subcommand)]
-pub enum TokencraftCmd {
-    /// Probe TokenCraft readiness (`GET /ready`) and local binary status.
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Fetch models & modalities from `GET /v1/catalog/models`.
-    Catalog {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Request a pre-flight quote via `POST /v1/quotes`.
-    Quote {
-        model: String,
-        #[arg(long, default_value = "llm")]
-        modality: String,
-        #[arg(long, default_value_t = 1000)]
-        units: u64,
-    },
-}
-
-/// Standalone `storytold/autocraft` GitHub backlog harness subcommands.
-#[derive(Debug, Subcommand)]
-pub enum AutocraftCmd {
-    /// Check `autocraft`, `autocraft-server`, read-only `mirror.db`, and `craft-repo-status-app`.
-    Status {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Emit an opt-in AutoCraft packet (`06-autocraft-handoff.json`) for an existing pipeline run ID.
-    Handoff {
-        run_id: String,
     },
 }
 
@@ -527,9 +479,6 @@ pub enum PipelineCmd {
         /// Run deterministic offline stages only (skip network Context7/Driftwatch and LLM synthesis).
         #[arg(long)]
         offline: bool,
-        /// Opt-in: also emit a standalone `storytold/autocraft` single-gate packet (`06-autocraft-handoff.json`) in Stage 6.
-        #[arg(long)]
-        autocraft: bool,
     },
     /// Deterministically classify a target and inspect its matched archetype & required/optional tools.
     Classify { target: String },
@@ -942,15 +891,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     .as_ref()
                     .map_or_else(|| "not installed (Reforge native triage active)".to_owned(), |p| format!("READY ({})", p.display()))
             );
-            let tc_client = TokenCraftClient::from_config(&cfg);
-            println!(
-                "  - TokenCraft Gateway  : {} (standalone preset -> {})",
-                tc_client
-                    .binary_path
-                    .as_ref()
-                    .map_or_else(|| "remote/not installed".to_owned(), |p| format!("FOUND ({})", p.display())),
-                tc_client.root_url
-            );
             let indd_bridge = InddCliBridge::discover();
             println!(
                 "  - indd-utils (INDD)   : {} (standalone CLI + built-in pure-Rust header/XMP fallback)",
@@ -958,13 +898,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     .binary_path
                     .as_ref()
                     .map_or_else(|| "not installed (pure-Rust fallback active)".to_owned(), |p| format!("READY ({})", p.display()))
-            );
-            let ac_bridge = AutoCraftBridge::discover();
-            println!(
-                "  - AutoCraft & Status  : cli={} | mirror_db={} | repo-status={} (standalone GitHub automation, opt-in)",
-                if ac_bridge.cli_path.is_some() || ac_bridge.server_path.is_some() { "FOUND" } else { "missing" },
-                if ac_bridge.mirror_db_path.is_some() { "FOUND" } else { "none" },
-                if ac_bridge.repo_status_app_path.is_some() { "FOUND" } else { "missing" }
             );
             println!("\nLLM Hygiene & Prompt-Injection Defense:");
             println!(
@@ -1044,7 +977,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     playwright,
                     skip_preflight,
                     offline,
-                    autocraft,
                 } => {
                     let mut active_env = EnvironmentProbe::scan_deep(cwd.clone());
                     let storage = StorageSnapshot::scan_live();
@@ -1115,7 +1047,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         use_playwright: playwright || chosen_kind == PipelineKind::WebApplication,
                         enable_network_enrichment: !offline,
                         offline_deterministic_only: offline,
-                        emit_autocraft_handoff: autocraft,
                     };
                     let mut run = store.create_run(&opts);
                     let hb_path = write_pipeline_handbook(
@@ -1384,14 +1315,19 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
                 CraftCmd::Apps => {
                     println!(
-                        "{:<16} {:<26} {:<28} STATUS",
+                        "{:<16} {:<26} {:<26} GUI / CLI-MCP STATUS",
                         "APP", "REPO", "FORMATS"
                     );
-                    println!("{}", "-".repeat(88));
+                    println!("{}", "-".repeat(98));
                     for app in &bridge.apps {
-                        let st = if app.installed { "INSTALLED" } else { "via craft-launcher" };
+                        let st = match (app.path.is_some(), app.cli_installed) {
+                            (true, true) => "GUI + CLI/MCP READY",
+                            (true, false) => "GUI ONLY (install <app>-cli for MCP)",
+                            (false, true) => "CLI/MCP READY",
+                            (false, false) => "via craft-launcher",
+                        };
                         println!(
-                            "{:<16} {:<26} {:<28} {st}",
+                            "{:<16} {:<26} {:<26} {st}",
                             app.name,
                             app.repo,
                             app.extensions.join(",")
@@ -1408,10 +1344,17 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             println!("App    : {} ({})", route.app_name, route.repo);
                             println!("Role   : {}", route.role);
                             println!(
-                                "Status : {}",
+                                "GUI    : {}",
                                 route.installed_path.as_ref().map_or_else(
                                     || "not installed locally".to_owned(),
                                     |x| format!("INSTALLED ({})", x.display())
+                                )
+                            );
+                            println!(
+                                "CLI/MCP: {}",
+                                route.cli_path.as_ref().map_or_else(
+                                    || "not installed locally".to_owned(),
+                                    |x| format!("READY ({})", x.display())
                                 )
                             );
                             println!("Note   : {}", route.note);
@@ -1499,104 +1442,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             rep.success, rep.raw_output
                         );
                     }
-                }
-            }
-        }
-        Some(Commands::Tokencraft { action }) => {
-            let client = TokenCraftClient::from_config(&cfg);
-            match action {
-                TokencraftCmd::Status { json } => {
-                    let health = client.check_ready().await;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&health)?);
-                    } else {
-                        println!(
-                            "TokenCraft ({}): ready={} | latency={}ms | detail={}",
-                            health.root_url, health.ready, health.latency_ms, health.detail
-                        );
-                    }
-                }
-                TokencraftCmd::Catalog { json } => {
-                    let entries = client.fetch_catalog().await?;
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&entries)?);
-                    } else {
-                        for e in entries {
-                            println!(
-                                "  - {:<36} [{}] provider={}",
-                                e.id,
-                                e.modality.as_deref().unwrap_or("llm"),
-                                e.provider.as_deref().unwrap_or("-")
-                            );
-                        }
-                    }
-                }
-                TokencraftCmd::Quote {
-                    model,
-                    modality,
-                    units,
-                } => {
-                    let quote = client.request_quote(&model, &modality, units).await?;
-                    println!("{}", serde_json::to_string_pretty(&quote)?);
-                }
-            }
-        }
-        Some(Commands::Autocraft { action }) => {
-            let bridge = AutoCraftBridge::discover();
-            match action {
-                AutocraftCmd::Status { json } => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&bridge)?);
-                    } else {
-                        println!("{}", bridge.to_markdown());
-                        if let Ok(mirror) = bridge.inspect_mirror_summary().await {
-                            println!(
-                                "Mirror DB `{}`: valid_sqlite={} | size={} B | tables={}",
-                                mirror.path.display(),
-                                mirror.valid_sqlite_header,
-                                mirror.size_bytes,
-                                mirror.tables.len()
-                            );
-                        }
-                    }
-                }
-                AutocraftCmd::Handoff { run_id } => {
-                    let store = PipelineStore::new(cfg_mgr.project_dir.join("pipelines"));
-                    let run = store.load(&run_id)?;
-                    let gate_path = run.run_dir.join("06-verify-gate.json");
-                    let checks: Vec<(String, bool)> = std::fs::read_to_string(&gate_path)
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .and_then(|v| v["gate"]["checks"].as_array().cloned())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|c| {
-                                    Some((c["command"].as_str()?.to_owned(), c["passed"].as_bool()?))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let artifacts = serde_json::json!({
-                        "extract_md": run.run_dir.join("01-extract.md"),
-                        "extract_json": run.run_dir.join("01-extract.json"),
-                        "enrichment_md": run.run_dir.join("02-enrichment.md"),
-                        "spec_md": run.run_dir.join("03-spec.md"),
-                        "build_dir": run.run_dir.join("build"),
-                        "verify_md": run.run_dir.join("05-verify.md"),
-                        "verify_gate_json": gate_path,
-                    });
-                    let packet = AutoCraftBridge::build_handoff_packet(&AutoCraftHandoffInput {
-                        pipeline_id: &run.id,
-                        target: &run.target,
-                        mode: run.mode.label(),
-                        goal: &run.goal,
-                        target_stack: &run.target_stack,
-                        mechanical_checks: &checks,
-                        artifacts,
-                    });
-                    let out_path = run.run_dir.join("06-autocraft-handoff.json");
-                    std::fs::write(&out_path, serde_json::to_string_pretty(&packet)?)?;
-                    println!("Emitted opt-in AutoCraft packet -> {}", out_path.display());
                 }
             }
         }

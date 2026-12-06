@@ -880,12 +880,12 @@ impl AppConfig {
                 || p.base_url.contains("localhost")
         };
 
-        // 1. Check explicit active_model override when targeting a cloud (or TokenCraft) provider.
+        // 1. Check explicit active_model override when targeting a cloud provider.
         if let Some(ref active_m) = self.active_model {
             let trimmed = active_m.trim();
             let active_is_cloud_routed = self
                 .current_provider()
-                .is_none_or(|p| p.id == "tokencraft" || !is_local_provider(p));
+                .is_none_or(|p| !is_local_provider(p));
             if !trimmed.is_empty() && active_is_cloud_routed && is_legacy_or_retired_model(trimmed) {
                 warnings.push(ConfigMigrationWarning {
                     target: "active_model".to_owned(),
@@ -899,7 +899,7 @@ impl AppConfig {
 
         // 2. Check configured providers for retired defaults or stale built-in protocol/headers.
         for (id, prov) in &self.providers {
-            if id != "tokencraft" && is_local_provider(prov) {
+            if is_local_provider(prov) {
                 continue;
             }
 
@@ -1375,27 +1375,6 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             supports_streaming: true,
             supports_prompt_caching: false,
             context_window: 128_000,
-        },
-        ProviderConfig {
-            id: "tokencraft".to_owned(),
-            name: "TokenCraft AI Gateway".to_owned(),
-            protocol: ProviderProtocol::OpenAiChat,
-            base_url: "http://127.0.0.1:4000/v1".to_owned(),
-            api_key_env: "TOKENCRAFT_API_KEY".to_owned(),
-            api_key: None,
-            default_model: "anthropic/claude-sonnet-5-5".to_owned(),
-            models: vec![
-                "anthropic/claude-sonnet-5-5".to_owned(),
-                "openai/gpt-6.2-sol".to_owned(),
-                "google/gemini-4-neon".to_owned(),
-            ],
-            extra_headers: BTreeMap::new(),
-            timeout_secs: 120,
-            max_retries: 3,
-            supports_tools: true,
-            supports_streaming: true,
-            supports_prompt_caching: true,
-            context_window: 1_000_000,
         },
         ProviderConfig {
             id: "custom-openai".to_owned(),

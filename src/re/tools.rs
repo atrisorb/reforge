@@ -1,8 +1,7 @@
 //! Cross-platform RE toolchain catalog covering Core CLI, Native Binaries,
 //! Mobile (Android & iOS), Emulators, Game Engines & 3D/Asset Tools (Unity,
 //! Godot, Unreal, Blender, RenderDoc, FFmpeg), Web/Playwright, Craft App Suite,
-//! standalone RE/AI/Document/GitHub tools (`craft-anything`, `tokencraft`,
-//! `indd-utils`, `autocraft`, `craft-repo-status`), and Driftwatch — with deep
+//! standalone RE/Document tools (`craft-anything`, `indd-utils`), and Driftwatch — with deep
 //! non-PATH resolution, semver >= minimum checks, and realistic disk-footprint
 //! estimates for preflight storage gating.
 
@@ -237,6 +236,13 @@ impl EnvironmentProbe {
             })
     }
 
+    /// Refresh detected package managers from scratch (e.g. after installing `cargo`,
+    /// `node`, or `python` during interactive setup so downstream recipes unlock immediately).
+    pub fn refresh_package_managers(&mut self) {
+        invalidate_detection_cache();
+        self.package_managers = detect_package_managers();
+    }
+
     /// Look up a single tool probe status by ID.
     #[must_use]
     pub fn tool(&self, id: &str) -> Option<&ToolProbeStatus> {
@@ -401,19 +407,6 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             recommended: true,
             estimated_disk_mb: 85,
             min_version: Some("5.8.0"),
-            is_visual: false,
-            version_args: &["-v"],
-        },
-        ToolCatalogEntry {
-            id: "rizin",
-            name: "Rizin (rz-bin / rizin)",
-            category: "Native Binary",
-            binaries: &["rizin", "rz-bin"],
-            purpose: "Modern fork of radare2 for headless binary disassembly and control-flow analysis",
-            fallback: "radare2 or `llvm-objdump`",
-            recommended: false,
-            estimated_disk_mb: 90,
-            min_version: None,
             is_visual: false,
             version_args: &["-v"],
         },
@@ -839,45 +832,6 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             is_visual: false,
             version_args: &["--version"],
         },
-        ToolCatalogEntry {
-            id: "tokencraft",
-            name: "TokenCraft AI Gateway",
-            category: "AI Gateway",
-            binaries: &["tokencraft"],
-            purpose: "Standalone multi-provider, multi-modal AI gateway (`/ready`, `/v1/catalog/models`, `/v1/quotes`)",
-            fallback: "Direct built-in OpenAI/Anthropic/Gemini/Ollama providers",
-            recommended: false,
-            estimated_disk_mb: 85,
-            min_version: None,
-            is_visual: false,
-            version_args: &["--version"],
-        },
-        ToolCatalogEntry {
-            id: "autocraft",
-            name: "AutoCraft GitHub Harness",
-            category: "GitHub Automation",
-            binaries: &["autocraft", "autocraft-server"],
-            purpose: "Standalone TypeScript/pnpm/SQLite GitHub issue & PR backlog harness with single-gate merge",
-            fallback: "Built-in opt-in AutoCraft packet exporter (`reforge autocraft handoff`)",
-            recommended: false,
-            estimated_disk_mb: 110,
-            min_version: None,
-            is_visual: false,
-            version_args: &[],
-        },
-        ToolCatalogEntry {
-            id: "craft-repo-status",
-            name: "Craft Repo Status",
-            category: "GitHub Automation",
-            binaries: &["craft-repo-status", "craft-status"],
-            purpose: "Standalone local GitHub CI build & open PR status tray monitor",
-            fallback: "Built-in `reforge git status` / `F6` Git Workbench",
-            recommended: false,
-            estimated_disk_mb: 55,
-            min_version: None,
-            is_visual: true,
-            version_args: &["--version"],
-        },
     ]
 }
 
@@ -1192,7 +1146,7 @@ fn registered_tool_paths(entry: &ToolCatalogEntry) -> Vec<PathBuf> {
 
 /// Deep cross-platform path resolution: checks `PATH` first, then OS-standard
 /// application/SDK install paths (Android SDK, Blender, Unity Hub/Editor, Godot,
-/// Ghidra, RenderDoc, LLVM, Wireshark, radare2/rizin, Homebrew, Cargo, Scoop,
+/// Ghidra, RenderDoc, LLVM, Wireshark, radare2, Homebrew, Cargo, Scoop,
 /// .NET tools, uv/npm global bins, local Driftwatch).
 fn resolve_tool_path(
     entry: &ToolCatalogEntry,
@@ -1327,12 +1281,6 @@ fn resolve_tool_path(
                     extra_paths.push(la.join(r"Programs\radare2\bin\r2.exe"));
                 }
             }
-            "rizin" => {
-                extra_paths.push(prog_files.join(r"Rizin\bin\rizin.exe"));
-                if let Some(ref la) = local_app {
-                    extra_paths.push(la.join(r"Programs\rizin\bin\rizin.exe"));
-                }
-            }
             "renderdoc" => {
                 extra_paths.push(prog_files.join(r"RenderDoc\renderdoccmd.exe"));
                 extra_paths.push(prog_files.join(r"RenderDoc\qrenderdoc.exe"));
@@ -1372,10 +1320,18 @@ fn resolve_tool_path(
             for bin in entry.binaries {
                 extra_paths.push(h.join(".cargo").join("bin").join(format!("{bin}.exe")));
                 extra_paths.push(h.join("scoop").join("shims").join(format!("{bin}.exe")));
+                extra_paths.push(h.join("scoop").join("shims").join(format!("{bin}.cmd")));
+                extra_paths.push(h.join("scoop").join("shims").join(format!("{bin}.bat")));
                 extra_paths.push(h.join("go").join("bin").join(format!("{bin}.exe")));
                 extra_paths.push(h.join(".local").join("bin").join(format!("{bin}.exe")));
                 extra_paths.push(h.join(".dotnet").join("tools").join(format!("{bin}.exe")));
             }
+        }
+        let choco_bin = PathBuf::from(r"C:\ProgramData\chocolatey\bin");
+        for bin in entry.binaries {
+            extra_paths.push(choco_bin.join(format!("{bin}.exe")));
+            extra_paths.push(choco_bin.join(format!("{bin}.cmd")));
+            extra_paths.push(choco_bin.join(format!("{bin}.bat")));
         }
         if let Some(ref la) = local_app {
             let wg_links = la.join(r"Microsoft\WinGet\Links");
@@ -1570,27 +1526,6 @@ fn resolve_tool_path(
 
     if let Some(ref h) = home {
         match entry.id {
-            "autocraft" => {
-                // The package does not link its own bins into `node_modules/.bin`, so a
-                // cloned checkout with dependencies installed is the real install marker.
-                let checkout = h.join(".autocraft");
-                if checkout.join("node_modules").is_dir() {
-                    extra_paths.push(checkout.join("src").join("cli.ts"));
-                }
-                for bin in entry.binaries {
-                    if cfg!(windows) {
-                        extra_paths.push(
-                            h.join(".autocraft")
-                                .join("node_modules")
-                                .join(".bin")
-                                .join(format!("{bin}.cmd")),
-                        );
-                    } else {
-                        extra_paths.push(h.join(".autocraft/node_modules/.bin").join(bin));
-                        extra_paths.push(h.join(".local/share/pnpm").join(bin));
-                    }
-                }
-            }
             "craft-launcher" if cfg!(windows) => {
                 if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                     for bin in entry.binaries {
@@ -1599,7 +1534,7 @@ fn resolve_tool_path(
                     }
                 }
             }
-            "craft-anything" | "indd-utils" | "tokencraft" => {
+            "craft-anything" | "indd-utils" => {
                 for bin in entry.binaries {
                     let name = if cfg!(windows) {
                         format!("{bin}.exe")
@@ -1703,7 +1638,6 @@ fn windows_install_rel_paths(tool_id: &str) -> &'static [&'static str] {
         "retroarch" => &["retroarch.exe"],
         "tshark" => &["tshark.exe"],
         "llvm-objdump" => &[r"bin\llvm-objdump.exe"],
-        "rizin" => &[r"bin\rizin.exe"],
         "radare2" => &[r"bin\r2.exe"],
         _ => &[],
     }
@@ -2050,8 +1984,84 @@ fn detect_package_managers_in(path_index: &PathIndex) -> Vec<PackageManager> {
     ];
     candidates
         .into_iter()
-        .filter(|pm| path_index.which(pm.binary()).is_some())
+        .filter(|pm| path_index.which(pm.binary()).is_some() || find_non_path_pm(*pm))
         .collect()
+}
+
+/// Detect package managers installed in standard OS locations or persisted Windows `Path`
+/// directories even before the current shell reloads `PATH` (e.g. right after installing
+/// `cargo`, `node`, `python`, `scoop`, `choco`, or `uv` during `reforge setup`).
+fn find_non_path_pm(pm: PackageManager) -> bool {
+    let bin = pm.binary();
+    let home = dirs::home_dir();
+    let mut candidates = Vec::new();
+    if cfg!(windows) {
+        let idx = windows_install_index();
+        for dir in &idx.path_dirs {
+            for ext in ["exe", "cmd", "bat"] {
+                candidates.push(dir.join(format!("{bin}.{ext}")));
+            }
+        }
+        if let Some(ref h) = home {
+            match pm {
+                PackageManager::Cargo => candidates.push(h.join(r".cargo\bin\cargo.exe")),
+                PackageManager::Scoop => {
+                    candidates.push(h.join(r"scoop\shims\scoop.cmd"));
+                    candidates.push(h.join(r"scoop\shims\scoop.ps1"));
+                }
+                PackageManager::Uv => {
+                    candidates.push(h.join(r".local\bin\uv.exe"));
+                    candidates.push(h.join(r".cargo\bin\uv.exe"));
+                }
+                PackageManager::Pnpm => {
+                    if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                        candidates.push(la.join(r"pnpm\pnpm.exe"));
+                        candidates.push(la.join(r"pnpm\pnpm.cmd"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match pm {
+            PackageManager::Choco => {
+                candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\choco.exe"));
+            }
+            PackageManager::Npm => {
+                candidates.push(PathBuf::from(r"C:\Program Files\nodejs\npm.cmd"));
+            }
+            PackageManager::Dotnet => {
+                candidates.push(PathBuf::from(r"C:\Program Files\dotnet\dotnet.exe"));
+            }
+            PackageManager::Winget => {
+                if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                    candidates.push(la.join(r"Microsoft\WindowsApps\winget.exe"));
+                }
+            }
+            _ => {}
+        }
+    } else {
+        if let Some(ref h) = home {
+            match pm {
+                PackageManager::Cargo => candidates.push(h.join(".cargo/bin/cargo")),
+                PackageManager::Uv => {
+                    candidates.push(h.join(".local/bin/uv"));
+                    candidates.push(h.join(".cargo/bin/uv"));
+                }
+                PackageManager::Pnpm => {
+                    candidates.push(h.join(".local/share/pnpm/pnpm"));
+                    candidates.push(h.join(".local/bin/pnpm"));
+                }
+                PackageManager::Pip => candidates.push(h.join(".local/bin/pip")),
+                _ => {}
+            }
+        }
+        if pm == PackageManager::Brew {
+            candidates.push(PathBuf::from("/opt/homebrew/bin/brew"));
+            candidates.push(PathBuf::from("/usr/local/bin/brew"));
+            candidates.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin/brew"));
+        }
+    }
+    candidates.iter().any(|p| is_launchable_file(p))
 }
 
 /// `<home>/<rel>` spelled for the host shell (`$HOME` is quoted on Windows because the
@@ -2082,16 +2092,29 @@ pub fn resolve_install_command(
         "asar" if has(PackageManager::Npm) => {
             return Some("npm install -g @electron/asar".to_owned());
         }
+        "asar" if has(PackageManager::Pnpm) => {
+            return Some("pnpm add -g @electron/asar".to_owned());
+        }
         "ilspycmd" if has(PackageManager::Dotnet) => {
             return Some("dotnet tool install -g ilspycmd".to_owned());
         }
         "playwright" if has(PackageManager::Npm) => {
             return Some("npm install -g playwright && npx playwright install chromium".to_owned());
         }
+        "playwright" if has(PackageManager::Pnpm) => {
+            return Some(
+                "pnpm add -g playwright && pnpm dlx playwright install chromium".to_owned(),
+            );
+        }
         "driftwatch" if has(PackageManager::Npm) => {
             let clone = clone_once("https://github.com/atrisorb/driftwatch", ".driftwatch", os);
             let dir = home_dir_arg(".driftwatch", os);
             return Some(format!("{clone} && npm --prefix {dir} install"));
+        }
+        "driftwatch" if has(PackageManager::Pnpm) => {
+            let clone = clone_once("https://github.com/atrisorb/driftwatch", ".driftwatch", os);
+            let dir = home_dir_arg(".driftwatch", os);
+            return Some(format!("{clone} && pnpm --dir {dir} install"));
         }
         "craft-launcher" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/craft-launcher --locked".to_owned());
@@ -2107,18 +2130,6 @@ pub fn resolve_install_command(
         }
         "indd-utils" if has(PackageManager::Cargo) => {
             return Some("cargo install --git https://github.com/storytold/indd-utils --locked".to_owned());
-        }
-        "tokencraft" if has(PackageManager::Cargo) => {
-            return Some("cargo install --git https://github.com/storytold/tokencraft --locked tokencraft".to_owned());
-        }
-        "autocraft" if has(PackageManager::Pnpm) || has(PackageManager::Npm) => {
-            let pnpm = if has(PackageManager::Pnpm) { "pnpm" } else { "npx pnpm" };
-            let clone = clone_once("https://github.com/storytold/autocraft", ".autocraft", os);
-            let root = home_dir_arg(".autocraft", os);
-            let web = home_dir_arg(".autocraft/web", os);
-            return Some(format!(
-                "{clone} && {pnpm} --dir {root} install && {pnpm} --dir {web} install && {pnpm} --dir {web} build"
-            ));
         }
         "python" if has(PackageManager::Uv) => {
             return Some("uv python install --default".to_owned());
@@ -2165,7 +2176,6 @@ pub fn resolve_install_command(
                     "tshark" => Some("WiresharkFoundation.Wireshark"),
                     "python" => Some("Python.Python.3.14"),
                     "llvm-objdump" => Some("LLVM.LLVM"),
-                    "rizin" => Some("Rizin.Rizin"),
                     "jadx" => Some("Skylot.jadx"),
                     "wabt" => Some("WebAssembly.wabt"),
                     "ipsw" => Some("blacktop.ipsw"),
@@ -2191,33 +2201,84 @@ pub fn resolve_install_command(
                 }
             }
             if found.is_none() && has(PackageManager::Scoop) {
+                found = match tool_id {
+                    // `main` bucket packages (available on every Scoop installation).
+                    "rg" => Some("scoop install ripgrep".to_owned()),
+                    "jq" => Some("scoop install jq".to_owned()),
+                    "fd" => Some("scoop install fd".to_owned()),
+                    "cargo" => Some("scoop install rustup".to_owned()),
+                    "go" => Some("scoop install go".to_owned()),
+                    "node" => Some("scoop install nodejs-lts".to_owned()),
+                    "radare2" => Some("scoop install radare2".to_owned()),
+                    "apktool" => Some("scoop install apktool".to_owned()),
+                    "adb" => Some("scoop install adb".to_owned()),
+                    "scrcpy" => Some("scoop install scrcpy".to_owned()),
+                    "ffmpeg" => Some("scoop install ffmpeg".to_owned()),
+                    "sqlite3" => Some("scoop install sqlite".to_owned()),
+                    "llvm-objdump" => Some("scoop install llvm".to_owned()),
+                    "python" => Some("scoop install python".to_owned()),
+                    "qemu" => Some("scoop install qemu".to_owned()),
+                    // `extras` bucket packages: self-register the bucket for fresh Scoop hosts.
+                    "jadx" => Some("scoop bucket add extras; scoop install extras/jadx".to_owned()),
+                    "mitmproxy" => {
+                        Some("scoop bucket add extras; scoop install extras/mitmproxy".to_owned())
+                    }
+                    "godot" => {
+                        Some("scoop bucket add extras; scoop install extras/godot".to_owned())
+                    }
+                    "blender" => {
+                        Some("scoop bucket add extras; scoop install extras/blender".to_owned())
+                    }
+                    "wabt" => Some("scoop bucket add extras; scoop install extras/wabt".to_owned()),
+                    "ghidra" => {
+                        Some("scoop bucket add extras; scoop install extras/ghidra".to_owned())
+                    }
+                    "tshark" => {
+                        Some("scoop bucket add extras; scoop install extras/wireshark".to_owned())
+                    }
+                    "renderdoc" => {
+                        Some("scoop bucket add extras; scoop install extras/renderdoc".to_owned())
+                    }
+                    "retroarch" => {
+                        Some("scoop bucket add extras; scoop install extras/retroarch".to_owned())
+                    }
+                    // Official third-party bucket for blacktop/ipsw.
+                    "ipsw" => Some(
+                        "scoop bucket add blacktop https://github.com/blacktop/scoop-bucket.git; scoop install blacktop/ipsw"
+                            .to_owned(),
+                    ),
+                    _ => None,
+                };
+            }
+            if found.is_none() && has(PackageManager::Choco) {
                 let pkg = match tool_id {
                     "rg" => Some("ripgrep"),
                     "jq" => Some("jq"),
                     "fd" => Some("fd"),
-                    "cargo" => Some("rustup"),
-                    "go" => Some("go"),
+                    "cargo" => Some("rustup.install"),
+                    "go" => Some("golang"),
                     "node" => Some("nodejs-lts"),
+                    "python" => Some("python"),
                     "radare2" => Some("radare2"),
-                    "rizin" => Some("rizin"),
+                    "llvm-objdump" => Some("llvm"),
                     "jadx" => Some("jadx"),
                     "apktool" => Some("apktool"),
+                    "ghidra" => Some("ghidra"),
                     "adb" => Some("adb"),
                     "scrcpy" => Some("scrcpy"),
-                    "ipsw" => Some("ipsw"),
                     "mitmproxy" => Some("mitmproxy"),
                     "godot" => Some("godot"),
                     "blender" => Some("blender"),
+                    "renderdoc" => Some("renderdoc"),
                     "ffmpeg" => Some("ffmpeg"),
+                    "qemu" => Some("qemu"),
+                    "retroarch" => Some("retroarch"),
                     "sqlite3" => Some("sqlite"),
-                    "wabt" => Some("wabt"),
-                    "llvm-objdump" => Some("llvm"),
-                    "ghidra" => Some("ghidra"),
-                    "python" => Some("python"),
+                    "tshark" => Some("wireshark"),
                     _ => None,
                 };
                 if let Some(name) = pkg {
-                    found = Some(format!("scoop install {name}"));
+                    found = Some(format!("choco install {name} -y"));
                 }
             }
             found
@@ -2232,7 +2293,6 @@ pub fn resolve_install_command(
                     "go" => Some("go"),
                     "node" => Some("node"),
                     "radare2" => Some("radare2"),
-                    "rizin" => Some("rizin"),
                     "llvm-objdump" => Some("llvm"),
                     "jadx" => Some("jadx"),
                     "apktool" => Some("apktool"),
@@ -2272,7 +2332,6 @@ pub fn resolve_install_command(
                     "go" => Some("golang"),
                     "node" => Some("nodejs npm"),
                     "radare2" => Some("radare2"),
-                    "rizin" => Some("rizin"),
                     "llvm-objdump" => Some("llvm"),
                     "apktool" => Some("apktool"),
                     "adb" => Some("adb"),
@@ -2305,7 +2364,6 @@ pub fn resolve_install_command(
                     "go" => Some("golang"),
                     "node" => Some("nodejs npm"),
                     "radare2" => Some("radare2"),
-                    "rizin" => Some("rizin"),
                     "llvm-objdump" => Some("llvm"),
                     "adb" => Some("android-tools"),
                     "scrcpy" => Some("scrcpy"),
@@ -2337,7 +2395,6 @@ pub fn resolve_install_command(
                     "go" => Some("go"),
                     "node" => Some("nodejs npm"),
                     "radare2" => Some("radare2"),
-                    "rizin" => Some("rizin"),
                     "llvm-objdump" => Some("llvm"),
                     "jadx" => Some("jadx"),
                     "apktool" => Some("android-apktool"),
@@ -2376,9 +2433,21 @@ pub fn resolve_install_command(
         return os_recipe;
     }
 
-    // Cross-platform Rust fallback for Binwalk v3 when no system package manager matched.
-    if tool_id == "binwalk" && has(PackageManager::Cargo) {
-        return Some("cargo install binwalk".to_owned());
+    // Cross-platform language fallbacks when no system package manager matched.
+    match tool_id {
+        "binwalk" if has(PackageManager::Cargo) => {
+            return Some("cargo install binwalk".to_owned());
+        }
+        "rg" if has(PackageManager::Cargo) => {
+            return Some("cargo install ripgrep".to_owned());
+        }
+        "fd" if has(PackageManager::Cargo) => {
+            return Some("cargo install fd-find".to_owned());
+        }
+        "mitmproxy" if has(PackageManager::Pip) => {
+            return Some("pip install mitmproxy".to_owned());
+        }
+        _ => {}
     }
 
     None
@@ -2565,10 +2634,6 @@ mod tests {
     fn resolve_install_commands_cover_winget_dnf_godot4_and_python() {
         let win_winget = [PackageManager::Winget];
         assert_eq!(
-            resolve_install_command("rizin", "windows", &win_winget).as_deref(),
-            Some("winget install --id Rizin.Rizin -e --source winget")
-        );
-        assert_eq!(
             resolve_install_command("jadx", "windows", &win_winget).as_deref(),
             Some("winget install --id Skylot.jadx -e --source winget")
         );
@@ -2584,7 +2649,7 @@ mod tests {
             resolve_install_command("mitmproxy", "windows", &win_winget).as_deref(),
             Some("winget install --id mitmproxy.mitmproxy -e --source winget")
         );
-        // Radare2 has no official winget-pkgs ID; must fall through cleanly to Scoop.
+        // Radare2 has no official winget-pkgs ID; must fall through cleanly to Scoop or Choco.
         assert_eq!(resolve_install_command("radare2", "windows", &win_winget), None);
         assert_eq!(
             resolve_install_command(
@@ -2594,6 +2659,30 @@ mod tests {
             )
             .as_deref(),
             Some("scoop install radare2")
+        );
+        assert_eq!(
+            resolve_install_command(
+                "radare2",
+                "windows",
+                &[PackageManager::Winget, PackageManager::Choco]
+            )
+            .as_deref(),
+            Some("choco install radare2 -y")
+        );
+        // Scoop extras & blacktop buckets self-register so fresh Scoop installs succeed.
+        assert_eq!(
+            resolve_install_command("ghidra", "windows", &[PackageManager::Scoop]).as_deref(),
+            Some("scoop bucket add extras; scoop install extras/ghidra")
+        );
+        assert_eq!(
+            resolve_install_command("ipsw", "windows", &[PackageManager::Scoop]).as_deref(),
+            Some(
+                "scoop bucket add blacktop https://github.com/blacktop/scoop-bucket.git; scoop install blacktop/ipsw"
+            )
+        );
+        assert_eq!(
+            resolve_install_command("apktool", "windows", &[PackageManager::Choco]).as_deref(),
+            Some("choco install apktool -y")
         );
 
         // Dolphin: winget only has the dead 5.0 installer, so prefer Scoop / Chocolatey.
@@ -2620,23 +2709,26 @@ mod tests {
             Some("winget install --id GDRETools.gdsdecomp -e --source winget")
         );
 
-        // Re-running a clone recipe must not fail on an existing checkout.
-        let ac_win = resolve_install_command("autocraft", "windows", &[PackageManager::Npm])
-            .expect("autocraft windows recipe");
-        assert!(ac_win.starts_with(
-            "git -C \"$HOME/.autocraft\" rev-parse --git-dir 2>$null || git clone "
-        ));
-        assert!(ac_win.contains("npx pnpm --dir \"$HOME/.autocraft/web\" build"));
-        let ac_nix = resolve_install_command("autocraft", "linux", &[PackageManager::Pnpm])
-            .expect("autocraft linux recipe");
-        assert!(ac_nix.starts_with("{ [ -d ~/.autocraft/.git ] || git clone "));
-        assert!(ac_nix.ends_with("pnpm --dir ~/.autocraft/web build"));
-
-        // Windows npm driftwatch clone uses $HOME (not unexpanded ~)
+        // Windows npm driftwatch clone uses $HOME (not unexpanded ~), and pnpm works as fallback.
         let dw_win = resolve_install_command("driftwatch", "windows", &[PackageManager::Npm])
             .expect("driftwatch windows recipe");
         assert!(dw_win.contains("$HOME/.driftwatch"));
         assert!(!dw_win.contains("~/.driftwatch"));
+        let dw_pnpm = resolve_install_command("driftwatch", "windows", &[PackageManager::Pnpm])
+            .expect("driftwatch pnpm recipe");
+        assert!(dw_pnpm.contains("pnpm --dir \"$HOME/.driftwatch\" install"));
+        assert_eq!(
+            resolve_install_command("asar", "linux", &[PackageManager::Pnpm]).as_deref(),
+            Some("pnpm add -g @electron/asar")
+        );
+        assert_eq!(
+            resolve_install_command("rg", "linux", &[PackageManager::Cargo]).as_deref(),
+            Some("cargo install ripgrep")
+        );
+        assert_eq!(
+            resolve_install_command("mitmproxy", "linux", &[PackageManager::Pip]).as_deref(),
+            Some("pip install mitmproxy")
+        );
 
         // Linux APT installs godot4 (consistent with min_version 4.0.0)
         assert_eq!(
@@ -2690,7 +2782,7 @@ mod tests {
         assert_eq!(r("ghidra", "linux", &[Brew]), None);
         assert_eq!(r("ghidra", "linux", &[Pacman, Brew]).as_deref(), Some("sudo pacman -S --needed ghidra"));
         // winget / scoop never apply off Windows.
-        assert_eq!(r("rizin", "linux", &[PackageManager::Winget, PackageManager::Scoop]), None);
+        assert_eq!(r("jadx", "linux", &[PackageManager::Winget, PackageManager::Scoop]), None);
         // Cross-platform installers win over the system package manager.
         assert_eq!(r("python", "linux", &[Apt, Uv]).as_deref(), Some("uv python install --default"));
         assert_eq!(r("binwalk", "linux", &[Cargo]).as_deref(), Some("cargo install binwalk"));
@@ -2705,7 +2797,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(bin.join("SubDir")).expect("mkdir");
-        for name in ["Radare2", "rizin", "notes.txt"] {
+        for name in ["Radare2", "ghidra", "notes.txt"] {
             std::fs::write(bin.join(name), b"").expect("write");
         }
         let not_a_dir = tmp.path().join("file-in-path");
@@ -2716,7 +2808,7 @@ mod tests {
         assert!(!idx.windows && idx.resolved.is_empty());
         let mut names: Vec<&str> = idx.names.iter().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["notes.txt", "radare2", "rizin", "subdir"]);
+        assert_eq!(names, ["ghidra", "notes.txt", "radare2", "subdir"]);
         // A missing PATH directory is normal and keeps the snapshot complete.
         assert!(!idx.incomplete);
         // Names no directory has are answered without asking `which`.
@@ -2848,5 +2940,52 @@ mod tests {
 
         let chosen = prefer_new_enough_copy(Some(old.clone()), first_version, Some("6.0.0"), || vec![mid], probe);
         assert_eq!(chosen, (Some(old), Some("3.6.1".to_owned())));
+    }
+
+    #[test]
+    fn every_catalog_tool_has_an_automatic_recipe_on_equipped_hosts() {
+        use PackageManager::*;
+        let win_all = [Winget, Scoop, Choco, Cargo, Npm, Dotnet, Uv];
+        for entry in tool_catalog() {
+            assert!(
+                resolve_install_command(entry.id, "windows", &win_all).is_some(),
+                "catalog tool `{}` has no automatic Windows recipe",
+                entry.id
+            );
+        }
+        // Removed out-of-scope / duplicate tools must no longer appear in the catalog.
+        for removed in ["craft-repo-status", "tokencraft", "autocraft", "rizin"] {
+            assert!(
+                tool_catalog().iter().all(|e| e.id != removed),
+                "tool `{removed}` should have been removed from catalog"
+            );
+        }
+        // On macOS and Linux, every non-vendor-installer catalog tool resolves with standard PMs.
+        let mac_all = [Brew, Cargo, Npm, Dotnet, Uv];
+        let linux_all = [Apt, Dnf, Pacman, Brew, Cargo, Npm, Dotnet, Uv];
+        let mac_vendor_only = ["assetripper", "il2cppdumper", "gdre-tools"];
+        let linux_vendor_only = [
+            "assetripper",
+            "il2cppdumper",
+            "gdre-tools",
+            "android-emulator",
+            "unity",
+        ];
+        for entry in tool_catalog() {
+            if !mac_vendor_only.contains(&entry.id) {
+                assert!(
+                    resolve_install_command(entry.id, "macos", &mac_all).is_some(),
+                    "catalog tool `{}` has no automatic macOS recipe",
+                    entry.id
+                );
+            }
+            if !linux_vendor_only.contains(&entry.id) {
+                assert!(
+                    resolve_install_command(entry.id, "linux", &linux_all).is_some(),
+                    "catalog tool `{}` has no automatic Linux recipe",
+                    entry.id
+                );
+            }
+        }
     }
 }

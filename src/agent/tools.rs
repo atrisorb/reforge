@@ -2,12 +2,12 @@
 
 use crate::agent::defense::is_sensitive_host_path;
 use crate::agent::security::{ActionRisk, classify_shell_command};
-use crate::config::{AppConfig, SecurityProfile};
+use crate::config::SecurityProfile;
 use crate::connectors::{ConnectorRegistry, mcp};
 use crate::error::{ReforgeError, Result};
 use crate::integrations::{
-    AutoCraftBridge, Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
-    InddCliBridge, TokenCraftClient, inspect_indd_native, validate_and_inspect_craft_theme,
+    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
+    InddCliBridge, inspect_indd_native, validate_and_inspect_craft_theme,
     validate_craft_extension_manifest,
 };
 use crate::llm::ToolDefinition;
@@ -117,9 +117,16 @@ pub fn classify_tool_call(
     match tool_name {
         "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har"
         | "list_dir" | "git_status" | "git_diff" | "git_log" | "git_blame" | "git_show"
-        | "diff_compare" | "craft_suite_inspect" | "autocraft_inspect" => {
+        | "diff_compare" => {
             (ActionRisk::ReadOnly, tool_name.to_owned())
         }
+        "craft_suite_inspect" => match args["action"].as_str() {
+            Some("cli") => (ActionRisk::SandboxWrite, "craft_suite_inspect:cli".to_owned()),
+            Some("mcp_call") => {
+                (ActionRisk::SandboxWrite, "craft_suite_inspect:mcp_call".to_owned())
+            }
+            _ => (ActionRisk::ReadOnly, "craft_suite_inspect".to_owned()),
+        },
         "re_indd_inspect" => {
             if args["convert_idml"].as_bool().unwrap_or(false) {
                 (ActionRisk::SandboxWrite, "re_indd_inspect:convert".to_owned())
@@ -152,8 +159,7 @@ pub fn classify_tool_call(
         "re_sandbox_copy" | "re_unpack_sourcemap" => {
             (ActionRisk::SandboxWrite, tool_name.to_owned())
         }
-        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit"
-        | "tokencraft_inspect" => {
+        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit" => {
             (ActionRisk::Network, tool_name.to_owned())
         }
         "write_file" => {
@@ -217,11 +223,9 @@ pub async fn execute_tool(
         "web_playwright_capture" => tool_web_playwright_capture(args, ctx).await?,
         "context7_lookup" => tool_context7_lookup(args, ctx).await?,
         "drift_target_audit" => tool_drift_target_audit(args, ctx).await?,
-        "craft_suite_inspect" => tool_craft_suite_inspect(args, ctx)?,
+        "craft_suite_inspect" => tool_craft_suite_inspect(args, ctx).await?,
         "re_indd_inspect" => tool_re_indd_inspect(args, ctx).await?,
         "craft_anything_inspect" => tool_craft_anything_inspect(args, ctx).await?,
-        "tokencraft_inspect" => tool_tokencraft_inspect(args).await?,
-        "autocraft_inspect" => tool_autocraft_inspect(args).await?,
         "read_slice" => tool_read_slice(args, ctx)?,
         "search_files" => tool_search_files(args, ctx)?,
         "list_dir" => tool_list_dir(args, ctx)?,
@@ -592,12 +596,17 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "craft_suite_inspect".to_owned(),
-            description: "Inspect the ArtCraft / Craft App Suite collection: discover `craft-launcher` and all 16 pure-Rust Craft Apps, route a file to its Craft app, or validate a Craft `theme.json`/`material.json`/`craft-extension.toml` under `craft-ext-core` hostile-input bounds.".to_owned(),
+            description: "Full-power ArtCraft / Craft App Suite controller across all 16 pure-Rust apps: discover GUI + `<slug>-cli` binaries (`status`), list apps tailored to a pipeline (`pipeline`), route any file (`route`), validate `theme.json`/`material.json`/`craft-extension.toml` (`theme`/`extension`), run headless `<slug>-cli` commands (`cli`), or query/call live sandboxed `<slug>-cli mcp` tools (`mcp_list`/`mcp_call` confined via `--automation-read-root` & `--automation-write-root`).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "'status' (default), 'route', 'theme', or 'extension'" },
-                    "path": { "type": "string", "description": "Target file path (required for 'route', 'theme', or 'extension')" }
+                    "action": { "type": "string", "description": "'status' (default), 'pipeline', 'route', 'theme', 'extension', 'cli', 'mcp_list', or 'mcp_call'" },
+                    "path": { "type": "string", "description": "Target file path (for 'route', 'theme', or 'extension')" },
+                    "pipeline": { "type": "string", "description": "Reforge pipeline slug (for 'pipeline', e.g. 'unity-game', 'web-application', 'data-network-forensics', 'craft-creative-format')" },
+                    "app": { "type": "string", "description": "Canonical Craft app slug (for 'cli', 'mcp_list', or 'mcp_call', e.g. 'photocraft', 'vectorcraft', 'cadcraft', 'pdfcraft', 'texturecraft', 'soundcraft', 'gridcraft', 'figcraft')" },
+                    "cli_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to `<app>-cli` (for action='cli', default ['--help'])" },
+                    "mcp_tool": { "type": "string", "description": "Live MCP tool name returned by 'mcp_list' (required for action='mcp_call')" },
+                    "mcp_args": { "type": "object", "description": "JSON arguments object for action='mcp_call' (default {})" }
                 },
                 "required": []
             }),
@@ -628,41 +637,18 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "required": []
             }),
         },
-        ToolDefinition {
-            name: "tokencraft_inspect".to_owned(),
-            description: "Standalone `storytold/tokencraft` AI Gateway client: probe `GET /ready`, list `GET /v1/catalog/models` (LLM/image/video/audio/3D), request `POST /v1/quotes`, or inspect `GET /v1/requests/{id}`.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "description": "'ready' (default), 'catalog', 'quote', or 'request'" },
-                    "base_url": { "type": "string", "description": "Optional TokenCraft root URL override (default http://127.0.0.1:4000)" },
-                    "model": { "type": "string", "description": "Model ID (for action='quote')" },
-                    "modality": { "type": "string", "description": "Modality: 'llm', 'image', 'video', 'audio', '3d' (default 'llm')" },
-                    "input_units": { "type": "integer", "description": "Estimated units/tokens for quote (default 1000)" },
-                    "request_id": { "type": "string", "description": "Async request ID (for action='request')" }
-                },
-                "required": []
-            }),
-        },
-        ToolDefinition {
-            name: "autocraft_inspect".to_owned(),
-            description: "Standalone `storytold/autocraft` & `storytold/craft-repo-status-app` inspector (independent of ArtCraft): check binaries, inspect local SQLite `mirror.db` strictly read-only, and check status.".to_owned(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "description": "'status' (default) or 'mirror'" },
-                    "mirror_path": { "type": "string", "description": "Optional explicit path to AutoCraft `mirror.db` (read-only)" }
-                },
-                "required": []
-            }),
-        },
     ]
 }
 
-fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
+async fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
     let action = args["action"].as_str().unwrap_or("status");
     let bridge = CraftSuiteBridge::discover();
     match action {
+        "pipeline" => {
+            let slug = required_str(args, "pipeline", "craft_suite_inspect")?;
+            let apps = bridge.apps_for_pipeline(slug);
+            Ok(serde_json::to_string_pretty(&apps)?)
+        }
         "route" => {
             let raw = required_str(args, "path", "craft_suite_inspect")?;
             let path = resolve_path(raw, &ctx.cwd);
@@ -687,6 +673,49 @@ fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
             let content = std::fs::read_to_string(&path)?;
             let ext = validate_craft_extension_manifest(&content)?;
             Ok(serde_json::to_string_pretty(&ext)?)
+        }
+        "cli" => {
+            let app = required_str(args, "app", "craft_suite_inspect")?;
+            let cli_args: Vec<String> = args["cli_args"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec!["--help".to_owned()]);
+            let slug = CraftSuiteBridge::find_spec(app)
+                .map_or(app, |s| s.slug);
+            let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
+            bridge
+                .run_app_cli(app, &cli_args, &ctx.cwd, &write_root)
+                .await
+        }
+        "mcp_list" => {
+            let app = required_str(args, "app", "craft_suite_inspect")?;
+            let slug = CraftSuiteBridge::find_spec(app)
+                .map_or(app, |s| s.slug);
+            let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
+            let tools = bridge
+                .list_app_mcp_tools(app, &ctx.cwd, &write_root)
+                .await?;
+            Ok(serde_json::to_string_pretty(&tools)?)
+        }
+        "mcp_call" => {
+            let app = required_str(args, "app", "craft_suite_inspect")?;
+            let mcp_tool = required_str(args, "mcp_tool", "craft_suite_inspect")?;
+            let mcp_args = args
+                .get("mcp_args")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| json!({}));
+            let slug = CraftSuiteBridge::find_spec(app)
+                .map_or(app, |s| s.slug);
+            let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
+            bridge
+                .call_app_mcp_tool(app, mcp_tool, mcp_args, &ctx.cwd, &write_root)
+                .await
         }
         _ => Ok(bridge.to_markdown()),
     }
@@ -745,55 +774,6 @@ async fn tool_craft_anything_inspect(args: &Value, ctx: &ToolContext) -> Result<
             let work_dir = ctx.sandbox.root().join("craft-anything-compare");
             let rep = bridge.compare_web_pixels(&before, &after, &work_dir).await?;
             Ok(serde_json::to_string_pretty(&rep)?)
-        }
-        _ => Ok(bridge.to_markdown()),
-    }
-}
-
-async fn tool_tokencraft_inspect(args: &Value) -> Result<String> {
-    let action = args["action"].as_str().unwrap_or("ready");
-    let mut cfg = AppConfig::default();
-    if let Some(url) = args["base_url"].as_str()
-        && let Some(p) = cfg.providers.get_mut("tokencraft")
-    {
-        p.base_url = url.to_owned();
-    }
-    let client = TokenCraftClient::from_config(&cfg);
-    match action {
-        "catalog" => {
-            let entries = client.fetch_catalog().await?;
-            Ok(serde_json::to_string_pretty(&entries)?)
-        }
-        "quote" => {
-            let model = required_str(args, "model", "tokencraft_inspect")?;
-            let modality = args["modality"].as_str().unwrap_or("llm");
-            let units = args["input_units"].as_u64().unwrap_or(1000);
-            let quote = client.request_quote(model, modality, units).await?;
-            Ok(serde_json::to_string_pretty(&quote)?)
-        }
-        "request" => {
-            let req_id = required_str(args, "request_id", "tokencraft_inspect")?;
-            let val = client.inspect_request(req_id).await?;
-            Ok(serde_json::to_string_pretty(&val)?)
-        }
-        _ => {
-            let health = client.check_ready().await;
-            Ok(serde_json::to_string_pretty(&health)?)
-        }
-    }
-}
-
-async fn tool_autocraft_inspect(args: &Value) -> Result<String> {
-    let action = args["action"].as_str().unwrap_or("status");
-    let bridge = AutoCraftBridge::discover();
-    match action {
-        "mirror" => {
-            let summary = if let Some(p) = args["mirror_path"].as_str() {
-                AutoCraftBridge::inspect_mirror_summary_at(Path::new(p)).await?
-            } else {
-                bridge.inspect_mirror_summary().await?
-            };
-            Ok(serde_json::to_string_pretty(&summary)?)
         }
         _ => Ok(bridge.to_markdown()),
     }

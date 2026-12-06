@@ -111,7 +111,7 @@ pub fn generate_pipeline_handbook(
             - Call `context7_lookup` (single focused concept per call, cached locally) for exact version-matched API docs of every key framework/SDK.\n\
          4. **Stage 4 (`Spec Synthesis` -> `03-spec.md`)**: Write an evidence-backed specification with explicit sections: **Observed Facts `[SEEN]`**, **Inferred Architecture `[INFERRED]`**, **Unknowns `[UNKNOWN]`**, **Interfaces/Data Models**, and **Clean-Room Blueprint**.\n\
          5. **Stage 5 (`Clean-Room Build` -> `<run_dir>/build/` + `04-build.md`)**: Implement cleanly from the behavioral specification in the target stack, using verified Context7 idioms and pinned compatible dependency versions, accompanied by automated tests.\n\
-         6. **Stage 6 (`Verify & Parity Gate` -> `05-verify.md` + `06-verify-gate.json`)**: Execute mechanical build/test checks and behavioral/visual parity checks (including standalone `craft-anything-cli --clean-room web-pixels-compare` when screenshots exist). Emit `06-autocraft-handoff.json` only when opt-in `--autocraft` is requested.\n\n",
+         6. **Stage 6 (`Verify & Parity Gate` -> `05-verify.md` + `06-verify-gate.json`)**: Execute mechanical build/test checks and behavioral/visual parity checks (including standalone `craft-anything-cli --clean-room web-pixels-compare` when screenshots exist).\n\n",
     );
 
     // -------------------------------------------------------------------------
@@ -180,6 +180,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 - Verify emulator/device via `adb devices`. Capture structured app logs with `adb logcat --pid=$(adb shell pidof <pkg>)`.
 - Capture API contract cleanly via `mitmdump` -> export `.har` -> distill with `re_parse_har`.
 - Use `scrcpy` or `adb exec-out screencap -p` for visual UI parity screenshots against the clean-room build.
+- **Craft App Suite Synergy**: Use `craft_suite_inspect` (`action='pipeline'`, `pipeline='android-mobile'`, or `route`/`mcp_list`/`mcp_call`/`cli`) to inspect or rebuild UI/icon/vector/raster assets via `PhotoCraft`, `VectorCraft`, and `FigCraft` inside the sandbox.
 
 ### Known Traps
 - Split APKs (`.xapk` / `.aab`): native `.so` libs live in `split_config.<abi>.apk` rather than `base.apk`.
@@ -197,6 +198,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 ### Phase B — Deep Analysis & Clean-Room Parity
 - Dump disassembly once to `<sandbox>/dis.txt` (`llvm-objdump -d --no-show-raw-insn -C` or `r2 -qc`) and trace string literal cross-references and call graphs.
 - Capture network contracts with `mitmdump` -> `re_parse_har` and cross-check Apple SDK APIs via `context7_lookup`.
+- **Craft App Suite Synergy**: Use `craft_suite_inspect` (`action='pipeline'`, `pipeline='ios-mobile'`, or `mcp_list`/`mcp_call`/`cli`) to inspect or rebuild `.svg`/`.png`/`.psd`/`.fig` UI assets via `FigCraft`, `VectorCraft`, and `PhotoCraft`.
 
 ### Known Traps
 - App Store FairPlay-encrypted segments (`LC_ENCRYPTION_INFO_64` `cryptid == 1`): static disassembly of encrypted `__TEXT` is meaningless; note `[SEEN] cryptid=1` and stick strictly to unencrypted metadata, plists, assets, and legal clean-room documentation.",
@@ -213,6 +215,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 - Inspect exported 3D models (`.glb`/`.fbx`/`.obj`) headlessly via `blender --background --python-expr ...` and audio/video clips via `ffprobe`/`ffmpeg`.
 - If `RenderDoc` is enabled for clean-room rendering parity, inspect draw calls, render passes, and uniform layouts.
 - Use `context7_lookup` for the exact Unity version APIs when designing the clean-room architecture (or porting to Godot/Bevy/Rust!).
+- **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='unity-game'` -> `mcp_list`/`mcp_call`/`cli`) to inspect/author extracted GPU textures (`TextureCraft`: `.ktx2`/`.dds`/`.tga`/`.exr`), PBR materials (`MaterialCraft`: `.mtlx`/`material.json`), audio (`SoundCraft`: `.wav`/`.ogg`/`.flac`/`.mid`), cutscenes/VFX (`FilmCraft`/`EffectCraft`), 2D rigs (`AniCraft`), and UI atlases (`PhotoCraft`).
 
 ### Known Traps
 - Do NOT try to run `ilspycmd` on `GameAssembly.dll` — IL2CPP compiles C# to native AOT C++; `ilspycmd` only works on Mono `Managed/*.dll` or Il2CppDumper's `DummyDll/`.",
@@ -228,6 +231,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 - Search `.gd` (GDScript) and `.tscn` (scene tree) files using `search_files` starting from `[autoload]` singletons and `main_scene`.
 - Inspect `.glb`/`.blend` 3D assets headlessly with `blender --background` and audio/video with `ffprobe`.
 - Validate clean-room Godot builds headlessly with `godot --headless --path <build_dir> --quit` (and visual parity if GUI Godot is installed).
+- **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='godot-game'` -> `mcp_list`/`mcp_call`/`cli`) for GPU textures (`TextureCraft`), PBR materials (`MaterialCraft`), audio (`SoundCraft`), cutscenes (`FilmCraft`), 2D sprite/rig animations (`AniCraft`), and UI sprites/vectors (`PhotoCraft`, `VectorCraft`).
 
 ### Known Traps
 - Godot 3 vs Godot 4 GDScript syntax (`export` -> `@export`, `yield` -> `await`, `KinematicBody2D` -> `CharacterBody2D`): always verify exact Godot version via `context7_lookup` before Stage 5 Build!",
@@ -241,6 +245,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 ### Phase B — Deep Analysis, 3D & Rendering Verification
 - Use `llvm-objdump` / `radare2` / `ghidra` on targeted subsystems identified via string cross-references.
 - Use `blender --background` for 3D geometry inspection, `ffmpeg`/`ffprobe` for media streams, and `renderdoc` for GPU pass & shader parameter verification during clean-room recreation.
+- **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='unreal-game'` -> `mcp_list`/`mcp_call`/`cli`) for extracted GPU textures (`TextureCraft`), PBR materials (`MaterialCraft`), audio (`SoundCraft`), video/VFX (`FilmCraft`/`EffectCraft`), and raster UI assets (`PhotoCraft`).
 
 ### Known Traps
 - Shipping Unreal binaries are large (50–300 MB): NEVER dump full disassembly! Filter strings and target specific symbol/string XREFs.",
@@ -255,7 +260,8 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 
 ### Phase B — Emulator-Backed Clean-Room Parity Verification
 - When an emulator (`retroarch`, `dolphin`, `qemu`) is available and user-approved, use it strictly for clean-room behavioral parity checks (comparing deterministic input -> output states, frame timing, and rendering metrics against the clean-room build).
-- Validate any rebuilt 3D/media assets with `blender --background` and `ffprobe`.",
+- Validate any rebuilt 3D/media assets with `blender --background` and `ffprobe`.
+- **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='game-emulator-3d'` -> `mcp_list`/`mcp_call`/`cli`) across `TextureCraft`, `MaterialCraft`, `SoundCraft`, `FilmCraft`, `EffectCraft`, `AniCraft`, `PhotoCraft`, and `CADCraft` for sandbox-confined inspection & clean-room asset authoring.",
 
         PipelineKind::ElectronDesktop => "\
 ### Phase A — Deterministic ASAR & Native Boundary Mapping
@@ -268,6 +274,7 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
    - `contextBridge.exposeIn(Main|Isolated)World`
    - `webPreferences`, `preload:`, `nodeIntegration`, `contextIsolation`, `sandbox`, `.node`
 5. Inspect Electron Fuses (`npx -y @electron/fuses read --app ...`) if inspecting an app bundle.
+6. **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='electron-desktop'` -> `mcp_list`/`mcp_call`/`cli`) to inspect or regenerate extracted UI/icon/vector/raster assets via `FigCraft`, `VectorCraft`, and `PhotoCraft`.
 
 ### Known Traps
 - Bundlers hide compiled code inside `.webpack/` or `.vite/` — NEVER skip hidden directories!
@@ -281,7 +288,8 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 
 ### Phase B — Context7 + Driftwatch + Visual Parity
 - Query `context7_lookup` for the detected frontend/backend stack before Stage 5 clean-room build.
-- Compare clean-room build DOM landmarks, API contracts, and desktop/mobile screenshots in Stage 6 Verify.",
+- Compare clean-room build DOM landmarks, API contracts, and desktop/mobile screenshots in Stage 6 Verify.
+- **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='web-application'` -> `mcp_list`/`mcp_call`/`cli`) to inspect or author UI specs (`FigCraft`), SVG icons/illustrations (`VectorCraft`), raster screenshots/assets (`PhotoCraft`), and embedded PDFs (`PdfCraft`).",
 
         PipelineKind::NativeBinary => "\
 ### Phase A — Cheapest Structural Inventory First
@@ -323,14 +331,15 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 2. **PCAP / PCAPNG**: start with `tshark -r <copy> -q -z conv,tcp` and unique DNS/SNI/HTTP URIs:
    `tshark -r <copy> -T fields -e dns.qry.name -e tls.handshake.extensions_server_name -e http.request.full_uri`
 3. **HAR**: distill immediately with built-in `re_parse_har`.
-4. **Apple Plist**: inspect via `ipsw plist` or `plutil -p`.",
+4. **Apple Plist**: inspect via `ipsw plist` or `plutil -p`.
+5. **Craft App Suite Synergy**: Call `craft_suite_inspect` (`action='pipeline'`, `pipeline='data-network-forensics'` -> `mcp_list`/`mcp_call`/`cli`) for tabular exports (`GridCraft`: `.parquet`/`.csv`/`.xlsx`/`.ods`) and forensic documents (`PdfCraft`, `WordCraft`, `DeckCraft`).",
 
         PipelineKind::CreativeDocumentFormat => "\
 ### Phase A — Craft App Suite & Standalone Document RE Format Routing
 1. Inspect header magic via `re_triage` and `re_hexdump`, and discover installed Craft Suite apps via `craft_suite_inspect`:
    - **CAD (`DWG` `AC10xx` / `DXF`)**: leverage the external pure-Rust `hakanaktt/acadrust` crate (used by `CADCraft`, `storytold/cadcraft`) to parse entities, layers, blocks, and tables deterministically.
    - **Adobe InDesign (`INDD` / `INDT` / `IDML`)**: run built-in `re_indd_inspect` (pure-Rust header & embedded XMP parser) or standalone `indd` CLI (`storytold/indd-utils`: `indd info`, `indd audit --tsv`, sandbox `indd convert <in.indd> <out.idml>`), then inspect XML spreads/stories or review in `DesignCraft`.
-   - **Raster / PDF / Vector / UI / RAW (`PSD`/`PSB`, `PDF`, `SVG`, `FIG`, `DNG`)**: parse headers/blocks via `re_hexdump` + `re_strings` and route across the 16 canonical Craft App Suite tools (`PhotoCraft`, `PdfCraft`, `VectorCraft`, `FigCraft`, `LightCraft`, `WordCraft`, `DeckCraft`, `GridCraft`, etc.).
+   - **Raster / PDF / Vector / UI / RAW / Office / Media (`PSD`/`PSB`, `PDF`, `SVG`, `FIG`, `DNG`, `DOCX`/`PPTX`/`XLSX`, `KTX2`/`MTLX`/`WAV`/`MP4`/`ANICRAFT`)**: parse headers/blocks via `re_hexdump` + `re_strings`, route via `craft_suite_inspect` (`action='route'`), and invoke companion `<slug>-cli` / sandboxed MCP servers (`action='mcp_list'`, `action='mcp_call'`, `action='cli'` with `--automation-read-root` & `--automation-write-root`) across all 16 Craft App Suite tools.
    - **Deep Inspection (`craft-anything` MCP)**: if standalone `craft-anything-cli` is installed, invoke read-only `conn__craft_anything__*` probes (never nest `craft-anything-cli rebuild`).
 2. Build clean-room pure-Rust parsers/converters in Stage 5 enforcing `craft-ext-core` hostile-input bounds (capped allocations, zero `unwrap()`, zero `unsafe`, no path traversal, host-assigned trust).",
     }
@@ -361,7 +370,6 @@ mod tests {
                 use_playwright: false,
                 enable_network_enrichment: false,
                 offline_deterministic_only: true,
-                emit_autocraft_handoff: false,
             };
             let run = store.create_run(&opts);
             let md = generate_pipeline_handbook(&run, bp, &env, None, &skipped);

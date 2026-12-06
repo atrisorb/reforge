@@ -136,41 +136,6 @@ impl LlmClient {
                     .await
                     .map_err(|e| llm_err(provider, e.to_string()))?;
                 let status = resp.status();
-                // Standalone TokenCraft gateway exposes models under `/v1/catalog/models`
-                if !status.is_success() && provider.id == "tokencraft" {
-                    let tc_url = format!("{base}/catalog/models");
-                    let tc_resp = self
-                        .http
-                        .get(&tc_url)
-                        .headers(headers)
-                        .timeout(timeout)
-                        .send()
-                        .await
-                        .map_err(|e| llm_err(provider, e.to_string()))?;
-                    let tc_status = tc_resp.status();
-                    let tc_body: Value = tc_resp
-                        .json()
-                        .await
-                        .map_err(|e| llm_err(provider, format!("status {tc_status}: {e}")))?;
-                    if !tc_status.is_success() {
-                        return Err(llm_err(provider, format!("HTTP {tc_status}: {tc_body}")));
-                    }
-                    let models = tc_body["models"]
-                        .as_array()
-                        .or_else(|| tc_body["data"].as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    m["id"]
-                                        .as_str()
-                                        .or_else(|| m["model"].as_str())
-                                        .map(ToOwned::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    return Ok(models);
-                }
                 let body: Value = resp
                     .json()
                     .await

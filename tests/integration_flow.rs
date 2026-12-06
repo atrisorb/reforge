@@ -250,7 +250,6 @@ fn pipeline_handbook_is_deterministically_generated_and_always_loaded_into_promp
         use_playwright: false,
         enable_network_enrichment: false,
         offline_deterministic_only: true,
-        emit_autocraft_handoff: false,
     };
     let mut run = store.create_run(&opts);
     let skipped = BTreeSet::from(["unity".to_owned()]);
@@ -571,9 +570,8 @@ fn dec_2026_frontier_providers_protocols_and_thought_signature_roundtrip() -> re
 async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> reforge::error::Result<()> {
     use reforge::connectors::mcp::list_mcp_tools;
     use reforge::integrations::{
-        AutoCraftBridge, AutoCraftHandoffInput, CRAFT_SUITE_APPS, CraftAnythingBridge,
-        CraftSuiteBridge, INDD_MAGIC, inspect_indd_native, validate_and_inspect_craft_theme,
-        validate_craft_extension_manifest,
+        CRAFT_SUITE_APPS, CraftAnythingBridge, CraftSuiteBridge, INDD_MAGIC, inspect_indd_native,
+        validate_and_inspect_craft_theme, validate_craft_extension_manifest,
     };
     use reforge::pipeline::PipelineKind;
 
@@ -589,13 +587,11 @@ async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> re
     // 1. Clean taxonomy separation across built-in connectors (Collection vs Standalone).
     let suite = reg.get("craft-app-suite").expect("craft-app-suite connector");
     let ca = reg.get("craft-anything").expect("craft-anything standalone connector");
-    let tc = reg.get("tokencraft-gateway").expect("tokencraft standalone connector");
-    let ac = reg.get("autocraft-github").expect("autocraft standalone connector");
     assert_eq!(suite.category, "Craft App Suite");
     assert_eq!(ca.category, "RE Deep Engine");
-    assert_eq!(tc.category, "AI Gateway");
-    assert_eq!(ac.category, "GitHub Automation");
     assert!(ca.mcp_bridge.is_some(), "craft-anything must expose MCP stdio bridge");
+    assert!(reg.get("tokencraft-gateway").is_none(), "removed out-of-scope connector");
+    assert!(reg.get("autocraft-github").is_none(), "removed out-of-scope connector");
 
     // Legacy alias `artcraft-ecosystem` resolves transparently to `craft-app-suite`.
     assert_eq!(
@@ -615,9 +611,44 @@ async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> re
         Some(PipelineKind::CreativeDocumentFormat)
     );
 
-    // 2. Complete 16-app Craft App Suite catalog & file-extension routing.
+    // 2. Complete 16-app Craft App Suite catalog, companion CLI/MCP specs & pipeline routing.
     assert_eq!(CRAFT_SUITE_APPS.len(), 16);
+    for spec in CRAFT_SUITE_APPS {
+        assert!(
+            !spec.cli_binaries.is_empty() && spec.cli_binaries[0].ends_with("-cli"),
+            "app `{}` must declare companion `<slug>-cli` binary",
+            spec.slug
+        );
+        assert!(
+            !spec.pipelines.is_empty(),
+            "app `{}` must map to at least one Reforge pipeline",
+            spec.slug
+        );
+    }
     let suite_bridge = CraftSuiteBridge::discover();
+    let unity_apps: Vec<&str> = suite_bridge
+        .apps_for_pipeline("unity-game")
+        .into_iter()
+        .map(|a| a.slug.as_str())
+        .collect();
+    assert!(unity_apps.contains(&"texturecraft"));
+    assert!(unity_apps.contains(&"materialcraft"));
+    assert!(unity_apps.contains(&"soundcraft"));
+    let data_apps: Vec<&str> = suite_bridge
+        .apps_for_pipeline("data-network-forensics")
+        .into_iter()
+        .map(|a| a.slug.as_str())
+        .collect();
+    assert!(data_apps.contains(&"gridcraft"));
+    assert!(data_apps.contains(&"pdfcraft"));
+    let vc_mcp = suite_bridge.app_mcp_bridge_config(
+        "vectorcraft",
+        dir.path(),
+        &dir.path().join("out"),
+    )?;
+    assert!(vc_mcp.args.contains(&"mcp".to_owned()));
+    assert!(vc_mcp.args.contains(&"--automation-read-root".to_owned()));
+    assert!(vc_mcp.args.contains(&"--automation-write-root".to_owned()));
     assert_eq!(
         suite_bridge
             .route_file(&dir.path().join("photo.psd"))
@@ -738,30 +769,6 @@ async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> re
     let mut missing_bridge = mcp_cfg;
     missing_bridge.command = Some("__nonexistent_craft_anything_bin_for_test__".to_owned());
     assert!(list_mcp_tools("craft-anything", &missing_bridge).await.is_err());
-
-    // 6. Standalone `storytold/autocraft` read-only SQLite header check & authentic state packet.
-    let fake_db = dir.path().join("mirror.db");
-    let mut sqlite_bytes = b"SQLite format 3\0".to_vec();
-    sqlite_bytes.extend_from_slice(&[0u8; 84]);
-    std::fs::write(&fake_db, &sqlite_bytes)?;
-    let mirror = AutoCraftBridge::inspect_mirror_summary_at(&fake_db).await?;
-    assert!(mirror.valid_sqlite_header);
-    assert_eq!(mirror.size_bytes, 100);
-
-    let failed_packet = AutoCraftBridge::build_handoff_packet(&AutoCraftHandoffInput {
-        pipeline_id: "run-42",
-        target: "demo.bin",
-        mode: "clean-room",
-        goal: "Rebuild parser",
-        target_stack: "rust",
-        mechanical_checks: &[("cargo test".to_owned(), false)],
-        artifacts: serde_json::json!({}),
-    });
-    assert_eq!(failed_packet["schema"], "reforge.autocraft.packet.v2");
-    assert_eq!(failed_packet["item_state"], "needs_answer");
-    assert!(failed_packet["maintainer_prompt"]["question"].is_string());
-    assert!(failed_packet["maintainer_prompt"]["model_recommendation"].is_string());
-    assert!(!failed_packet.to_string().contains("ArtCraft"));
     Ok(())
 }
 

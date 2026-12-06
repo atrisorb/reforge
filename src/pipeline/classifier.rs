@@ -81,7 +81,7 @@ impl PipelineKind {
                 summary: "Static DEX/manifest decompilation, Flutter/Hermes/IL2CPP sub-routing, optional emulator/adb/mitmproxy/Frida dynamic inspection & clean-room rebuild.",
                 required_tools: &["jadx", "apktool"],
                 optional_tools: &["adb", "android-emulator", "scrcpy", "mitmproxy", "frida", "hermes-dec", "rg"],
-                recommended_connectors: &["leanrea-core", "mobile-apk-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "mobile-apk-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "kotlin",
             },
             Self::IosMobile => PipelineBlueprint {
@@ -91,7 +91,7 @@ impl PipelineKind {
                 summary: "Mach-O/Fat triage, Info.plist & entitlements, ObjC/Swift metadata via ipsw, optional mitmproxy/Frida/radare2 analysis & clean-room spec.",
                 required_tools: &["ipsw"],
                 optional_tools: &["radare2", "llvm-objdump", "mitmproxy", "frida", "ghidra", "rg"],
-                recommended_connectors: &["leanrea-core", "native-binary-re", "ios-mobile-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "native-binary-re", "ios-mobile-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "swift",
             },
             Self::UnityGame => PipelineBlueprint {
@@ -101,7 +101,7 @@ impl PipelineKind {
                 summary: "Unity Mono (`ilspycmd`) or IL2CPP (`Il2CppDumper`) script recovery, `AssetRipper` asset/scene extraction, optional Unity Editor, Blender 3D & RenderDoc GPU verification.",
                 required_tools: &["ilspycmd"],
                 optional_tools: &["assetripper", "il2cppdumper", "unity", "blender", "renderdoc", "ffmpeg", "radare2", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "csharp",
             },
             Self::GodotGame => PipelineBlueprint {
@@ -111,7 +111,7 @@ impl PipelineKind {
                 summary: "Deterministic `.pck` / `.tscn` / GDScript recovery via `gdre_tools`, optional Godot Engine headless/visual validation, Blender 3D & FFmpeg media inspection.",
                 required_tools: &["gdre-tools"],
                 optional_tools: &["godot", "blender", "renderdoc", "ffmpeg", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "gdscript",
             },
             Self::UnrealGame => PipelineBlueprint {
@@ -121,7 +121,7 @@ impl PipelineKind {
                 summary: "Unreal binary & `.pak`/IoStore structural inventory, native symbol/string mapping, Blender 3D asset validation, RenderDoc GPU pipeline & clean-room spec.",
                 required_tools: &["radare2"],
                 optional_tools: &["llvm-objdump", "ghidra", "blender", "renderdoc", "ffmpeg", "python", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "native-binary-re", "context7-docs"],
+                recommended_connectors: &["leanrea-core", "game-engines-re", "native-binary-re", "craft-app-suite", "context7-docs"],
                 default_stack: "rust",
             },
             Self::GenericGameAnd3D => PipelineBlueprint {
@@ -131,7 +131,7 @@ impl PipelineKind {
                 summary: "Game archive/ROM/3D scene inspection with Blender headless CLI, FFmpeg media analysis, RenderDoc & emulators (RetroArch/Dolphin/QEMU) for behavioral parity.",
                 required_tools: &["ffmpeg"],
                 optional_tools: &["blender", "retroarch", "dolphin", "qemu", "renderdoc", "radare2", "python", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "context7-docs"],
+                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs"],
                 default_stack: "rust",
             },
             Self::ElectronDesktop => PipelineBlueprint {
@@ -141,7 +141,7 @@ impl PipelineKind {
                 summary: "ASAR extraction, package.json & native `.node` mapping, IPC/contextBridge surface audit, Driftwatch npm audit, Context7 Electron docs & clean-room rebuild.",
                 required_tools: &["node"],
                 optional_tools: &["asar", "rg", "jq", "playwright", "driftwatch"],
-                recommended_connectors: &["leanrea-core", "electron-web-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "electron-web-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "typescript",
             },
             Self::WebApplication => PipelineBlueprint {
@@ -151,7 +151,7 @@ impl PipelineKind {
                 summary: "Zero-browser HTTP recon, native headless Playwright DOM/XHR/GraphQL/WebSocket capture & multi-viewport screenshots, SourceMap/HAR distillation & clean-room build.",
                 required_tools: &["node"],
                 optional_tools: &["playwright", "jq", "mitmproxy", "rg", "driftwatch"],
-                recommended_connectors: &["leanrea-core", "web-playwright-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &["leanrea-core", "web-playwright-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
                 default_stack: "typescript",
             },
             Self::NativeBinary => PipelineBlueprint {
@@ -160,7 +160,7 @@ impl PipelineKind {
                 display_name: "Native Executable / Library (PE / ELF / Mach-O / Rust / Go)",
                 summary: "Pure-Rust triage + entropy + imports/exports, Go/Rust metadata extraction, targeted disassembly (`llvm-objdump`/`radare2`), Driftwatch crate audit & clean-room rebuild.",
                 required_tools: &[],
-                optional_tools: &["llvm-objdump", "radare2", "rizin", "ghidra", "cargo", "cargo-audit", "go", "qemu", "rg"],
+                optional_tools: &["llvm-objdump", "radare2", "ghidra", "cargo", "cargo-audit", "go", "qemu", "rg"],
                 recommended_connectors: &["leanrea-core", "native-binary-re", "context7-docs", "driftwatch-re"],
                 default_stack: "rust",
             },
@@ -201,7 +201,7 @@ impl PipelineKind {
                 summary: "Read-only SQLite schema/table inspection, PCAP/PCAPNG flow dissection via `tshark`, HAR API distillation & protocol specification.",
                 required_tools: &["sqlite3"],
                 optional_tools: &["tshark", "mitmproxy", "jq", "python"],
-                recommended_connectors: &["leanrea-core", "data-net-re"],
+                recommended_connectors: &["leanrea-core", "data-net-re", "craft-app-suite"],
                 default_stack: "python",
             },
             Self::CreativeDocumentFormat => PipelineBlueprint {
@@ -347,7 +347,35 @@ fn classify_file(path: &Path) -> ClassificationResult {
     }
     if matches!(
         ext.as_str(),
-        "dwg" | "dxf" | "indd" | "indt" | "idml" | "psd" | "psb" | "pdf" | "svg" | "fig" | "dng"
+        "dwg"
+            | "dxf"
+            | "indd"
+            | "indt"
+            | "idml"
+            | "psd"
+            | "psb"
+            | "pdf"
+            | "svg"
+            | "eps"
+            | "ai"
+            | "fig"
+            | "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "arw"
+            | "raf"
+            | "docx"
+            | "odt"
+            | "rtf"
+            | "pptx"
+            | "odp"
+            | "xlsx"
+            | "ods"
+            | "mtlx"
+            | "anicraft"
+            | "aep"
+            | "ecproj"
     ) {
         return hi(
             PipelineKind::CreativeDocumentFormat,

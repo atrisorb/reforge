@@ -5,15 +5,20 @@
 //! engine, `craft-launcher` catalog, `craft-libs`, and `craft-extensions` on-disk
 //! themes/extensions store).
 //!
-//! Standalone `storytold` projects (`craft-anything`, `tokencraft`, `autocraft`,
-//! `indd-utils`, `craft-repo-status-app`) live in their own independent modules.
+//! Standalone `storytold` projects (`craft-anything`, `indd-utils`) live in their
+//! own independent modules.
 
+use crate::connectors::mcp::{call_mcp_tool, list_mcp_tools};
+use crate::connectors::schema::{McpBridgeConfig, McpTransport};
 use crate::error::{ReforgeError, Result};
+use crate::llm::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::process::Command;
 
 /// Hostile-input size cap for `craft-extension.toml` / `extension.toml` manifests (64 KiB).
 pub const MAX_CRAFT_EXTENSION_MANIFEST_BYTES: usize = 65_536;
@@ -30,12 +35,16 @@ pub struct CraftAppSpec {
     pub name: &'static str,
     /// Upstream GitHub repository (`storytold/<slug>`).
     pub repo: &'static str,
-    /// Candidate executable binary names on Windows/macOS/Linux.
+    /// Candidate GUI executable binary names on Windows/macOS/Linux.
     pub binaries: &'static [&'static str],
+    /// Companion headless CLI & MCP server executable names (`<slug>-cli`).
+    pub cli_binaries: &'static [&'static str],
     /// Creative/productivity domain role.
     pub role: &'static str,
     /// Primary lowercase file extensions handled by this app.
     pub extensions: &'static [&'static str],
+    /// Reforge pipeline slugs where this Craft Suite app provides inspection/conversion/authoring synergy.
+    pub pipelines: &'static [&'static str],
 }
 
 /// Complete catalog of the 16 canonical Craft App Suite applications managed by `craft-launcher`.
@@ -45,128 +54,217 @@ pub const CRAFT_SUITE_APPS: &[CraftAppSpec] = &[
         name: "PhotoCraft",
         repo: "storytold/photocraft",
         binaries: &["photocraft", "PhotoCraft"],
+        cli_binaries: &["photocraft-cli"],
         role: "Raster photo & layered image editor",
         extensions: &["psd", "psb", "png", "webp", "tiff", "tif"],
+        pipelines: &[
+            "craft-creative-format",
+            "web-application",
+            "electron-desktop",
+            "android-mobile",
+            "ios-mobile",
+            "unity-game",
+            "godot-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "vectorcraft",
         name: "VectorCraft",
         repo: "storytold/vectorcraft",
         binaries: &["vectorcraft", "VectorCraft"],
+        cli_binaries: &["vectorcraft-cli"],
         role: "Vector illustration & SVG editor",
         extensions: &["svg", "eps", "ai"],
+        pipelines: &[
+            "craft-creative-format",
+            "web-application",
+            "electron-desktop",
+            "android-mobile",
+            "ios-mobile",
+            "godot-game",
+        ],
     },
     CraftAppSpec {
         slug: "filmcraft",
         name: "FilmCraft",
         repo: "storytold/filmcraft",
         binaries: &["filmcraft", "FilmCraft"],
+        cli_binaries: &["filmcraft-cli"],
         role: "Non-linear video editor",
         extensions: &["mp4", "mov", "mkv", "webm"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "godot-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "lightcraft",
         name: "LightCraft",
         repo: "storytold/lightcraft",
         binaries: &["lightcraft", "LightCraft"],
+        cli_binaries: &["lightcraft-cli"],
         role: "Non-destructive RAW developer & photo library",
         extensions: &["dng", "cr2", "cr3", "nef", "arw", "raf"],
+        pipelines: &["craft-creative-format"],
     },
     CraftAppSpec {
         slug: "pdfcraft",
         name: "PdfCraft",
         repo: "storytold/pdfcraft",
         binaries: &["pdfcraft", "PdfCraft"],
+        cli_binaries: &["pdfcraft-cli"],
         role: "PDF reader, inspector & editor workbench",
         extensions: &["pdf"],
+        pipelines: &["craft-creative-format", "data-network-forensics", "web-application"],
     },
     CraftAppSpec {
         slug: "effectcraft",
         name: "EffectCraft",
         repo: "storytold/effectcraft",
         binaries: &["effectcraft", "EffectCraft"],
+        cli_binaries: &["effectcraft-cli"],
         role: "Motion graphics & VFX compositing",
         extensions: &["aep", "ecproj"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "designcraft",
         name: "DesignCraft",
         repo: "storytold/designcraft",
         binaries: &["designcraft", "DesignCraft"],
+        cli_binaries: &["designcraft-cli"],
         role: "Desktop publishing & page layout (interoperates with `storytold/indd-utils`)",
         extensions: &["idml", "indd", "indt"],
+        pipelines: &["craft-creative-format"],
     },
     CraftAppSpec {
         slug: "wordcraft",
         name: "WordCraft",
         repo: "storytold/wordcraft",
         binaries: &["wordcraft", "WordCraft"],
+        cli_binaries: &["wordcraft-cli"],
         role: "Clean-room word processor",
         extensions: &["docx", "odt", "rtf"],
+        pipelines: &["craft-creative-format", "data-network-forensics"],
     },
     CraftAppSpec {
         slug: "deckcraft",
         name: "DeckCraft",
         repo: "storytold/deckcraft",
         binaries: &["deckcraft", "DeckCraft"],
+        cli_binaries: &["deckcraft-cli"],
         role: "Presentation & slideshow application",
         extensions: &["pptx", "odp"],
+        pipelines: &["craft-creative-format", "data-network-forensics"],
     },
     CraftAppSpec {
         slug: "gridcraft",
         name: "GridCraft",
         repo: "storytold/gridcraft",
         binaries: &["gridcraft", "GridCraft"],
+        cli_binaries: &["gridcraft-cli"],
         role: "Spreadsheet & tabular workbench",
         extensions: &["xlsx", "ods", "csv", "parquet"],
+        pipelines: &["craft-creative-format", "data-network-forensics"],
     },
     CraftAppSpec {
         slug: "cadcraft",
         name: "CADCraft",
         repo: "storytold/cadcraft",
         binaries: &["cadcraft", "CADCraft"],
+        cli_binaries: &["cadcraft-cli"],
         role: "2D/3D CAD drafting (powered by external pure-Rust crate `hakanaktt/acadrust`)",
         extensions: &["dwg", "dxf"],
+        pipelines: &["craft-creative-format", "game-emulator-3d"],
     },
     CraftAppSpec {
         slug: "soundcraft",
         name: "SoundCraft",
         repo: "storytold/soundcraft",
         binaries: &["soundcraft", "SoundCraft"],
+        cli_binaries: &["soundcraft-cli"],
         role: "Digital Audio Workstation (DAW) & audio editor",
         extensions: &["wav", "flac", "ogg", "mp3", "mid", "midi"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "godot-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "figcraft",
         name: "FigCraft",
         repo: "storytold/figcraft",
         binaries: &["figcraft", "FigCraft"],
+        cli_binaries: &["figcraft-cli"],
         role: "UI/UX interface design & prototyping",
         extensions: &["fig"],
+        pipelines: &[
+            "craft-creative-format",
+            "web-application",
+            "electron-desktop",
+            "android-mobile",
+            "ios-mobile",
+        ],
     },
     CraftAppSpec {
         slug: "texturecraft",
         name: "TextureCraft",
         repo: "storytold/texturecraft",
         binaries: &["texturecraft", "TextureCraft"],
+        cli_binaries: &["texturecraft-cli"],
         role: "3D texture painting",
         extensions: &["ktx2", "dds", "tga", "exr"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "godot-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "materialcraft",
         name: "MaterialCraft",
         repo: "storytold/materialcraft",
         binaries: &["materialcraft", "MaterialCraft"],
+        cli_binaries: &["materialcraft-cli"],
         role: "Procedural PBR material authoring (`material.json`)",
         extensions: &["mtlx"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "godot-game",
+            "unreal-game",
+            "game-emulator-3d",
+        ],
     },
     CraftAppSpec {
         slug: "anicraft",
         name: "AniCraft",
         repo: "storytold/anicraft",
         binaries: &["anicraft", "AniCraft"],
+        cli_binaries: &["anicraft-cli"],
         role: "2D frame & rig animation",
         extensions: &["anicraft"],
+        pipelines: &[
+            "craft-creative-format",
+            "unity-game",
+            "godot-game",
+            "game-emulator-3d",
+        ],
     },
 ];
 
@@ -178,8 +276,11 @@ pub struct CraftAppStatus {
     pub repo: String,
     pub role: String,
     pub extensions: Vec<String>,
+    pub pipelines: Vec<String>,
     pub installed: bool,
     pub path: Option<PathBuf>,
+    pub cli_installed: bool,
+    pub cli_path: Option<PathBuf>,
 }
 
 /// Host discovery snapshot for the ArtCraft / Craft App Suite collection.
@@ -209,6 +310,8 @@ pub struct CraftFileRoute {
     pub repo: String,
     pub role: String,
     pub installed_path: Option<PathBuf>,
+    pub cli_path: Option<PathBuf>,
+    pub mcp_ready: bool,
     pub note: String,
 }
 
@@ -259,14 +362,19 @@ impl CraftSuiteBridge {
             .iter()
             .map(|spec| {
                 let path = find_craft_binary(spec.binaries, &search_dirs);
+                let cli_path = find_craft_binary(spec.cli_binaries, &search_dirs);
+                let cli_installed = cli_path.is_some();
                 CraftAppStatus {
                     slug: spec.slug.to_owned(),
                     name: spec.name.to_owned(),
                     repo: spec.repo.to_owned(),
                     role: spec.role.to_owned(),
                     extensions: spec.extensions.iter().map(|e| (*e).to_owned()).collect(),
-                    installed: path.is_some(),
+                    pipelines: spec.pipelines.iter().map(|p| (*p).to_owned()).collect(),
+                    installed: path.is_some() || cli_installed,
                     path,
+                    cli_installed,
+                    cli_path,
                 }
             })
             .collect();
@@ -281,10 +389,211 @@ impl CraftSuiteBridge {
         }
     }
 
-    /// Count how many of the 16 canonical Craft Suite apps are installed on this machine.
+    /// Count how many of the 16 canonical Craft Suite apps are installed on this machine (GUI or CLI).
     #[must_use]
     pub fn installed_app_count(&self) -> usize {
         self.apps.iter().filter(|a| a.installed).count()
+    }
+
+    /// Count how many companion `<slug>-cli` binaries (headless CLI + MCP) are installed locally.
+    #[must_use]
+    pub fn installed_cli_count(&self) -> usize {
+        self.apps.iter().filter(|a| a.cli_installed).count()
+    }
+
+    /// Resolve a `CraftAppSpec` by slug, display name, or `<slug>-cli` binary name (case-insensitive).
+    #[must_use]
+    pub fn find_spec(app_slug: &str) -> Option<&'static CraftAppSpec> {
+        let norm = app_slug.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let stripped = norm.strip_suffix("-cli").unwrap_or(&norm);
+        CRAFT_SUITE_APPS.iter().find(|spec| {
+            spec.slug == stripped
+                || spec.name.eq_ignore_ascii_case(&norm)
+                || spec
+                    .cli_binaries
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(&norm))
+        })
+    }
+
+    /// Return every Craft App Suite entry mapped to `pipeline_slug`.
+    #[must_use]
+    pub fn apps_for_pipeline(&self, pipeline_slug: &str) -> Vec<&CraftAppStatus> {
+        let norm = pipeline_slug.trim().to_ascii_lowercase();
+        self.apps
+            .iter()
+            .filter(|a| a.pipelines.iter().any(|p| p == &norm))
+            .collect()
+    }
+
+    /// Build a sandboxed MCP 2.0 stdio bridge configuration for `<app>-cli mcp`, strictly confining
+    /// file access to `--automation-read-root` and `--automation-write-root`.
+    ///
+    /// # Errors
+    /// Returns `ReforgeError::ReEngine` if `app_slug` does not match any canonical Craft Suite app.
+    pub fn app_mcp_bridge_config(
+        &self,
+        app_slug: &str,
+        read_root: &Path,
+        write_root: &Path,
+    ) -> Result<McpBridgeConfig> {
+        let spec = Self::find_spec(app_slug).ok_or_else(|| {
+            ReforgeError::ReEngine(format!(
+                "Unknown Craft App Suite slug `{app_slug}` (expected one of: {})",
+                CRAFT_SUITE_APPS
+                    .iter()
+                    .map(|s| s.slug)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?;
+        let command = self
+            .apps
+            .iter()
+            .find(|a| a.slug == spec.slug)
+            .and_then(|a| a.cli_path.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| spec.cli_binaries[0].to_owned());
+
+        Ok(McpBridgeConfig {
+            transport: McpTransport::Stdio,
+            command: Some(command),
+            args: vec![
+                "mcp".to_owned(),
+                "--automation-read-root".to_owned(),
+                read_root.display().to_string(),
+                "--automation-write-root".to_owned(),
+                write_root.display().to_string(),
+            ],
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+        })
+    }
+
+    /// Execute a one-shot headless `<slug>-cli` invocation inside a bounded timeout.
+    ///
+    /// # Errors
+    /// Returns `ReforgeError::ReEngine` if the app is unknown, its `<slug>-cli` binary is missing,
+    /// invalid arguments are passed, or execution times out / fails.
+    pub async fn run_app_cli(
+        &self,
+        app_slug: &str,
+        cli_args: &[String],
+        read_root: &Path,
+        write_root: &Path,
+    ) -> Result<String> {
+        let spec = Self::find_spec(app_slug).ok_or_else(|| {
+            ReforgeError::ReEngine(format!("Unknown Craft App Suite slug `{app_slug}`"))
+        })?;
+        let cli_bin = self
+            .apps
+            .iter()
+            .find(|a| a.slug == spec.slug)
+            .and_then(|a| a.cli_path.as_deref())
+            .ok_or_else(|| {
+                ReforgeError::ReEngine(format!(
+                    "`{}` is not installed locally; install {} via `craft-launcher` or `cargo install --git https://github.com/{} --locked`",
+                    spec.cli_binaries[0], spec.name, spec.repo
+                ))
+            })?;
+
+        if cli_args.iter().any(|a| a.contains('\0')) {
+            return Err(ReforgeError::ReEngine(
+                "Invalid NUL byte in Craft CLI arguments".to_owned(),
+            ));
+        }
+        if cli_args
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("mcp"))
+        {
+            return Err(ReforgeError::ReEngine(
+                "Do not invoke long-running `mcp` via action='cli'; use action='mcp_list' or action='mcp_call' instead."
+                    .to_owned(),
+            ));
+        }
+
+        std::fs::create_dir_all(write_root)?;
+
+        let mut cmd = Command::new(cli_bin);
+        cmd.args(cli_args).current_dir(read_root);
+        let is_info_flag = cli_args.len() == 1
+            && matches!(cli_args[0].as_str(), "--help" | "-h" | "--version" | "-V");
+        if !is_info_flag {
+            cmd.env("CRAFT_AUTOMATION_READ_ROOT", read_root)
+                .env("CRAFT_AUTOMATION_WRITE_ROOT", write_root);
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .map_err(|_| {
+                ReforgeError::ReEngine(format!(
+                    "`{}` timed out after 60s",
+                    spec.cli_binaries[0]
+                ))
+            })??;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(ReforgeError::ReEngine(format!(
+                "`{}` exited with {:?}: {}",
+                spec.cli_binaries[0],
+                output.status.code(),
+                if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                }
+            )));
+        }
+        Ok(if stderr.trim().is_empty() {
+            stdout
+        } else if stdout.trim().is_empty() {
+            stderr
+        } else {
+            format!("{stdout}\n{stderr}")
+        })
+    }
+
+    /// Discover live MCP tools exposed by `<app>-cli mcp` under sandboxed read/write roots.
+    ///
+    /// # Errors
+    /// Returns an error if the app is unknown, `<app>-cli` is missing, or the MCP probe fails.
+    pub async fn list_app_mcp_tools(
+        &self,
+        app_slug: &str,
+        read_root: &Path,
+        write_root: &Path,
+    ) -> Result<Vec<ToolDefinition>> {
+        let spec = Self::find_spec(app_slug).ok_or_else(|| {
+            ReforgeError::ReEngine(format!("Unknown Craft App Suite slug `{app_slug}`"))
+        })?;
+        std::fs::create_dir_all(write_root)?;
+        let bridge = self.app_mcp_bridge_config(spec.slug, read_root, write_root)?;
+        list_mcp_tools(&format!("craft-{}", spec.slug), &bridge).await
+    }
+
+    /// Invoke a live MCP tool on `<app>-cli mcp` strictly confined to `read_root` & `write_root`.
+    ///
+    /// # Errors
+    /// Returns an error if the app is unknown, `<app>-cli` is missing, or the MCP call fails.
+    pub async fn call_app_mcp_tool(
+        &self,
+        app_slug: &str,
+        mcp_tool: &str,
+        arguments: Value,
+        read_root: &Path,
+        write_root: &Path,
+    ) -> Result<String> {
+        let spec = Self::find_spec(app_slug).ok_or_else(|| {
+            ReforgeError::ReEngine(format!("Unknown Craft App Suite slug `{app_slug}`"))
+        })?;
+        std::fs::create_dir_all(write_root)?;
+        let bridge = self.app_mcp_bridge_config(spec.slug, read_root, write_root)?;
+        call_mcp_tool(&bridge, mcp_tool, arguments).await
     }
 
     /// Look up the canonical Craft Suite app for a file extension (case-insensitive, with or without leading `.`).
@@ -319,16 +628,16 @@ impl CraftSuiteBridge {
             Self::app_for_extension(&ext)
         }?;
 
-        let installed_path = self
-            .apps
-            .iter()
-            .find(|a| a.slug == spec.slug)
-            .and_then(|a| a.path.clone());
+        let matched_app = self.apps.iter().find(|a| a.slug == spec.slug);
+        let installed_path = matched_app.and_then(|a| a.path.clone());
+        let cli_path = matched_app.and_then(|a| a.cli_path.clone());
+        let mcp_ready = cli_path.is_some();
 
         let note = match spec.slug {
             "cadcraft" => "CAD DWG/DXF: CADCraft uses external pure-Rust crate `hakanaktt/acadrust` for deterministic entity/layer parsing.".to_owned(),
             "designcraft" => "InDesign/IDML: use built-in `re_indd_inspect` or standalone `indd` CLI (`storytold/indd-utils`) to inspect/convert INDD -> IDML before editing in DesignCraft.".to_owned(),
-            _ if installed_path.is_some() => format!("{} is installed locally and ready.", spec.name),
+            _ if mcp_ready => format!("{} CLI/MCP (`{}`) is installed locally and ready for `craft_suite_inspect` `mcp_list`/`mcp_call`/`cli`.", spec.name, spec.cli_binaries[0]),
+            _ if installed_path.is_some() => format!("{} GUI is installed locally; install `{}` for headless CLI & MCP automation.", spec.name, spec.cli_binaries[0]),
             _ => format!("{} is not installed locally; install via `craft-launcher` ({}).", spec.name, spec.repo),
         };
 
@@ -340,6 +649,8 @@ impl CraftSuiteBridge {
             repo: spec.repo.to_owned(),
             role: spec.role.to_owned(),
             installed_path,
+            cli_path,
+            mcp_ready,
             note,
         })
     }
@@ -365,8 +676,10 @@ impl CraftSuiteBridge {
         );
         let _ = writeln!(
             out,
-            "- **Installed Suite Apps**: {}/{}",
+            "- **Installed Suite Apps**: {}/{} (Headless CLI/MCP ready: {}/{})",
             self.installed_app_count(),
+            self.apps.len(),
+            self.installed_cli_count(),
             self.apps.len()
         );
         let _ = writeln!(
@@ -386,12 +699,21 @@ impl CraftSuiteBridge {
                 self.discovered_themes.len()
             );
         }
-        out.push_str("\n| App | Repo | Formats | Status |\n| --- | --- | --- | --- |\n");
+        out.push_str("\n| App | Repo | Formats | GUI / CLI-MCP Status |\n| --- | --- | --- | --- |\n");
         for app in &self.apps {
-            let status = app
+            let gui = app
                 .path
                 .as_ref()
-                .map_or_else(|| "available via craft-launcher".to_owned(), |p| format!("INSTALLED (`{}`)", p.display()));
+                .map_or_else(|| "gui:missing".to_owned(), |p| format!("gui:`{}`", p.display()));
+            let cli = app
+                .cli_path
+                .as_ref()
+                .map_or_else(|| "cli/mcp:missing".to_owned(), |p| format!("cli/mcp:`{}`", p.display()));
+            let status = if !app.installed {
+                "available via craft-launcher".to_owned()
+            } else {
+                format!("{gui} | {cli}")
+            };
             let _ = writeln!(
                 out,
                 "| **{}** (`{}`) | `{}` | `{}` | {} |",

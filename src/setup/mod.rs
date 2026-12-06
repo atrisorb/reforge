@@ -37,7 +37,7 @@ pub fn run_interactive_setup(
     cfg: &mut AppConfig,
     cwd: &std::path::Path,
 ) -> Result<SetupOutcome> {
-    let probe = EnvironmentProbe::scan_deep(cwd.to_path_buf());
+    let mut probe = EnvironmentProbe::scan_deep(cwd.to_path_buf());
     let storage = crate::re::StorageSnapshot::scan_live();
     let mut stdout = io::stdout();
     let stdin = io::stdin();
@@ -101,7 +101,7 @@ pub fn run_interactive_setup(
         writeln!(stdout, "  Ready: {}", probe.installed_names().join(", "))?;
     }
 
-    let missing: Vec<&ToolProbeStatus> = probe.missing_tools();
+    let missing: Vec<ToolProbeStatus> = probe.missing_tools().into_iter().cloned().collect();
     let mut outcome = SetupOutcome::default();
 
     if missing.is_empty() {
@@ -145,14 +145,18 @@ pub fn run_interactive_setup(
             writeln!(stdout, "  Unlocks  : {}", tool.purpose)?;
             writeln!(stdout, "  Fallback : {}", tool.fallback)?;
 
+            let live_cmd = tool.install_command.clone().or_else(|| {
+                crate::re::tools::resolve_install_command(&tool.id, &probe.os, &probe.package_managers)
+            });
+
             // Asking winget takes a second or two: say so instead of pausing silently.
             let ask_winget = tool.installed_path.is_none()
-                && tool.install_command.as_deref().is_some_and(|c| winget_package_id(c).is_some());
+                && live_cmd.as_deref().is_some_and(|c| winget_package_id(c).is_some());
             if ask_winget {
                 writeln!(stdout, "  Checking : whether winget already lists this package...")?;
                 stdout.flush()?;
             }
-            match &tool.install_command {
+            match live_cmd.as_deref() {
                 Some(cmd) if ask_winget && package_manager_lists(cmd) => {
                     // Never reinstall on top of an existing package: say what is known.
                     writeln!(
@@ -177,7 +181,11 @@ pub fn run_interactive_setup(
                                 |c| execute_install_command(c, &probe.shell),
                                 || probe.reprobe_tool(&tool.id),
                             );
+                            let verified = matches!(verdict, InstallVerdict::Verified { .. });
                             record_install_verdict(&mut stdout, tool, verdict, &mut outcome)?;
+                            if verified {
+                                probe.refresh_package_managers();
+                            }
                         }
                         InstallChoice::No => {
                             writeln!(stdout, "  -> Skipped {}.", tool.id)?;

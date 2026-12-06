@@ -2,7 +2,7 @@
 //!
 //! Orchestrates deterministic and agentic Reforge tools in strict harmony:
 //! `1. Ingest` -> `2. Extract` -> `3. Enrich (Context7 + Driftwatch)`
-//! -> `4. Spec` -> `5. Build (Clean-Room)` -> `6. Verify & Parity Gate` (plus opt-in AutoCraft packet).
+//! -> `4. Spec` -> `5. Build (Clean-Room)` -> `6. Verify & Parity Gate`.
 //!
 //! Every stage writes structured JSON & Markdown artifacts into
 //! `.reforge/pipelines/<run-id>/` and generates a deterministic
@@ -22,7 +22,7 @@ use crate::config::AppConfig;
 use crate::connectors::ConnectorRegistry;
 use crate::error::{ReforgeError, Result};
 use crate::integrations::{
-    AutoCraftBridge, AutoCraftHandoffInput, Context7Client, CraftAnythingBridge, DriftwatchBridge,
+    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
     InddCliBridge, extract_dependencies_from_path, inspect_indd_native,
 };
 use crate::re::{DiskVolume, EnvironmentProbe, SandboxManager, extract_strings, triage_file};
@@ -148,9 +148,6 @@ pub struct PipelineRun {
     pub selected_disk: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skipped_optional_tools: BTreeSet<String>,
-    /// Opt-in flag to emit a standalone `storytold/autocraft` packet (`06-autocraft-handoff.json`).
-    #[serde(default)]
-    pub emit_autocraft_handoff: bool,
     pub stages: Vec<StageRecord>,
 }
 
@@ -219,7 +216,6 @@ pub struct PipelineOptions {
     pub use_playwright: bool,
     pub enable_network_enrichment: bool,
     pub offline_deterministic_only: bool,
-    pub emit_autocraft_handoff: bool,
 }
 
 /// Persistent store for pipeline runs under `.reforge/pipelines/` (or user dir).
@@ -317,7 +313,6 @@ impl PipelineStore {
             handbook_path: None,
             selected_disk: None,
             skipped_optional_tools: BTreeSet::new(),
-            emit_autocraft_handoff: opts.emit_autocraft_handoff,
             stages,
         }
     }
@@ -499,6 +494,22 @@ pub async fn execute_pipeline(
                     }
                 }
 
+                // Craft App Suite format routing & companion `<slug>-cli` / MCP readiness.
+                let craft_suite = CraftSuiteBridge::discover();
+                let craft_suite_route = craft_suite.route_file(&target_path);
+                if let Some(ref route) = craft_suite_route {
+                    let _ = writeln!(
+                        extract_md,
+                        "\n### Craft App Suite Format Synergy\n- **App**: {} (`{}` / `{}`)\n- **Role**: {}\n- **CLI / MCP Ready**: {} (`craft_suite_inspect` `action='mcp_list'` / `mcp_call` / `cli`)\n- **Note**: {}",
+                        route.app_name,
+                        route.app_slug,
+                        route.repo,
+                        route.role,
+                        if route.mcp_ready { "YES" } else { "not installed locally" },
+                        route.note
+                    );
+                }
+
                 // Complementary standalone `craft-anything-cli` Stage 2 capability probe (zero duplication).
                 let mut craft_anything_json = serde_json::Value::Null;
                 if !run.skipped_optional_tools.contains("craft-anything") {
@@ -524,6 +535,7 @@ pub async fn execute_pipeline(
                     "dependencies": discovered_deps,
                     "frameworks": detected_frameworks,
                     "indd_native": indd_json,
+                    "craft_suite_route": craft_suite_route,
                     "craft_anything": craft_anything_json,
                 });
                 std::fs::write(&extract_json_path, serde_json::to_string_pretty(&json_payload)?)?;
@@ -775,11 +787,10 @@ pub async fn execute_pipeline(
     }
 
     // -------------------------------------------------------------------------
-    // STAGE 6: Verify & Parity Gate (+ optional craft-anything pixel parity & opt-in AutoCraft)
+    // STAGE 6: Verify & Parity Gate (+ optional craft-anything pixel parity)
     // -------------------------------------------------------------------------
     let verify_md_path = run.run_dir.join("05-verify.md");
     let verify_gate_path = run.run_dir.join("06-verify-gate.json");
-    let autocraft_path = run.run_dir.join("06-autocraft-handoff.json");
     if through >= PipelineStage::Verify && run.stage_status(PipelineStage::Verify) != StageStatus::Completed {
         let mechanical_checks = run_mechanical_build_checks(&build_dir).await;
         let all_checks_passed = mechanical_checks.iter().all(|(_, ok, _)| *ok);
@@ -872,27 +883,11 @@ pub async fn execute_pipeline(
         });
         std::fs::write(&verify_gate_path, serde_json::to_string_pretty(&verify_gate)?)?;
 
-        let mut stage_artifacts = vec![verify_md_path.clone(), verify_gate_path.clone()];
-        let mut summary = format!(
+        let stage_artifacts = vec![verify_md_path.clone(), verify_gate_path.clone()];
+        let summary = format!(
             "verified ({} mechanical check(s)) -> 06-verify-gate.json",
             mechanical_checks.len()
         );
-
-        // Opt-in standalone `storytold/autocraft` packet emission (ONLY when explicitly requested).
-        if run.emit_autocraft_handoff {
-            let packet = AutoCraftBridge::build_handoff_packet(&AutoCraftHandoffInput {
-                pipeline_id: &run.id,
-                target: &run.target,
-                mode: run.mode.label(),
-                goal: &run.goal,
-                target_stack: &run.target_stack,
-                mechanical_checks: &check_pairs,
-                artifacts: artifacts_json,
-            });
-            std::fs::write(&autocraft_path, serde_json::to_string_pretty(&packet)?)?;
-            stage_artifacts.push(autocraft_path);
-            summary.push_str(" + opt-in AutoCraft packet -> 06-autocraft-handoff.json");
-        }
 
         run.mark_stage(
             PipelineStage::Verify,
@@ -928,9 +923,6 @@ async fn run_pipeline_agent_step(
         && env.tool("craft-anything").is_some_and(|t| t.is_installed())
     {
         connectors.insert("craft-anything".to_owned());
-    }
-    if run.emit_autocraft_handoff {
-        connectors.insert("autocraft-github".to_owned());
     }
     let mut session = Session::new(
         cfg.active_provider.clone(),
@@ -1046,7 +1038,7 @@ fn build_deterministic_spec_skeleton(run: &PipelineRun, extract: &str, enrich: &
          ## 2. Upstream Docs & Drift Context (Context7 + Driftwatch)\n\n{}\n\n\
          ## 3. Clean-Room Requirements (`[INFERRED]` / `[UNKNOWN]`)\n\n\
          - Reimplement observed behavior cleanly in `{}`.\n\
-         - Verify parity in Stage 6 (`05-verify.md` + `06-verify-gate.json`; add `--autocraft` for opt-in AutoCraft packet).\n",
+         - Verify parity in Stage 6 (`05-verify.md` + `06-verify-gate.json`).\n",
         run.id, run.target, run.mode.label(), run.target_stack, run.goal, extract, enrich, run.target_stack
     )
 }
@@ -1093,7 +1085,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
-    async fn deterministic_6_stage_pipeline_produces_verify_gate_and_opt_in_autocraft() -> Result<()> {
+    async fn deterministic_6_stage_pipeline_produces_verify_gate() -> Result<()> {
         let dir = tempdir()?;
         let sample = dir.path().join("demo.wasm");
         std::fs::write(&sample, b"\x00asm\x01\x00\x00\x00reforge_pipeline_marker\x00")?;
@@ -1109,7 +1101,6 @@ mod tests {
             use_playwright: false,
             enable_network_enrichment: false,
             offline_deterministic_only: true,
-            emit_autocraft_handoff: false,
         };
         let mut run = store.create_run(&opts);
         let cfg = AppConfig::default();
@@ -1143,33 +1134,6 @@ mod tests {
         assert!(run.run_dir.join("01-extract.md").is_file());
         assert!(run.run_dir.join("03-spec.md").is_file());
         assert!(run.run_dir.join("06-verify-gate.json").is_file());
-        assert!(
-            !run.run_dir.join("06-autocraft-handoff.json").exists(),
-            "AutoCraft packet must NOT be emitted unless opt-in flag is set"
-        );
-
-        // Now verify opt-in AutoCraft packet uses authentic AutoCraft lifecycle states.
-        let mut opts_ac = opts;
-        opts_ac.emit_autocraft_handoff = true;
-        let mut run_ac = store.create_run(&opts_ac);
-        execute_pipeline(
-            &store,
-            &mut run_ac,
-            PipelineStage::Verify,
-            false,
-            true,
-            &cfg,
-            &env,
-            &sandbox,
-            &reg,
-        )
-        .await?;
-        let ac_file = run_ac.run_dir.join("06-autocraft-handoff.json");
-        assert!(ac_file.is_file());
-        let ac_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ac_file)?)?;
-        assert_eq!(ac_json["schema"], "reforge.autocraft.packet.v2");
-        assert_eq!(ac_json["item_state"], "waiting");
-        assert_eq!(ac_json["wait_condition"], "maintainer_review_and_ci_green");
 
         let loaded = store.load(&run.id)?;
         assert_eq!(loaded.id, run.id);

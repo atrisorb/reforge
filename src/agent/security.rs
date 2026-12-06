@@ -439,8 +439,6 @@ fn classify_single_segment(segment: &str, sandbox_root_str: &str) -> (ActionRisk
         "sqlite3",
         "r2",
         "radare2",
-        "rizin",
-        "rz-bin",
         "javap",
         "git",
         "echo",

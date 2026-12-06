@@ -26,8 +26,6 @@ pub fn builtin_connectors() -> Vec<Connector> {
         driftwatch_re(),
         craft_app_suite(),
         craft_anything_engine(),
-        tokencraft_gateway(),
-        autocraft_github(),
     ];
     for c in &mut list {
         c.recompute_hash();
@@ -396,7 +394,7 @@ fn craft_app_suite() -> Connector {
         id: "craft-app-suite".to_owned(),
         name: "ArtCraft & Craft App Suite (16 Apps + Extensions)".to_owned(),
         version: "2.0.0".to_owned(),
-        description: "Collection synergy for the canonical ArtCraft / Craft App Suite: `craft-launcher`, all 16 pure-Rust creative/document apps (PhotoCraft..AniCraft), `craft-extensions` store & `theme.json`, plus CADCraft (`hakanaktt/acadrust`) and DesignCraft (`indd-utils`) format routing.".to_owned(),
+        description: "Collection synergy for the canonical ArtCraft / Craft App Suite: `craft-launcher`, all 16 pure-Rust creative/document/media apps (PhotoCraft..AniCraft) with companion `<slug>-cli` & sandboxed MCP servers (`--automation-read-root` / `--automation-write-root`), `craft-extensions` store & `theme.json`, plus CADCraft (`hakanaktt/acadrust`) and DesignCraft (`indd-utils`) format routing.".to_owned(),
         category: "Craft App Suite".to_owned(),
         tags: vec![
             "artcraft".to_owned(),
@@ -404,16 +402,23 @@ fn craft_app_suite() -> Connector {
             "craft-launcher".to_owned(),
             "craft-extensions".to_owned(),
             "creative-formats".to_owned(),
+            "mcp".to_owned(),
         ],
         scope: ConnectorScope::Builtin,
         origin: ConnectorOrigin::Native,
         source_path: None,
         content_hash: String::new(),
         instructions: Some(
-            "ArtCraft / Craft App Suite Collection Rules (Creative & Document Apps ONLY — standalone tools live in their own Connectors):\n\
-            - **16 Canonical Craft Apps**: Use `craft_suite_inspect` to discover `craft-launcher`, `artcraft` core, installed Craft apps (PhotoCraft, VectorCraft, FilmCraft, LightCraft, PdfCraft, EffectCraft, DesignCraft, WordCraft, DeckCraft, GridCraft, CADCraft, SoundCraft, FigCraft, TextureCraft, MaterialCraft, AniCraft), and route files by extension.\n\
-            - **CAD (`DWG`/`DXF`)**: Route to `CADCraft` (`storytold/cadcraft`), which uses the external pure-Rust crate `hakanaktt/acadrust`.\n\
-            - **Adobe InDesign (`INDD`/`INDT`)**: Inspect deterministically with `re_indd_inspect` (pure-Rust header/XMP fallback + standalone `indd` CLI from `storytold/indd-utils` for sandbox `INDD -> IDML` conversion) for `DesignCraft` workflows.\n\
+            "ArtCraft / Craft App Suite Collection Rules (All 16 Pure-Rust Apps + Companion CLIs & Sandboxed MCP):\n\
+            - **Discovery & Pipeline Mapping**: Use `craft_suite_inspect` with `action='status'` or `action='pipeline'` (passing the active pipeline slug) to see installed GUI + `<slug>-cli` binaries across all 16 apps, and `action='route'` on any file path to get its canonical Craft app.\n\
+            - **Direct Headless CLI & Live Sandboxed MCP**: When `<slug>-cli` is installed, use `craft_suite_inspect` with:\n\
+              1. `action='mcp_list'` (`app='<slug>'`) to discover live MCP tools exposed by `<slug>-cli mcp --automation-read-root <cwd> --automation-write-root <sandbox>/craft-suite/<slug>`.\n\
+              2. `action='mcp_call'` (`app='<slug>'`, `mcp_tool`, `mcp_args`) to inspect, convert, or author assets strictly inside the sandbox write root.\n\
+              3. `action='cli'` (`app='<slug>'`, `cli_args`) for one-shot headless CLI runs (inspect/batch/export).\n\
+            - **Cross-Pipeline App Roles**:\n\
+              - **UI / Web / Mobile / Electron**: `FigCraft` (`.fig`), `VectorCraft` (`.svg`/`.eps`/`.ai`), `PhotoCraft` (`.psd`/`.psb`/`.png`/`.webp`/`.tiff`), `PdfCraft` (`.pdf`).\n\
+              - **Game / 3D / Audio / Video**: `TextureCraft` (`.ktx2`/`.dds`/`.tga`/`.exr`), `MaterialCraft` (`.mtlx`, `material.json`), `SoundCraft` (`.wav`/`.flac`/`.ogg`/`.mp3`/`.mid`), `FilmCraft` (`.mp4`/`.mov`/`.mkv`/`.webm`), `EffectCraft` (`.aep`/`.ecproj`), `AniCraft` (`.anicraft`).\n\
+              - **Data / Docs / CAD / Publishing**: `GridCraft` (`.parquet`/`.csv`/`.xlsx`/`.ods`), `PdfCraft` (`.pdf`), `WordCraft` (`.docx`/`.odt`/`.rtf`), `DeckCraft` (`.pptx`/`.odp`), `CADCraft` (`.dwg`/`.dxf` via `hakanaktt/acadrust`), `DesignCraft` (`.indd`/`.indt`/`.idml` paired with `re_indd_inspect` & `storytold/indd-utils`), `LightCraft` (RAW `.dng`/`.cr2`/`.cr3`/`.nef`/`.arw`/`.raf`).\n\
             - **Extensions & Themes (`craft-extensions`)**: Enforce `craft-ext-core` hostile-input bounds — packages NEVER self-declare trust tiers, themes carry zero executable code, and all declared paths are traversal-checked."
                 .to_owned(),
         ),
@@ -423,17 +428,22 @@ fn craft_app_suite() -> Connector {
             ReRouteRule {
                 target: "CAD (DWG / DXF)".to_owned(),
                 detect: "AC10xx / .dwg / .dxf".to_owned(),
-                fast_path: "re_triage -> hakanaktt/acadrust pure-Rust parser / CADCraft".to_owned(),
+                fast_path: "re_triage -> hakanaktt/acadrust / craft_suite_inspect (cadcraft cli/mcp)".to_owned(),
             },
             ReRouteRule {
                 target: "InDesign (INDD / IDML)".to_owned(),
                 detect: "INDD GUID magic / .indd / .idml".to_owned(),
-                fast_path: "re_indd_inspect (`indd` CLI -> sandbox IDML) -> DesignCraft".to_owned(),
+                fast_path: "re_indd_inspect (`indd` CLI -> sandbox IDML) -> craft_suite_inspect (designcraft cli/mcp)".to_owned(),
             },
             ReRouteRule {
-                target: "Creative & Document Assets (PSD/PDF/SVG/FIG/RAW)".to_owned(),
-                detect: "8BPS / %PDF- / .svg / .fig / .dng".to_owned(),
-                fast_path: "craft_suite_inspect (route_file) -> PhotoCraft / PdfCraft / VectorCraft / FigCraft / LightCraft".to_owned(),
+                target: "UI / Raster / Vector / Document Assets (PSD/PDF/SVG/FIG/RAW/Office)".to_owned(),
+                detect: "8BPS / %PDF- / .svg / .fig / .dng / .docx / .pptx / .xlsx / .parquet".to_owned(),
+                fast_path: "craft_suite_inspect (route -> mcp_list/mcp_call/cli) -> PhotoCraft / VectorCraft / FigCraft / PdfCraft / LightCraft / WordCraft / DeckCraft / GridCraft".to_owned(),
+            },
+            ReRouteRule {
+                target: "Game 3D Textures, PBR Materials, Audio, Video & 2D Rigs".to_owned(),
+                detect: ".ktx2 / .dds / .tga / .exr / .mtlx / material.json / .wav / .ogg / .mp4 / .anicraft".to_owned(),
+                fast_path: "craft_suite_inspect (pipeline/route -> mcp_list/mcp_call/cli) -> TextureCraft / MaterialCraft / SoundCraft / FilmCraft / EffectCraft / AniCraft".to_owned(),
             },
         ],
     }
@@ -474,68 +484,6 @@ fn craft_anything_engine() -> Connector {
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
         }),
-        re_routes: Vec::new(),
-    }
-}
-
-fn tokencraft_gateway() -> Connector {
-    Connector {
-        schema_version: 1,
-        id: "tokencraft-gateway".to_owned(),
-        name: "TokenCraft Multi-Modal AI Gateway".to_owned(),
-        version: "1.0.0".to_owned(),
-        description: "Standalone `storytold/tokencraft` Rust AI gateway: `/ready` health probe, `/v1/catalog/models` multi-modal discovery, `/v1/quotes` budget estimation, and `/v1/requests/{id}` async job tracking.".to_owned(),
-        category: "AI Gateway".to_owned(),
-        tags: vec![
-            "tokencraft".to_owned(),
-            "ai-gateway".to_owned(),
-            "routing".to_owned(),
-            "quotes".to_owned(),
-            "standalone".to_owned(),
-        ],
-        scope: ConnectorScope::Builtin,
-        origin: ConnectorOrigin::Native,
-        source_path: None,
-        content_hash: String::new(),
-        instructions: Some(
-            "TokenCraft Standalone AI Gateway (`storytold/tokencraft`):\n\
-            - Route multi-provider LLM requests through `--provider tokencraft` (`http://127.0.0.1:4000/v1`, `TOKENCRAFT_API_KEY`).\n\
-            - Use `tokencraft_inspect` to probe `GET /ready`, inspect `GET /v1/catalog/models` (LLM, image, video, audio, 3D), estimate costs via `POST /v1/quotes`, or track async jobs via `GET /v1/requests/{id}`."
-                .to_owned(),
-        ),
-        cli_tools: Vec::new(),
-        mcp_bridge: None,
-        re_routes: Vec::new(),
-    }
-}
-
-fn autocraft_github() -> Connector {
-    Connector {
-        schema_version: 1,
-        id: "autocraft-github".to_owned(),
-        name: "AutoCraft GitHub Backlog & Single-Gate Harness".to_owned(),
-        version: "1.0.0".to_owned(),
-        description: "Standalone `storytold/autocraft` (TypeScript/Node 24/pnpm/SQLite `mirror.db`) & `storytold/craft-repo-status-app` integration for GitHub Issue/PR maintenance and opt-in single-gate packets (`waiting` / `needs_answer`).".to_owned(),
-        category: "GitHub Automation".to_owned(),
-        tags: vec![
-            "autocraft".to_owned(),
-            "github".to_owned(),
-            "backlog".to_owned(),
-            "single-gate".to_owned(),
-            "standalone".to_owned(),
-        ],
-        scope: ConnectorScope::Builtin,
-        origin: ConnectorOrigin::Native,
-        source_path: None,
-        content_hash: String::new(),
-        instructions: Some(
-            "AutoCraft Standalone GitHub Backlog Harness (`storytold/autocraft` — independent of ArtCraft):\n\
-            - Inspect local `autocraft` / `autocraft-server` binaries, read-only SQLite `mirror.db` (`$AUTOCRAFT_DB`), and sibling `craft-repo-status-app` via `autocraft_inspect`.\n\
-            - Emit opt-in AutoCraft packets only when requested (`--autocraft` or `reforge autocraft handoff <run-id>`), using authentic AutoCraft states (`waiting` with explicit `wait_condition`, or `needs_answer` with `question` + `model_recommendation`)."
-                .to_owned(),
-        ),
-        cli_tools: Vec::new(),
-        mcp_bridge: None,
         re_routes: Vec::new(),
     }
 }
