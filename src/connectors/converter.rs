@@ -212,7 +212,7 @@ fn find_duplicate(candidate: &Connector, existing: &[Connector]) -> Option<(Stri
 }
 
 fn extract_from_directory(dir: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
-    // 1. Native connector directory (`connector.toml`) or ArtCraft extension (`craft-extension.toml`)
+    // 1. Native connector directory (`connector.toml`) or Craft App Suite extension (`craft-extension.toml`)
     let native_toml = dir.join("connector.toml");
     if native_toml.is_file() {
         return extract_from_file(&native_toml, scope);
@@ -220,7 +220,13 @@ fn extract_from_directory(dir: &Path, scope: ConnectorScope) -> Result<Vec<Conne
     for ext_manifest in ["craft-extension.toml", "extension.toml"] {
         let p = dir.join(ext_manifest);
         if p.is_file() {
-            return parse_artcraft_extension(&p, scope);
+            return parse_craft_extension(&p, scope);
+        }
+    }
+    for theme_file in ["craft-theme.json", "theme.json"] {
+        let p = dir.join(theme_file);
+        if p.is_file() {
+            return parse_craft_theme_json(&p, scope);
         }
     }
 
@@ -380,7 +386,7 @@ fn extract_from_file(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector
         if fname.eq_ignore_ascii_case("craft-extension.toml")
             || fname.eq_ignore_ascii_case("extension.toml")
         {
-            return parse_artcraft_extension(path, scope);
+            return parse_craft_extension(path, scope);
         }
         let raw = std::fs::read_to_string(path)?;
         let mut c: Connector = toml::from_str(&raw)?;
@@ -392,6 +398,11 @@ fn extract_from_file(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector
     }
 
     if ext == "json" {
+        if fname.eq_ignore_ascii_case("craft-theme.json")
+            || fname.eq_ignore_ascii_case("theme.json")
+        {
+            return parse_craft_theme_json(path, scope);
+        }
         return parse_mcp_json(path, scope);
     }
 
@@ -637,58 +648,77 @@ fn mcp_entry_to_connector(
     })
 }
 
-/// Deterministically convert an ArtCraft `craft-extensions` manifest (`craft-extension.toml` / `extension.toml`)
-/// enforcing ArtCraft's hostile-input bounds and host-assigned trust labeling.
-fn parse_artcraft_extension(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
+/// Deterministically convert a Craft App Suite `craft-extensions` manifest
+/// (`craft-extension.toml` / `extension.toml`) enforcing strict `craft-ext-core`
+/// hostile-input bounds, path-traversal checks, code-free themes, and host-assigned trust.
+fn parse_craft_extension(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
     let raw = std::fs::read_to_string(path)?;
-    let val: toml::Value = toml::from_str(&raw)?;
-    let id_raw = val
-        .get("id")
-        .or_else(|| val.get("name"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or("artcraft-extension");
-    let name = val
-        .get("name")
-        .and_then(toml::Value::as_str)
-        .unwrap_or(id_raw)
-        .to_owned();
-    let version = val
-        .get("version")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("1.0.0")
-        .to_owned();
-    let description = val
-        .get("description")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("Converted ArtCraft extension package")
-        .to_owned();
-    let kind = val
-        .get("kind")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("extension");
+    let ext = crate::integrations::validate_craft_extension_manifest(&raw)?;
 
     let mut notes = format!(
-        "Imported from ArtCraft `craft-extensions` contract (kind=`{kind}`, host-assigned scope=`{}`).",
+        "Imported from Craft App Suite `craft-extensions` contract (kind=`{}`, host-assigned scope=`{}`).",
+        ext.kind,
         scope.label()
     );
-    if let Some(perms) = val.get("permissions").and_then(toml::Value::as_array)
-        && !perms.is_empty()
-    {
-        let plist: Vec<&str> = perms.iter().filter_map(toml::Value::as_str).collect();
+    if !ext.permissions.is_empty() {
         notes.push_str(&format!(
             "\nDeclared permissions (host-enforced): {}",
-            plist.join(", ")
+            ext.permissions.join(", ")
         ));
+    }
+    if !ext.declared_paths.is_empty() {
+        notes.push_str(&format!(
+            "\nValidated bounded paths: {}",
+            ext.declared_paths.join(", ")
+        ));
+    }
+    if let Some(ref digest) = ext.sha256 {
+        notes.push_str(&format!("\nPinned SHA-256: {digest}"));
     }
 
     Ok(vec![Connector {
         schema_version: 1,
-        id: normalize_slug(id_raw),
-        name,
-        version,
-        description,
-        category: "ArtCraft Extension".to_owned(),
-        tags: vec!["artcraft".to_owned(), kind.to_owned(), "converted".to_owned()],
+        id: normalize_slug(&ext.id),
+        name: ext.name,
+        version: ext.version,
+        description: ext.description,
+        category: "Craft Extension".to_owned(),
+        tags: vec!["craft-suite".to_owned(), ext.kind, "converted".to_owned()],
+        scope,
+        origin: ConnectorOrigin::ConvertedFromPlugin,
+        source_path: Some(path.display().to_string()),
+        content_hash: String::new(),
+        instructions: Some(notes),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: Vec::new(),
+    }])
+}
+
+/// Deterministically import a code-free Craft App Suite `theme.json` / `craft-theme.json`
+/// validated for WCAG 2.1 contrast and zero executable keys.
+fn parse_craft_theme_json(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector>> {
+    let report = crate::integrations::validate_and_inspect_craft_theme(path)?;
+    let notes = format!(
+        "Imported code-free Craft App Suite `{}` palette (`{}`): {} color token(s), fg={}, bg={}, WCAG={}.",
+        report.format,
+        report.name,
+        report.color_tokens_found,
+        report.fg_hex.as_deref().unwrap_or("n/a"),
+        report.bg_hex.as_deref().unwrap_or("n/a"),
+        report.wcag_grade
+    );
+    Ok(vec![Connector {
+        schema_version: 1,
+        id: normalize_slug(&format!("craft-theme-{}", report.name)),
+        name: format!("Craft Theme: {}", report.name),
+        version: "1.0.0".to_owned(),
+        description: format!(
+            "Code-free Craft App Suite {} ({})",
+            report.format, report.wcag_grade
+        ),
+        category: "Craft Extension".to_owned(),
+        tags: vec!["craft-suite".to_owned(), "theme".to_owned(), "converted".to_owned()],
         scope,
         origin: ConnectorOrigin::ConvertedFromPlugin,
         source_path: Some(path.display().to_string()),

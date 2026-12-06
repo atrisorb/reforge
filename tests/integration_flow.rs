@@ -243,6 +243,7 @@ fn pipeline_handbook_is_deterministically_generated_and_always_loaded_into_promp
         use_playwright: false,
         enable_network_enrichment: false,
         offline_deterministic_only: true,
+        emit_autocraft_handoff: false,
     };
     let mut run = store.create_run(&opts);
     let skipped = BTreeSet::from(["unity".to_owned()]);
@@ -387,7 +388,7 @@ async fn context_hygiene_env_delta_and_capability_aware_tools() -> reforge::erro
 
     // 3. Portable Handoff Markdown preserves negative constraints and [SEEN] evidence.
     session.push_message(ChatMessage::user(
-        "Reverse engineer auth.so.\nNEVER modify the original binary; DO NOT use craft-anything.",
+        "Reverse engineer auth.so.\nNEVER modify the original binary; DO NOT touch production secrets.",
     ));
     session.push_message(ChatMessage::assistant(
         "Found [SEEN] ELF64 SHA-256: deadbeef00112233",
@@ -556,5 +557,203 @@ fn dec_2026_frontier_providers_protocols_and_thought_signature_roundtrip() -> re
     assert!(json_str.contains("thought_signature"));
     let back: ToolCall = serde_json::from_str(&json_str)?;
     assert_eq!(back.thought_signature.as_deref(), Some("enc_sig_abc123"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn separated_storytold_taxonomy_craft_suite_and_standalone_synergy() -> reforge::error::Result<()> {
+    use reforge::connectors::mcp::list_mcp_tools;
+    use reforge::integrations::{
+        AutoCraftBridge, AutoCraftHandoffInput, CRAFT_SUITE_APPS, CraftAnythingBridge,
+        CraftSuiteBridge, INDD_MAGIC, inspect_indd_native, validate_and_inspect_craft_theme,
+        validate_craft_extension_manifest,
+    };
+    use reforge::pipeline::PipelineKind;
+
+    let dir = tempdir()?;
+    let cfg_mgr = ConfigManager {
+        user_dir: dir.path().join("u"),
+        project_dir: dir.path().join("p"),
+        project_config_exists: false,
+        user_config_exists: false,
+    };
+    let reg = ConnectorRegistry::load(&cfg_mgr, false, DedupStrategy::MergeOrSkip);
+
+    // 1. Clean taxonomy separation across built-in connectors (Collection vs Standalone).
+    let suite = reg.get("craft-app-suite").expect("craft-app-suite connector");
+    let ca = reg.get("craft-anything").expect("craft-anything standalone connector");
+    let tc = reg.get("tokencraft-gateway").expect("tokencraft standalone connector");
+    let ac = reg.get("autocraft-github").expect("autocraft standalone connector");
+    assert_eq!(suite.category, "Craft App Suite");
+    assert_eq!(ca.category, "RE Deep Engine");
+    assert_eq!(tc.category, "AI Gateway");
+    assert_eq!(ac.category, "GitHub Automation");
+    assert!(ca.mcp_bridge.is_some(), "craft-anything must expose MCP stdio bridge");
+
+    // Legacy alias `artcraft-ecosystem` resolves transparently to `craft-app-suite`.
+    assert_eq!(
+        reg.get("artcraft-ecosystem").map(|c| c.id.as_str()),
+        Some("craft-app-suite")
+    );
+    let active = reg.active_for_session(&BTreeSet::from(["artcraft-ecosystem".to_owned()]));
+    assert!(active.iter().any(|c| c.id == "craft-app-suite"));
+
+    // Legacy pipeline slug alias still resolves cleanly.
+    assert_eq!(
+        PipelineKind::from_slug("artcraft-creative-format"),
+        Some(PipelineKind::CreativeDocumentFormat)
+    );
+    assert_eq!(
+        PipelineKind::from_slug("craft-creative-format"),
+        Some(PipelineKind::CreativeDocumentFormat)
+    );
+
+    // 2. Complete 16-app Craft App Suite catalog & file-extension routing.
+    assert_eq!(CRAFT_SUITE_APPS.len(), 16);
+    let suite_bridge = CraftSuiteBridge::discover();
+    assert_eq!(
+        suite_bridge
+            .route_file(&dir.path().join("photo.psd"))
+            .expect("psd route")
+            .app_slug,
+        "photocraft"
+    );
+    assert_eq!(
+        suite_bridge
+            .route_file(&dir.path().join("logo.svg"))
+            .expect("svg route")
+            .app_slug,
+        "vectorcraft"
+    );
+    let cad_route = suite_bridge
+        .route_file(&dir.path().join("plan.dwg"))
+        .expect("dwg route");
+    assert_eq!(cad_route.app_slug, "cadcraft");
+    assert!(
+        cad_route.note.contains("hakanaktt/acadrust"),
+        "CADCraft routing must accurately credit external crate hakanaktt/acadrust"
+    );
+    assert_eq!(
+        suite_bridge
+            .route_file(&dir.path().join("book.indd"))
+            .expect("indd route")
+            .app_slug,
+        "designcraft"
+    );
+    assert_eq!(
+        suite_bridge
+            .route_file(&dir.path().join("ui.fig"))
+            .expect("fig route")
+            .app_slug,
+        "figcraft"
+    );
+    assert_eq!(
+        suite_bridge
+            .route_file(&dir.path().join("material.json"))
+            .expect("material.json route")
+            .app_slug,
+        "materialcraft"
+    );
+
+    // 3. `craft-ext-core` hostile-input enforcement on manifests & `theme.json`.
+    assert!(
+        validate_craft_extension_manifest(
+            "id = \"bad\"\nkind = \"plugin\"\ntrust_tier = \"system\"\n"
+        )
+        .is_err(),
+        "manifest must never self-declare trust_tier"
+    );
+    assert!(
+        validate_craft_extension_manifest(
+            "id = \"bad-path\"\nkind = \"plugin\"\nentry = \"../../etc/passwd\"\n"
+        )
+        .is_err(),
+        "path traversal must be rejected"
+    );
+    assert!(
+        validate_craft_extension_manifest(
+            "id = \"bad-theme\"\nkind = \"theme\"\ncommand = \"rm -rf /\"\n"
+        )
+        .is_err(),
+        "theme must be code-free"
+    );
+
+    let theme_path = dir.path().join("theme.json");
+    std::fs::write(
+        &theme_path,
+        r##"{"name":"Forge Dark","colors":{"fg":"#F8FAFC","bg":"#0B0F17","accent":"#F97316"}}"##,
+    )?;
+    let theme_rep = validate_and_inspect_craft_theme(&theme_path)?;
+    assert!(theme_rep.code_free);
+    assert_eq!(theme_rep.wcag_grade, "WCAG AAA");
+    assert!(theme_rep.contrast_ratio.expect("contrast") > 15.0);
+
+    // 4. Standalone `storytold/indd-utils` pure-Rust zero-dep INDD + XMP inspector.
+    let indd_path = dir.path().join("magazine.indd");
+    let mut indd_bytes = Vec::new();
+    indd_bytes.extend_from_slice(&INDD_MAGIC);
+    indd_bytes.extend_from_slice(b"DOCUMENT");
+    indd_bytes.push(1); // little-endian
+    indd_bytes.extend_from_slice(
+        b"\x00\x00<x:xmpmeta><rdf:RDF><rdf:Description xmp:CreatorTool=\"Adobe InDesign 20.0\"><dc:format>application/x-indesign</dc:format></rdf:Description></rdf:RDF></x:xmpmeta>",
+    );
+    std::fs::write(&indd_path, &indd_bytes)?;
+    let indd_rep = inspect_indd_native(&indd_path)?;
+    assert!(indd_rep.valid_magic);
+    assert_eq!(indd_rep.format_tag, "DOCUMENT");
+    assert_eq!(indd_rep.endianness, "little-endian");
+    assert!(indd_rep.xmp_found);
+    assert_eq!(
+        indd_rep.xmp_metadata.get("xmp:CreatorTool").map(String::as_str),
+        Some("Adobe InDesign 20.0")
+    );
+    assert_eq!(
+        indd_rep.xmp_metadata.get("dc:format").map(String::as_str),
+        Some("application/x-indesign")
+    );
+
+    // 5. Standalone `storytold/craft-anything` MCP config, compare.json & fast missing-binary skip.
+    let mcp_cfg = CraftAnythingBridge::mcp_bridge_config(true, Some(dir.path()));
+    assert_eq!(mcp_cfg.command.as_deref(), Some("craft-anything-cli"));
+    assert!(mcp_cfg.args.contains(&"mcp".to_owned()));
+    assert!(mcp_cfg.args.contains(&"--clean-room".to_owned()));
+
+    let before_png = dir.path().join("before.png");
+    let after_png = dir.path().join("after.png");
+    std::fs::write(&before_png, b"\x89PNG\r\n\x1a\n")?;
+    std::fs::write(&after_png, b"\x89PNG\r\n\x1a\n")?;
+    let cmp_json = CraftAnythingBridge::write_compare_manifest(&before_png, &after_png, dir.path())?;
+    let cmp_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cmp_json)?)?;
+    assert!(cmp_val["before"]["path"].is_string());
+    assert!(cmp_val["after"]["path"].is_string());
+
+    // Fast-fail missing stdio MCP binary in <100ms without spawning a hanging process.
+    let mut missing_bridge = mcp_cfg;
+    missing_bridge.command = Some("__nonexistent_craft_anything_bin_for_test__".to_owned());
+    assert!(list_mcp_tools("craft-anything", &missing_bridge).await.is_err());
+
+    // 6. Standalone `storytold/autocraft` read-only SQLite header check & authentic state packet.
+    let fake_db = dir.path().join("mirror.db");
+    let mut sqlite_bytes = b"SQLite format 3\0".to_vec();
+    sqlite_bytes.extend_from_slice(&[0u8; 84]);
+    std::fs::write(&fake_db, &sqlite_bytes)?;
+    let mirror = AutoCraftBridge::inspect_mirror_summary_at(&fake_db).await?;
+    assert!(mirror.valid_sqlite_header);
+    assert_eq!(mirror.size_bytes, 100);
+
+    let failed_packet = AutoCraftBridge::build_handoff_packet(&AutoCraftHandoffInput {
+        pipeline_id: "run-42",
+        target: "demo.bin",
+        mode: "clean-room",
+        goal: "Rebuild parser",
+        target_stack: "rust",
+        mechanical_checks: &[("cargo test".to_owned(), false)],
+        artifacts: serde_json::json!({}),
+    });
+    assert_eq!(failed_packet["schema"], "reforge.autocraft.packet.v2");
+    assert_eq!(failed_packet["item_state"], "needs_answer");
+    assert!(failed_packet["maintainer_prompt"]["question"].is_string());
+    assert!(failed_packet["maintainer_prompt"]["model_recommendation"].is_string());
+    assert!(!failed_packet.to_string().contains("ArtCraft"));
     Ok(())
 }

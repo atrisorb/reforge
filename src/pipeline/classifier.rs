@@ -34,7 +34,8 @@ pub enum PipelineKind {
     WebAssemblyModule,
     FirmwareEmbedded,
     DataNetworkForensics,
-    ArtCraftCreativeFormat,
+    #[serde(rename = "craft-creative-format", alias = "artcraft-creative-format")]
+    CreativeDocumentFormat,
 }
 
 impl PipelineKind {
@@ -53,13 +54,19 @@ impl PipelineKind {
         Self::WebAssemblyModule,
         Self::FirmwareEmbedded,
         Self::DataNetworkForensics,
-        Self::ArtCraftCreativeFormat,
+        Self::CreativeDocumentFormat,
     ];
 
-    /// Parse a slug string into a `PipelineKind`.
+    /// Parse a slug string into a `PipelineKind` (preserving legacy `artcraft-creative-format` alias).
     #[must_use]
     pub fn from_slug(s: &str) -> Option<Self> {
         let norm = s.trim().to_ascii_lowercase().replace('_', "-");
+        if matches!(
+            norm.as_str(),
+            "craft-creative-format" | "artcraft-creative-format" | "creative-document-format"
+        ) {
+            return Some(Self::CreativeDocumentFormat);
+        }
         Self::ALL.iter().copied().find(|k| k.blueprint().slug == norm)
     }
 
@@ -197,14 +204,14 @@ impl PipelineKind {
                 recommended_connectors: &["leanrea-core", "data-net-re"],
                 default_stack: "python",
             },
-            Self::ArtCraftCreativeFormat => PipelineBlueprint {
+            Self::CreativeDocumentFormat => PipelineBlueprint {
                 kind: self,
-                slug: "artcraft-creative-format",
-                display_name: "ArtCraft Creative / Document Format (DWG/DXF/INDD/PSD/PDF)",
-                summary: "Format triage routed to ArtCraft pure-Rust ecosystem (`acadrust` for DWG/DXF, `indd-utils` for INDD->IDML, `PdfCraft`/`PhotoCraft`) & clean-room parser build.",
+                slug: "craft-creative-format",
+                display_name: "Creative & Document Format (DWG/DXF/INDD/IDML/PSD/PDF/SVG/FIG)",
+                summary: "Format triage routed across the Craft App Suite (CADCraft via `hakanaktt/acadrust`, DesignCraft + standalone `indd-utils`, PhotoCraft, PdfCraft, VectorCraft, FigCraft) & clean-room parser build.",
                 required_tools: &[],
-                optional_tools: &["cargo", "python", "ffmpeg", "blender", "rg"],
-                recommended_connectors: &["leanrea-core", "artcraft-ecosystem", "context7-docs"],
+                optional_tools: &["indd-utils", "craft-launcher", "craft-anything", "cargo", "python", "rg"],
+                recommended_connectors: &["leanrea-core", "craft-app-suite", "context7-docs"],
                 default_stack: "rust",
             },
         }
@@ -338,8 +345,14 @@ fn classify_file(path: &Path) -> ClassificationResult {
     if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "pcap" | "pcapng" | "plist") {
         return hi(PipelineKind::DataNetworkForensics, format!("Data/network artifact `.{ext}`"));
     }
-    if matches!(ext.as_str(), "dwg" | "dxf" | "indd" | "psd" | "psb" | "pdf") {
-        return hi(PipelineKind::ArtCraftCreativeFormat, format!("ArtCraft creative/document format `.{ext}`"));
+    if matches!(
+        ext.as_str(),
+        "dwg" | "dxf" | "indd" | "indt" | "idml" | "psd" | "psb" | "pdf" | "svg" | "fig" | "dng"
+    ) {
+        return hi(
+            PipelineKind::CreativeDocumentFormat,
+            format!("Creative/document format `.{ext}`"),
+        );
     }
     if matches!(ext.as_str(), "fw" | "squashfs" | "trx") {
         return hi(PipelineKind::FirmwareEmbedded, format!("Firmware extension `.{ext}`"));
@@ -375,8 +388,15 @@ fn classify_file(path: &Path) -> ClassificationResult {
         if fmt.contains("SquashFS") {
             return hi(PipelineKind::FirmwareEmbedded, format!("Magic bytes: {fmt}"));
         }
-        if fmt.contains("CAD Drawing") || fmt.contains("InDesign") || fmt.contains("Photoshop") || fmt.contains("PDF") {
-            return hi(PipelineKind::ArtCraftCreativeFormat, format!("Magic bytes: {fmt}"));
+        if fmt.contains("CAD Drawing")
+            || fmt.contains("InDesign")
+            || fmt.contains("Photoshop")
+            || fmt.contains("PDF")
+            || fmt.contains("Scalable Vector")
+            || fmt.contains("UI Design")
+            || fmt.contains("Camera RAW")
+        {
+            return hi(PipelineKind::CreativeDocumentFormat, format!("Magic bytes: {fmt}"));
         }
         if rep.markers.iter().any(|m| m.contains(".NET CLR")) {
             return hi(PipelineKind::DotNetApplication, ".NET CLR `mscoree.dll` import detected".to_owned());

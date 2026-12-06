@@ -135,6 +135,11 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
             let cmd = bridge.command.as_deref().ok_or_else(|| {
                 ReforgeError::Connector("stdio MCP bridge missing `command`".to_owned())
             })?;
+            if !std::path::Path::new(cmd).is_file() && which::which(cmd).is_err() {
+                return Err(ReforgeError::Connector(format!(
+                    "stdio MCP binary '{cmd}' is not installed on PATH"
+                )));
+            }
             let mut child = Command::new(cmd)
                 .args(&bridge.args)
                 .envs(&bridge.env)

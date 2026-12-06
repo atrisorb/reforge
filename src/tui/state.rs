@@ -833,7 +833,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/drift [path]", "Run Reforge x Driftwatch dependency audit on workspace/binary"),
     ("/docs <lib> <topic>", "Fetch cached Context7 live docs for a library/framework"),
     ("/connectors", "Open Connectors Switchboard (toggle ON/OFF live)"),
-    ("/import <path>", "Deterministically convert a skill/MCP/plugin/ArtCraft ext into a Connector"),
+    ("/import <path>", "Deterministically convert a skill/MCP/plugin/Craft extension or theme.json into a Connector"),
     ("/settings", "Open Universal Settings Studio (providers, themes, scopes)"),
     ("/env", "Open Host Self-Awareness & RE Tools Workbench"),
     ("/git [subcmd]", "Open F6 Git Workbench or run: status | log | scan | checkpoint | review"),

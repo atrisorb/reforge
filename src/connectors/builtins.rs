@@ -4,8 +4,9 @@
 //! per conversation to maximize precision while minimizing prompt token overhead.
 
 use crate::connectors::schema::{
-    Connector, ConnectorOrigin, ConnectorScope, ReRouteRule,
+    Connector, ConnectorOrigin, ConnectorScope, McpBridgeConfig, McpTransport, ReRouteRule,
 };
+use std::collections::BTreeMap;
 
 /// Build the complete catalog of compiled-in RE Connectors.
 #[must_use]
@@ -23,7 +24,10 @@ pub fn builtin_connectors() -> Vec<Connector> {
         build_diff_re(),
         context7_docs(),
         driftwatch_re(),
-        artcraft_ecosystem(),
+        craft_app_suite(),
+        craft_anything_engine(),
+        tokencraft_gateway(),
+        autocraft_github(),
     ];
     for c in &mut list {
         c.recompute_hash();
@@ -386,25 +390,31 @@ fn driftwatch_re() -> Connector {
     }
 }
 
-fn artcraft_ecosystem() -> Connector {
+fn craft_app_suite() -> Connector {
     Connector {
         schema_version: 1,
-        id: "artcraft-ecosystem".to_owned(),
-        name: "ArtCraft Suite Synergy".to_owned(),
-        version: "1.0.0".to_owned(),
-        description: "Native integration with complementary ArtCraft tools: TokenCraft AI gateway, AutoCraft single-gate handoff, acadrust (DWG/DXF), indd-utils (INDD->IDML), and craft-extensions contract.".to_owned(),
-        category: "ArtCraft Suite".to_owned(),
-        tags: vec!["artcraft".to_owned(), "tokencraft".to_owned(), "autocraft".to_owned(), "acadrust".to_owned(), "indd".to_owned()],
+        id: "craft-app-suite".to_owned(),
+        name: "ArtCraft & Craft App Suite (16 Apps + Extensions)".to_owned(),
+        version: "2.0.0".to_owned(),
+        description: "Collection synergy for the canonical ArtCraft / Craft App Suite: `craft-launcher`, all 16 pure-Rust creative/document apps (PhotoCraft..AniCraft), `craft-extensions` store & `theme.json`, plus CADCraft (`hakanaktt/acadrust`) and DesignCraft (`indd-utils`) format routing.".to_owned(),
+        category: "Craft App Suite".to_owned(),
+        tags: vec![
+            "artcraft".to_owned(),
+            "craft-suite".to_owned(),
+            "craft-launcher".to_owned(),
+            "craft-extensions".to_owned(),
+            "creative-formats".to_owned(),
+        ],
         scope: ConnectorScope::Builtin,
         origin: ConnectorOrigin::Native,
         source_path: None,
         content_hash: String::new(),
         instructions: Some(
-            "ArtCraft Suite Complementary Synergy (zero duplication with craft-anything):\n\
-            - **TokenCraft**: Route multi-provider LLM workloads through ArtCraft's local `tokencraft` gateway (`--provider tokencraft`) with catalog discovery.\n\
-            - **AutoCraft**: At the end of a structured RE pipeline (`Extract -> Enrich -> Spec -> Build -> Verify`), emit an AutoCraft-compatible handoff (`06-autocraft-handoff.json`) with single-gate mechanical checks and explicit maintainer decision points.\n\
-            - **Specialized Formats**: Route CAD `DWG`/`DXF` files to `acadrust`, Adobe `INDD` files to `indd-utils` (INDD->IDML), and inspect ArtCraft `craft-extensions` manifests under hostile-input bounds.\n\
-            - **Clean-Room Discipline**: Follow ArtCraft's clean-room engineering ethos: strict separation between observed behavioral specs (`[SEEN]`) and independent pure-Rust/TS/Python reimplementations."
+            "ArtCraft / Craft App Suite Collection Rules (Creative & Document Apps ONLY — standalone tools live in their own Connectors):\n\
+            - **16 Canonical Craft Apps**: Use `craft_suite_inspect` to discover `craft-launcher`, `artcraft` core, installed Craft apps (PhotoCraft, VectorCraft, FilmCraft, LightCraft, PdfCraft, EffectCraft, DesignCraft, WordCraft, DeckCraft, GridCraft, CADCraft, SoundCraft, FigCraft, TextureCraft, MaterialCraft, AniCraft), and route files by extension.\n\
+            - **CAD (`DWG`/`DXF`)**: Route to `CADCraft` (`storytold/cadcraft`), which uses the external pure-Rust crate `hakanaktt/acadrust`.\n\
+            - **Adobe InDesign (`INDD`/`INDT`)**: Inspect deterministically with `re_indd_inspect` (pure-Rust header/XMP fallback + standalone `indd` CLI from `storytold/indd-utils` for sandbox `INDD -> IDML` conversion) for `DesignCraft` workflows.\n\
+            - **Extensions & Themes (`craft-extensions`)**: Enforce `craft-ext-core` hostile-input bounds — packages NEVER self-declare trust tiers, themes carry zero executable code, and all declared paths are traversal-checked."
                 .to_owned(),
         ),
         cli_tools: Vec::new(),
@@ -413,14 +423,120 @@ fn artcraft_ecosystem() -> Connector {
             ReRouteRule {
                 target: "CAD (DWG / DXF)".to_owned(),
                 detect: "AC10xx / .dwg / .dxf".to_owned(),
-                fast_path: "re_triage -> acadrust pure-Rust inspection / CADCraft".to_owned(),
+                fast_path: "re_triage -> hakanaktt/acadrust pure-Rust parser / CADCraft".to_owned(),
             },
             ReRouteRule {
-                target: "InDesign (INDD)".to_owned(),
-                detect: "INDD GUID magic / .indd".to_owned(),
-                fast_path: "indd-utils (INDD -> IDML XML) -> search_files".to_owned(),
+                target: "InDesign (INDD / IDML)".to_owned(),
+                detect: "INDD GUID magic / .indd / .idml".to_owned(),
+                fast_path: "re_indd_inspect (`indd` CLI -> sandbox IDML) -> DesignCraft".to_owned(),
+            },
+            ReRouteRule {
+                target: "Creative & Document Assets (PSD/PDF/SVG/FIG/RAW)".to_owned(),
+                detect: "8BPS / %PDF- / .svg / .fig / .dng".to_owned(),
+                fast_path: "craft_suite_inspect (route_file) -> PhotoCraft / PdfCraft / VectorCraft / FigCraft / LightCraft".to_owned(),
             },
         ],
+    }
+}
+
+fn craft_anything_engine() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "craft-anything".to_owned(),
+        name: "Craft Anything Engine (MCP + Pixel Parity)".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Standalone `storytold/craft-anything` integration: live MCP 2.0 stdio bridge (`craft-anything-cli mcp --clean-room`), Stage 2 deep inspection probes, and Stage 6 `web-pixels-compare` visual parity verification — zero duplication with Reforge's orchestrator.".to_owned(),
+        category: "RE Deep Engine".to_owned(),
+        tags: vec![
+            "craft-anything".to_owned(),
+            "mcp".to_owned(),
+            "disasm".to_owned(),
+            "pixel-parity".to_owned(),
+            "standalone".to_owned(),
+        ],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "Craft Anything Standalone Engine Harmony (Zero Duplication):\n\
+            - **Role Split**: Reforge is the sole multi-provider LLM client, Spotlight/DLP firewall, Context7/Driftwatch enricher, and Stage 1-6 pipeline orchestrator. `craft-anything-cli` supplies deep inspection probes over MCP (`conn__craft_anything__*`) and Stage 6 pixel diffing (`web-pixels-compare`).\n\
+            - **Never Nest Loops**: Do NOT invoke `craft-anything-cli rebuild` inside a Reforge pipeline — keep Stage 4 (Spec) and Stage 5 (Build) inside Reforge's single coherent agent loop.\n\
+            - **Inspection & Parity**: Use `craft_anything_inspect` (`status`, `doctor`, `commands`, `compare`) or dynamic `conn__craft_anything__*` MCP tools when `craft-anything-cli` is installed; fall back cleanly to Reforge's built-in `re_triage` / `re_strings` / `re_hexdump` otherwise."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: Some(McpBridgeConfig {
+            transport: McpTransport::Stdio,
+            command: Some("craft-anything-cli".to_owned()),
+            args: vec!["mcp".to_owned(), "--clean-room".to_owned()],
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+        }),
+        re_routes: Vec::new(),
+    }
+}
+
+fn tokencraft_gateway() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "tokencraft-gateway".to_owned(),
+        name: "TokenCraft Multi-Modal AI Gateway".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Standalone `storytold/tokencraft` Rust AI gateway: `/ready` health probe, `/v1/catalog/models` multi-modal discovery, `/v1/quotes` budget estimation, and `/v1/requests/{id}` async job tracking.".to_owned(),
+        category: "AI Gateway".to_owned(),
+        tags: vec![
+            "tokencraft".to_owned(),
+            "ai-gateway".to_owned(),
+            "routing".to_owned(),
+            "quotes".to_owned(),
+            "standalone".to_owned(),
+        ],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "TokenCraft Standalone AI Gateway (`storytold/tokencraft`):\n\
+            - Route multi-provider LLM requests through `--provider tokencraft` (`http://127.0.0.1:4000/v1`, `TOKENCRAFT_API_KEY`).\n\
+            - Use `tokencraft_inspect` to probe `GET /ready`, inspect `GET /v1/catalog/models` (LLM, image, video, audio, 3D), estimate costs via `POST /v1/quotes`, or track async jobs via `GET /v1/requests/{id}`."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: Vec::new(),
+    }
+}
+
+fn autocraft_github() -> Connector {
+    Connector {
+        schema_version: 1,
+        id: "autocraft-github".to_owned(),
+        name: "AutoCraft GitHub Backlog & Single-Gate Harness".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: "Standalone `storytold/autocraft` (TypeScript/Node 24/pnpm/SQLite `mirror.db`) & `storytold/craft-repo-status-app` integration for GitHub Issue/PR maintenance and opt-in single-gate packets (`waiting` / `needs_answer`).".to_owned(),
+        category: "GitHub Automation".to_owned(),
+        tags: vec![
+            "autocraft".to_owned(),
+            "github".to_owned(),
+            "backlog".to_owned(),
+            "single-gate".to_owned(),
+            "standalone".to_owned(),
+        ],
+        scope: ConnectorScope::Builtin,
+        origin: ConnectorOrigin::Native,
+        source_path: None,
+        content_hash: String::new(),
+        instructions: Some(
+            "AutoCraft Standalone GitHub Backlog Harness (`storytold/autocraft` — independent of ArtCraft):\n\
+            - Inspect local `autocraft` / `autocraft-server` binaries, read-only SQLite `mirror.db` (`$AUTOCRAFT_DB`), and sibling `craft-repo-status-app` via `autocraft_inspect`.\n\
+            - Emit opt-in AutoCraft packets only when requested (`--autocraft` or `reforge autocraft handoff <run-id>`), using authentic AutoCraft states (`waiting` with explicit `wait_condition`, or `needs_answer` with `question` + `model_recommendation`)."
+                .to_owned(),
+        ),
+        cli_tools: Vec::new(),
+        mcp_bridge: None,
+        re_routes: Vec::new(),
     }
 }
 

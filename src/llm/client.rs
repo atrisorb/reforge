@@ -136,7 +136,7 @@ impl LlmClient {
                     .await
                     .map_err(|e| llm_err(provider, e.to_string()))?;
                 let status = resp.status();
-                // ArtCraft TokenCraft gateway exposes models under `/v1/catalog/models`
+                // Standalone TokenCraft gateway exposes models under `/v1/catalog/models`
                 if !status.is_success() && provider.id == "tokencraft" {
                     let tc_url = format!("{base}/catalog/models");
                     let tc_resp = self

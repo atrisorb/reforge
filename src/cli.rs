@@ -5,7 +5,11 @@ use crate::awareness::format_awareness_summary;
 use crate::config::{AppConfig, ConfigManager, ConfigScope, SecurityProfile};
 use crate::connectors::{ConnectorRegistry, ConversionAction};
 use crate::error::Result;
-use crate::integrations::{Context7Client, DriftwatchBridge};
+use crate::integrations::{
+    AutoCraftBridge, AutoCraftHandoffInput, Context7Client, CraftAnythingBridge, CraftSuiteBridge,
+    DriftwatchBridge, InddCliBridge, TokenCraftClient, inspect_indd_native,
+    validate_and_inspect_craft_theme,
+};
 use crate::pipeline::{
     ClassificationConfidence, PipelineKind, PipelineMode, PipelineOptions, PipelineStage,
     PipelineStore, ask_llm_to_choose_pipeline, classify_target_deterministic, execute_pipeline,
@@ -149,7 +153,7 @@ pub enum Commands {
     },
     /// Diagnose host OS, RE tools, active providers, scopes, and connectors.
     Doctor,
-    /// Structured 6-stage RE pipeline: Ingest -> Extract -> Enrich -> Spec -> Build -> Verify + AutoCraft Handoff.
+    /// Structured 6-stage RE pipeline: Ingest -> Extract -> Enrich -> Spec -> Build -> Verify & Parity Gate.
     Pipeline {
         #[command(subcommand)]
         action: PipelineCmd,
@@ -209,6 +213,117 @@ pub enum Commands {
         /// Emit structured JSON report.
         #[arg(long)]
         json: bool,
+    },
+    /// Craft App Suite (ArtCraft collection): launcher, 16 creative apps, format router, `theme.json`, & standalone `indd-utils`.
+    Craft {
+        #[command(subcommand)]
+        action: CraftCmd,
+    },
+    /// Standalone `storytold/craft-anything` RE Deep Engine: MCP status, `doctor`, `commands`, & `web-pixels-compare`.
+    CraftAnything {
+        #[command(subcommand)]
+        action: CraftAnythingCmd,
+    },
+    /// Standalone `storytold/tokencraft` multi-modal AI Gateway: `/ready`, `/v1/catalog/models`, & `/v1/quotes`.
+    Tokencraft {
+        #[command(subcommand)]
+        action: TokencraftCmd,
+    },
+    /// Standalone `storytold/autocraft` GitHub backlog harness & `craft-repo-status-app` (opt-in handoff & read-only `mirror.db`).
+    Autocraft {
+        #[command(subcommand)]
+        action: AutocraftCmd,
+    },
+}
+
+/// Craft App Suite (ArtCraft collection) + standalone `indd-utils` CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum CraftCmd {
+    /// Inspect `craft-launcher`, `artcraft` core, `craft-extensions` store, and all 16 Craft Apps.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all 16 canonical Craft App Suite apps and their supported formats.
+    Apps,
+    /// Route a file path to its canonical Craft Suite app (and report whether installed).
+    Route {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a Craft `theme.json` or `material.json` palette (code-free + WCAG 2.1 contrast).
+    Theme {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect an Adobe InDesign `.indd`/`.indt` file (pure-Rust header/XMP + standalone `indd` CLI / sandbox IDML).
+    Indd {
+        file: PathBuf,
+        /// Convert to `.idml` strictly inside the isolated RE sandbox (requires `indd` CLI).
+        #[arg(long)]
+        convert_idml: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Standalone `storytold/craft-anything` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum CraftAnythingCmd {
+    /// Show `craft-anything-cli` / `craft-anything` discovery & Reforge MCP bridge status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all inspection toolsets exposed by `craft-anything-cli commands`.
+    Commands,
+    /// Run `craft-anything-cli doctor`.
+    Doctor,
+    /// Run visual pixel parity via `craft-anything-cli --clean-room web-pixels-compare @compare.json`.
+    Compare {
+        before_png: PathBuf,
+        after_png: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Standalone `storytold/tokencraft` AI Gateway subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TokencraftCmd {
+    /// Probe TokenCraft readiness (`GET /ready`) and local binary status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch models & modalities from `GET /v1/catalog/models`.
+    Catalog {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request a pre-flight quote via `POST /v1/quotes`.
+    Quote {
+        model: String,
+        #[arg(long, default_value = "llm")]
+        modality: String,
+        #[arg(long, default_value_t = 1000)]
+        units: u64,
+    },
+}
+
+/// Standalone `storytold/autocraft` GitHub backlog harness subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AutocraftCmd {
+    /// Check `autocraft`, `autocraft-server`, read-only `mirror.db`, and `craft-repo-status-app`.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit an opt-in AutoCraft packet (`06-autocraft-handoff.json`) for an existing pipeline run ID.
+    Handoff {
+        run_id: String,
     },
 }
 
@@ -412,6 +527,9 @@ pub enum PipelineCmd {
         /// Run deterministic offline stages only (skip network Context7/Driftwatch and LLM synthesis).
         #[arg(long)]
         offline: bool,
+        /// Opt-in: also emit a standalone `storytold/autocraft` single-gate packet (`06-autocraft-handoff.json`) in Stage 6.
+        #[arg(long)]
+        autocraft: bool,
     },
     /// Deterministically classify a target and inspect its matched archetype & required/optional tools.
     Classify { target: String },
@@ -805,7 +923,49 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     .unwrap_or_else(|| "Native Rust Registry Auditor active (set REFORGE_DRIFTWATCH_DIR for local MCP)".to_owned())
             );
             println!("  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)");
-            println!("  - ArtCraft Suite      : TokenCraft preset + AutoCraft handoff + acadrust/indd-utils routing + craft-extensions converter");
+            let craft_suite = CraftSuiteBridge::discover();
+            println!(
+                "  - Craft App Suite     : launcher={} | {}/{} apps installed | extensions_store={}",
+                if craft_suite.launcher_path.is_some() { "FOUND" } else { "missing" },
+                craft_suite.installed_app_count(),
+                craft_suite.apps.len(),
+                craft_suite
+                    .extensions_store_dir
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |p| p.display().to_string())
+            );
+            let ca_bridge = CraftAnythingBridge::discover();
+            println!(
+                "  - Craft Anything      : {} (standalone MCP stdio + Stage 6 web-pixels-compare)",
+                ca_bridge
+                    .cli_path
+                    .as_ref()
+                    .map_or_else(|| "not installed (Reforge native triage active)".to_owned(), |p| format!("READY ({})", p.display()))
+            );
+            let tc_client = TokenCraftClient::from_config(&cfg);
+            println!(
+                "  - TokenCraft Gateway  : {} (standalone preset -> {})",
+                tc_client
+                    .binary_path
+                    .as_ref()
+                    .map_or_else(|| "remote/not installed".to_owned(), |p| format!("FOUND ({})", p.display())),
+                tc_client.root_url
+            );
+            let indd_bridge = InddCliBridge::discover();
+            println!(
+                "  - indd-utils (INDD)   : {} (standalone CLI + built-in pure-Rust header/XMP fallback)",
+                indd_bridge
+                    .binary_path
+                    .as_ref()
+                    .map_or_else(|| "not installed (pure-Rust fallback active)".to_owned(), |p| format!("READY ({})", p.display()))
+            );
+            let ac_bridge = AutoCraftBridge::discover();
+            println!(
+                "  - AutoCraft & Status  : cli={} | mirror_db={} | repo-status={} (standalone GitHub automation, opt-in)",
+                if ac_bridge.cli_path.is_some() || ac_bridge.server_path.is_some() { "FOUND" } else { "missing" },
+                if ac_bridge.mirror_db_path.is_some() { "FOUND" } else { "none" },
+                if ac_bridge.repo_status_app_path.is_some() { "FOUND" } else { "missing" }
+            );
             println!("\nLLM Hygiene & Prompt-Injection Defense:");
             println!(
                 "  - Spotlighting & Taint: mode={} | DLP={} | Compound shell & path guard=ACTIVE",
@@ -884,6 +1044,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     playwright,
                     skip_preflight,
                     offline,
+                    autocraft,
                 } => {
                     let mut active_env = EnvironmentProbe::scan_deep(cwd.clone());
                     let storage = StorageSnapshot::scan_live();
@@ -954,6 +1115,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         use_playwright: playwright || chosen_kind == PipelineKind::WebApplication,
                         enable_network_enrichment: !offline,
                         offline_deterministic_only: offline,
+                        emit_autocraft_handoff: autocraft,
                     };
                     let mut run = store.create_run(&opts);
                     let hb_path = write_pipeline_handbook(
@@ -1207,6 +1369,234 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     crate::git::UniversalDiffOutput::Binary(rep) => {
                         println!("{}", rep.format_markdown());
                     }
+                }
+            }
+        }
+        Some(Commands::Craft { action }) => {
+            let bridge = CraftSuiteBridge::discover();
+            match action {
+                CraftCmd::Status { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&bridge)?);
+                    } else {
+                        println!("{}", bridge.to_markdown());
+                    }
+                }
+                CraftCmd::Apps => {
+                    println!(
+                        "{:<16} {:<26} {:<28} STATUS",
+                        "APP", "REPO", "FORMATS"
+                    );
+                    println!("{}", "-".repeat(88));
+                    for app in &bridge.apps {
+                        let st = if app.installed { "INSTALLED" } else { "via craft-launcher" };
+                        println!(
+                            "{:<16} {:<26} {:<28} {st}",
+                            app.name,
+                            app.repo,
+                            app.extensions.join(",")
+                        );
+                    }
+                }
+                CraftCmd::Route { file, json } => {
+                    let p = if file.is_absolute() { file } else { cwd.join(file) };
+                    if let Some(route) = bridge.route_file(&p) {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&route)?);
+                        } else {
+                            println!("Target : {}", route.target.display());
+                            println!("App    : {} ({})", route.app_name, route.repo);
+                            println!("Role   : {}", route.role);
+                            println!(
+                                "Status : {}",
+                                route.installed_path.as_ref().map_or_else(
+                                    || "not installed locally".to_owned(),
+                                    |x| format!("INSTALLED ({})", x.display())
+                                )
+                            );
+                            println!("Note   : {}", route.note);
+                        }
+                    } else {
+                        println!("No canonical Craft App Suite routing for `{}`.", p.display());
+                    }
+                }
+                CraftCmd::Theme { path, json } => {
+                    let p = if path.is_absolute() { path } else { cwd.join(path) };
+                    let rep = validate_and_inspect_craft_theme(&p)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Craft {} `{}`: code_free={} | tokens={} | fg={} | bg={} | WCAG={}",
+                            rep.format,
+                            rep.name,
+                            rep.code_free,
+                            rep.color_tokens_found,
+                            rep.fg_hex.as_deref().unwrap_or("n/a"),
+                            rep.bg_hex.as_deref().unwrap_or("n/a"),
+                            rep.wcag_grade
+                        );
+                    }
+                }
+                CraftCmd::Indd {
+                    file,
+                    convert_idml,
+                    json,
+                } => {
+                    let p = if file.is_absolute() { file } else { cwd.join(file) };
+                    let rep = inspect_indd_native(&p)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!("{}", rep.to_markdown());
+                    }
+                    if convert_idml {
+                        let cli = InddCliBridge::discover();
+                        let out_idml = cli.convert_to_idml_in_sandbox(&p, &sandbox).await?;
+                        println!("Converted sandbox IDML -> {}", out_idml.display());
+                    }
+                }
+            }
+        }
+        Some(Commands::CraftAnything { action }) => {
+            let bridge = CraftAnythingBridge::discover();
+            match action {
+                CraftAnythingCmd::Status { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&bridge)?);
+                    } else {
+                        println!("{}", bridge.to_markdown());
+                    }
+                }
+                CraftAnythingCmd::Commands => {
+                    println!("{}", bridge.commands().await?);
+                }
+                CraftAnythingCmd::Doctor => {
+                    println!("{}", bridge.doctor().await?);
+                }
+                CraftAnythingCmd::Compare {
+                    before_png,
+                    after_png,
+                    json,
+                } => {
+                    let b = if before_png.is_absolute() {
+                        before_png
+                    } else {
+                        cwd.join(before_png)
+                    };
+                    let a = if after_png.is_absolute() {
+                        after_png
+                    } else {
+                        cwd.join(after_png)
+                    };
+                    let work_dir = sandbox.root().join("craft-anything-compare");
+                    let rep = bridge.compare_web_pixels(&b, &a, &work_dir).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Pixel Compare (success={}):\n{}",
+                            rep.success, rep.raw_output
+                        );
+                    }
+                }
+            }
+        }
+        Some(Commands::Tokencraft { action }) => {
+            let client = TokenCraftClient::from_config(&cfg);
+            match action {
+                TokencraftCmd::Status { json } => {
+                    let health = client.check_ready().await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&health)?);
+                    } else {
+                        println!(
+                            "TokenCraft ({}): ready={} | latency={}ms | detail={}",
+                            health.root_url, health.ready, health.latency_ms, health.detail
+                        );
+                    }
+                }
+                TokencraftCmd::Catalog { json } => {
+                    let entries = client.fetch_catalog().await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&entries)?);
+                    } else {
+                        for e in entries {
+                            println!(
+                                "  - {:<36} [{}] provider={}",
+                                e.id,
+                                e.modality.as_deref().unwrap_or("llm"),
+                                e.provider.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                TokencraftCmd::Quote {
+                    model,
+                    modality,
+                    units,
+                } => {
+                    let quote = client.request_quote(&model, &modality, units).await?;
+                    println!("{}", serde_json::to_string_pretty(&quote)?);
+                }
+            }
+        }
+        Some(Commands::Autocraft { action }) => {
+            let bridge = AutoCraftBridge::discover();
+            match action {
+                AutocraftCmd::Status { json } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&bridge)?);
+                    } else {
+                        println!("{}", bridge.to_markdown());
+                        if let Ok(mirror) = bridge.inspect_mirror_summary().await {
+                            println!(
+                                "Mirror DB `{}`: valid_sqlite={} | size={} B | tables={}",
+                                mirror.path.display(),
+                                mirror.valid_sqlite_header,
+                                mirror.size_bytes,
+                                mirror.tables.len()
+                            );
+                        }
+                    }
+                }
+                AutocraftCmd::Handoff { run_id } => {
+                    let store = PipelineStore::new(cfg_mgr.project_dir.join("pipelines"));
+                    let run = store.load(&run_id)?;
+                    let gate_path = run.run_dir.join("06-verify-gate.json");
+                    let checks: Vec<(String, bool)> = std::fs::read_to_string(&gate_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v["gate"]["checks"].as_array().cloned())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| {
+                                    Some((c["command"].as_str()?.to_owned(), c["passed"].as_bool()?))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let artifacts = serde_json::json!({
+                        "extract_md": run.run_dir.join("01-extract.md"),
+                        "extract_json": run.run_dir.join("01-extract.json"),
+                        "enrichment_md": run.run_dir.join("02-enrichment.md"),
+                        "spec_md": run.run_dir.join("03-spec.md"),
+                        "build_dir": run.run_dir.join("build"),
+                        "verify_md": run.run_dir.join("05-verify.md"),
+                        "verify_gate_json": gate_path,
+                    });
+                    let packet = AutoCraftBridge::build_handoff_packet(&AutoCraftHandoffInput {
+                        pipeline_id: &run.id,
+                        target: &run.target,
+                        mode: run.mode.label(),
+                        goal: &run.goal,
+                        target_stack: &run.target_stack,
+                        mechanical_checks: &checks,
+                        artifacts,
+                    });
+                    let out_path = run.run_dir.join("06-autocraft-handoff.json");
+                    std::fs::write(&out_path, serde_json::to_string_pretty(&packet)?)?;
+                    println!("Emitted opt-in AutoCraft packet -> {}", out_path.display());
                 }
             }
         }

@@ -2,10 +2,14 @@
 
 use crate::agent::defense::is_sensitive_host_path;
 use crate::agent::security::{ActionRisk, classify_shell_command};
-use crate::config::SecurityProfile;
+use crate::config::{AppConfig, SecurityProfile};
 use crate::connectors::{ConnectorRegistry, mcp};
 use crate::error::{ReforgeError, Result};
-use crate::integrations::{Context7Client, DriftwatchBridge};
+use crate::integrations::{
+    AutoCraftBridge, Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
+    InddCliBridge, TokenCraftClient, inspect_indd_native, validate_and_inspect_craft_theme,
+    validate_craft_extension_manifest,
+};
 use crate::llm::ToolDefinition;
 use crate::re::{
     EnvironmentProbe, SandboxManager, StorageSnapshot, extract_strings, format_mb, hexdump_slice,
@@ -113,7 +117,23 @@ pub fn classify_tool_call(
     match tool_name {
         "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har"
         | "list_dir" | "git_status" | "git_diff" | "git_log" | "git_blame" | "git_show"
-        | "diff_compare" => (ActionRisk::ReadOnly, tool_name.to_owned()),
+        | "diff_compare" | "craft_suite_inspect" | "autocraft_inspect" => {
+            (ActionRisk::ReadOnly, tool_name.to_owned())
+        }
+        "re_indd_inspect" => {
+            if args["convert_idml"].as_bool().unwrap_or(false) {
+                (ActionRisk::SandboxWrite, "re_indd_inspect:convert".to_owned())
+            } else {
+                (ActionRisk::ReadOnly, "re_indd_inspect".to_owned())
+            }
+        }
+        "craft_anything_inspect" => {
+            if args["action"].as_str() == Some("compare") {
+                (ActionRisk::SandboxWrite, "craft_anything_inspect:compare".to_owned())
+            } else {
+                (ActionRisk::ReadOnly, "craft_anything_inspect".to_owned())
+            }
+        }
         "git_stage" | "git_commit" | "git_checkpoint" | "git_apply_patch" => {
             (ActionRisk::WorkspaceWrite, tool_name.to_owned())
         }
@@ -132,7 +152,8 @@ pub fn classify_tool_call(
         "re_sandbox_copy" | "re_unpack_sourcemap" => {
             (ActionRisk::SandboxWrite, tool_name.to_owned())
         }
-        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit" => {
+        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit"
+        | "tokencraft_inspect" => {
             (ActionRisk::Network, tool_name.to_owned())
         }
         "write_file" => {
@@ -196,6 +217,11 @@ pub async fn execute_tool(
         "web_playwright_capture" => tool_web_playwright_capture(args, ctx).await?,
         "context7_lookup" => tool_context7_lookup(args, ctx).await?,
         "drift_target_audit" => tool_drift_target_audit(args, ctx).await?,
+        "craft_suite_inspect" => tool_craft_suite_inspect(args, ctx)?,
+        "re_indd_inspect" => tool_re_indd_inspect(args, ctx).await?,
+        "craft_anything_inspect" => tool_craft_anything_inspect(args, ctx).await?,
+        "tokencraft_inspect" => tool_tokencraft_inspect(args).await?,
+        "autocraft_inspect" => tool_autocraft_inspect(args).await?,
         "read_slice" => tool_read_slice(args, ctx)?,
         "search_files" => tool_search_files(args, ctx)?,
         "list_dir" => tool_list_dir(args, ctx)?,
@@ -564,7 +590,213 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["patch"]
             }),
         },
+        ToolDefinition {
+            name: "craft_suite_inspect".to_owned(),
+            description: "Inspect the ArtCraft / Craft App Suite collection: discover `craft-launcher` and all 16 pure-Rust Craft Apps, route a file to its Craft app, or validate a Craft `theme.json`/`material.json`/`craft-extension.toml` under `craft-ext-core` hostile-input bounds.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "'status' (default), 'route', 'theme', or 'extension'" },
+                    "path": { "type": "string", "description": "Target file path (required for 'route', 'theme', or 'extension')" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "re_indd_inspect".to_owned(),
+            description: "Standalone `storytold/indd-utils` Adobe InDesign (`.indd`/`.indt`) inspector: pure-Rust header + embedded XMP metadata extraction (0 external deps) plus optional `indd` CLI (`info`, `uids`, `xmp`, `audit`) or sandbox-isolated `convert_idml`.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to `.indd` or `.indt` file" },
+                    "cli_mode": { "type": "string", "description": "Optional `indd` CLI subcommand when installed: 'info', 'uids', 'xmp', 'audit'" },
+                    "convert_idml": { "type": "boolean", "description": "Convert `.indd` -> `.idml` strictly inside the isolated RE sandbox (default false)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "craft_anything_inspect".to_owned(),
+            description: "Standalone `storytold/craft-anything` bridge (zero duplication): check `craft-anything-cli` MCP/CLI status, run `doctor` or `commands`, or execute Stage 6 visual parity via `--clean-room web-pixels-compare`.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "'status' (default), 'doctor', 'commands', or 'compare'" },
+                    "before_png": { "type": "string", "description": "Reference PNG path (required when action='compare')" },
+                    "after_png": { "type": "string", "description": "Rebuilt PNG path (required when action='compare')" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "tokencraft_inspect".to_owned(),
+            description: "Standalone `storytold/tokencraft` AI Gateway client: probe `GET /ready`, list `GET /v1/catalog/models` (LLM/image/video/audio/3D), request `POST /v1/quotes`, or inspect `GET /v1/requests/{id}`.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "'ready' (default), 'catalog', 'quote', or 'request'" },
+                    "base_url": { "type": "string", "description": "Optional TokenCraft root URL override (default http://127.0.0.1:4000)" },
+                    "model": { "type": "string", "description": "Model ID (for action='quote')" },
+                    "modality": { "type": "string", "description": "Modality: 'llm', 'image', 'video', 'audio', '3d' (default 'llm')" },
+                    "input_units": { "type": "integer", "description": "Estimated units/tokens for quote (default 1000)" },
+                    "request_id": { "type": "string", "description": "Async request ID (for action='request')" }
+                },
+                "required": []
+            }),
+        },
+        ToolDefinition {
+            name: "autocraft_inspect".to_owned(),
+            description: "Standalone `storytold/autocraft` & `storytold/craft-repo-status-app` inspector (independent of ArtCraft): check binaries, inspect local SQLite `mirror.db` strictly read-only, and check status.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "'status' (default) or 'mirror'" },
+                    "mirror_path": { "type": "string", "description": "Optional explicit path to AutoCraft `mirror.db` (read-only)" }
+                },
+                "required": []
+            }),
+        },
     ]
+}
+
+fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let action = args["action"].as_str().unwrap_or("status");
+    let bridge = CraftSuiteBridge::discover();
+    match action {
+        "route" => {
+            let raw = required_str(args, "path", "craft_suite_inspect")?;
+            let path = resolve_path(raw, &ctx.cwd);
+            if let Some(route) = bridge.route_file(&path) {
+                Ok(serde_json::to_string_pretty(&route)?)
+            } else {
+                Ok(format!(
+                    "No canonical Craft App Suite mapping for `{}`.",
+                    path.display()
+                ))
+            }
+        }
+        "theme" => {
+            let raw = required_str(args, "path", "craft_suite_inspect")?;
+            let path = resolve_path(raw, &ctx.cwd);
+            let rep = validate_and_inspect_craft_theme(&path)?;
+            Ok(serde_json::to_string_pretty(&rep)?)
+        }
+        "extension" => {
+            let raw = required_str(args, "path", "craft_suite_inspect")?;
+            let path = resolve_path(raw, &ctx.cwd);
+            let content = std::fs::read_to_string(&path)?;
+            let ext = validate_craft_extension_manifest(&content)?;
+            Ok(serde_json::to_string_pretty(&ext)?)
+        }
+        _ => Ok(bridge.to_markdown()),
+    }
+}
+
+async fn tool_re_indd_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let raw = required_str(args, "path", "re_indd_inspect")?;
+    let path = resolve_path(raw, &ctx.cwd);
+    let native = inspect_indd_native(&path)?;
+    let mut out = native.to_markdown();
+
+    let cli = InddCliBridge::discover();
+    if let Some(mode) = args["cli_mode"].as_str()
+        && cli.binary_path.is_some()
+    {
+        let cli_out = match mode {
+            "info" => cli.run_info(&path).await,
+            "uids" => cli.run_uids(&path).await,
+            "xmp" => cli.run_xmp(&path).await,
+            "audit" => cli.run_audit(&path).await,
+            other => Err(ReforgeError::ToolExecution {
+                tool: "re_indd_inspect".to_owned(),
+                message: format!("unsupported cli_mode '{other}' (use info|uids|xmp|audit)"),
+            }),
+        }?;
+        let _ = writeln!(out, "\n#### `indd {mode}`\n```text\n{cli_out}\n```");
+    }
+
+    if args["convert_idml"].as_bool().unwrap_or(false) {
+        let idml_path = cli.convert_to_idml_in_sandbox(&path, &ctx.sandbox).await?;
+        let _ = writeln!(
+            out,
+            "\n- **Converted IDML (isolated sandbox)**: `{}`",
+            idml_path.display()
+        );
+    }
+
+    Ok(out)
+}
+
+async fn tool_craft_anything_inspect(args: &Value, ctx: &ToolContext) -> Result<String> {
+    let action = args["action"].as_str().unwrap_or("status");
+    let bridge = CraftAnythingBridge::discover();
+    match action {
+        "doctor" => bridge.doctor().await,
+        "commands" => bridge.commands().await,
+        "compare" => {
+            let before = resolve_path(
+                required_str(args, "before_png", "craft_anything_inspect")?,
+                &ctx.cwd,
+            );
+            let after = resolve_path(
+                required_str(args, "after_png", "craft_anything_inspect")?,
+                &ctx.cwd,
+            );
+            let work_dir = ctx.sandbox.root().join("craft-anything-compare");
+            let rep = bridge.compare_web_pixels(&before, &after, &work_dir).await?;
+            Ok(serde_json::to_string_pretty(&rep)?)
+        }
+        _ => Ok(bridge.to_markdown()),
+    }
+}
+
+async fn tool_tokencraft_inspect(args: &Value) -> Result<String> {
+    let action = args["action"].as_str().unwrap_or("ready");
+    let mut cfg = AppConfig::default();
+    if let Some(url) = args["base_url"].as_str()
+        && let Some(p) = cfg.providers.get_mut("tokencraft")
+    {
+        p.base_url = url.to_owned();
+    }
+    let client = TokenCraftClient::from_config(&cfg);
+    match action {
+        "catalog" => {
+            let entries = client.fetch_catalog().await?;
+            Ok(serde_json::to_string_pretty(&entries)?)
+        }
+        "quote" => {
+            let model = required_str(args, "model", "tokencraft_inspect")?;
+            let modality = args["modality"].as_str().unwrap_or("llm");
+            let units = args["input_units"].as_u64().unwrap_or(1000);
+            let quote = client.request_quote(model, modality, units).await?;
+            Ok(serde_json::to_string_pretty(&quote)?)
+        }
+        "request" => {
+            let req_id = required_str(args, "request_id", "tokencraft_inspect")?;
+            let val = client.inspect_request(req_id).await?;
+            Ok(serde_json::to_string_pretty(&val)?)
+        }
+        _ => {
+            let health = client.check_ready().await;
+            Ok(serde_json::to_string_pretty(&health)?)
+        }
+    }
+}
+
+async fn tool_autocraft_inspect(args: &Value) -> Result<String> {
+    let action = args["action"].as_str().unwrap_or("status");
+    let bridge = AutoCraftBridge::discover();
+    match action {
+        "mirror" => {
+            let summary = if let Some(p) = args["mirror_path"].as_str() {
+                AutoCraftBridge::inspect_mirror_summary_at(Path::new(p)).await?
+            } else {
+                bridge.inspect_mirror_summary().await?
+            };
+            Ok(serde_json::to_string_pretty(&summary)?)
+        }
+        _ => Ok(bridge.to_markdown()),
+    }
 }
 
 fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {

@@ -1378,7 +1378,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
         },
         ProviderConfig {
             id: "tokencraft".to_owned(),
-            name: "ArtCraft TokenCraft Gateway".to_owned(),
+            name: "TokenCraft AI Gateway".to_owned(),
             protocol: ProviderProtocol::OpenAiChat,
             base_url: "http://127.0.0.1:4000/v1".to_owned(),
             api_key_env: "TOKENCRAFT_API_KEY".to_owned(),

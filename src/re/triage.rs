@@ -804,7 +804,8 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
             vec![
                 "Inspect structure and embedded streams with `re_strings` or `pdfinfo`."
                     .to_owned(),
-                "ArtCraft ecosystem: inspect/edit visually with `PdfCraft`.".to_owned(),
+                "Craft App Suite: inspect/edit visually with `PdfCraft` (`storytold/pdfcraft`)."
+                    .to_owned(),
             ],
         );
     }
@@ -812,7 +813,7 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         return (
             "CAD Drawing (DWG / DXF)".to_owned(),
             vec![
-                "ArtCraft ecosystem: inspect/parse deterministically via `acadrust` (pure Rust DXF/DWG crate) or `CADCraft`.".to_owned(),
+                "Craft App Suite (`CADCraft`): inspect/parse deterministically via external pure-Rust crate `hakanaktt/acadrust` or `CADCraft` (`storytold/cadcraft`).".to_owned(),
                 "Use `re_strings` to extract layer/block metadata first.".to_owned(),
             ],
         );
@@ -821,11 +822,12 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         0x06, 0x06, 0xed, 0xf5, 0xd8, 0x1d, 0x46, 0xe5, 0xbd, 0x31, 0xef, 0xe7, 0xfe, 0x74, 0xb7,
         0x1d,
     ]) || ext == "indd"
+        || ext == "indt"
     {
         return (
             "Adobe InDesign Document (INDD)".to_owned(),
             vec![
-                "ArtCraft ecosystem: convert INDD -> IDML using `indd-utils` (storytold/indd-utils) then inspect XML cleanly.".to_owned(),
+                "Standalone `storytold/indd-utils`: run built-in `re_indd_inspect` (header + XMP) or `indd convert <in.indd> <sandbox.idml>` (`indd info`/`indd audit`), then edit/review in Craft App Suite `DesignCraft`.".to_owned(),
             ],
         );
     }
@@ -833,8 +835,40 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         return (
             "Photoshop Raster Document (PSD / PSB)".to_owned(),
             vec![
-                "Inspect header/layers via `re_hexdump` + `re_strings` or ArtCraft `PhotoCraft`."
+                "Inspect header/layers via `re_hexdump` + `re_strings` or Craft App Suite `PhotoCraft` (`storytold/photocraft`)."
                     .to_owned(),
+            ],
+        );
+    }
+    if ext == "svg" {
+        return (
+            "Scalable Vector Graphics (SVG)".to_owned(),
+            vec![
+                "Inspect XML DOM/paths with `search_files` or open visually in Craft App Suite `VectorCraft` (`storytold/vectorcraft`).".to_owned(),
+            ],
+        );
+    }
+    if ext == "fig" {
+        return (
+            "UI Design Document (.fig)".to_owned(),
+            vec![
+                "Inspect container/metadata via `re_hexdump` + `re_strings` or Craft App Suite `FigCraft` (`storytold/figcraft`).".to_owned(),
+            ],
+        );
+    }
+    if ext == "idml" {
+        return (
+            "InDesign Markup Package (IDML)".to_owned(),
+            vec![
+                "Unpack ZIP container in sandbox to inspect XML spreads/stories, or open in Craft App Suite `DesignCraft` (`storytold/designcraft`).".to_owned(),
+            ],
+        );
+    }
+    if matches!(ext.as_str(), "dng" | "cr2" | "cr3" | "nef" | "arw") {
+        return (
+            "Camera RAW Image".to_owned(),
+            vec![
+                "Inspect EXIF/IFD headers via `re_hexdump` + `re_strings` or Craft App Suite `LightCraft` (`storytold/lightcraft`).".to_owned(),
             ],
         );
     }

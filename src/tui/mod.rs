@@ -1023,6 +1023,7 @@ fn execute_slash_command(
                     use_playwright: cls.kind == crate::pipeline::PipelineKind::WebApplication,
                     enable_network_enrichment: true,
                     offline_deterministic_only: true,
+                    emit_autocraft_handoff: false,
                 };
                 let mut run = store.create_run(&opts);
                 let cfg = app.cfg.clone();

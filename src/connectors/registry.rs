@@ -59,18 +59,27 @@ impl ConnectorRegistry {
         self.connectors.values().collect()
     }
 
-    /// Look up a connector by ID.
+    /// Look up a connector by ID (with transparent legacy alias `artcraft-ecosystem` -> `craft-app-suite`).
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&Connector> {
-        self.connectors.get(id)
+        let canonical = match id {
+            "artcraft-ecosystem" => "craft-app-suite",
+            other => other,
+        };
+        self.connectors.get(canonical)
     }
 
-    /// Return only the connectors currently toggled ON in `enabled_ids`.
+    /// Return only the connectors currently toggled ON in `enabled_ids`
+    /// (transparently honoring legacy `artcraft-ecosystem` -> `craft-app-suite`).
     #[must_use]
     pub fn active_for_session(&self, enabled_ids: &BTreeSet<String>) -> Vec<&Connector> {
+        let legacy_craft = enabled_ids.contains("artcraft-ecosystem");
         self.connectors
             .values()
-            .filter(|c| enabled_ids.contains(&c.id))
+            .filter(|c| {
+                enabled_ids.contains(&c.id)
+                    || (legacy_craft && c.id == "craft-app-suite")
+            })
             .collect()
     }
 

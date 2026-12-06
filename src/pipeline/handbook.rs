@@ -111,7 +111,7 @@ pub fn generate_pipeline_handbook(
             - Call `context7_lookup` (single focused concept per call, cached locally) for exact version-matched API docs of every key framework/SDK.\n\
          4. **Stage 4 (`Spec Synthesis` -> `03-spec.md`)**: Write an evidence-backed specification with explicit sections: **Observed Facts `[SEEN]`**, **Inferred Architecture `[INFERRED]`**, **Unknowns `[UNKNOWN]`**, **Interfaces/Data Models**, and **Clean-Room Blueprint**.\n\
          5. **Stage 5 (`Clean-Room Build` -> `<run_dir>/build/` + `04-build.md`)**: Implement cleanly from the behavioral specification in the target stack, using verified Context7 idioms and pinned compatible dependency versions, accompanied by automated tests.\n\
-         6. **Stage 6 (`Verify & AutoCraft Handoff` -> `05-verify.md` + `06-autocraft-handoff.json`)**: Execute mechanical build/test checks and behavioral/visual parity checks against original observations, then emit the single-gate AutoCraft handoff contract.\n\n",
+         6. **Stage 6 (`Verify & Parity Gate` -> `05-verify.md` + `06-verify-gate.json`)**: Execute mechanical build/test checks and behavioral/visual parity checks (including standalone `craft-anything-cli --clean-room web-pixels-compare` when screenshots exist). Emit `06-autocraft-handoff.json` only when opt-in `--autocraft` is requested.\n\n",
     );
 
     // -------------------------------------------------------------------------
@@ -325,13 +325,14 @@ const fn archetype_playbook(kind: PipelineKind) -> &'static str {
 3. **HAR**: distill immediately with built-in `re_parse_har`.
 4. **Apple Plist**: inspect via `ipsw plist` or `plutil -p`.",
 
-        PipelineKind::ArtCraftCreativeFormat => "\
-### Phase A — ArtCraft Pure-Rust Format Routing
-1. Inspect header magic via `re_triage` and `re_hexdump`:
-   - **CAD (`DWG` `AC10xx` / `DXF`)**: leverage ArtCraft's pure-Rust `acadrust` crate architecture (`storytold/acadrust`) to parse entities, layers, blocks, and tables deterministically.
-   - **Adobe InDesign (`INDD`)**: convert `INDD -> IDML` via ArtCraft `indd-utils` (`storytold/indd-utils`), then inspect clean XML spreads/stories with `search_files`.
-   - **Photoshop (`PSD`/`PSB` `8BPS`) / PDF (`%PDF-`)**: parse binary header/resource blocks with `re_hexdump` + `re_strings` and cross-check visually with `PhotoCraft` / `PdfCraft`.
-2. Build clean-room pure-Rust parsers/converters in Stage 5 following ArtCraft hostile-input bounds (capped allocations, zero `unwrap()`, zero `unsafe`).",
+        PipelineKind::CreativeDocumentFormat => "\
+### Phase A — Craft App Suite & Standalone Document RE Format Routing
+1. Inspect header magic via `re_triage` and `re_hexdump`, and discover installed Craft Suite apps via `craft_suite_inspect`:
+   - **CAD (`DWG` `AC10xx` / `DXF`)**: leverage the external pure-Rust `hakanaktt/acadrust` crate (used by `CADCraft`, `storytold/cadcraft`) to parse entities, layers, blocks, and tables deterministically.
+   - **Adobe InDesign (`INDD` / `INDT` / `IDML`)**: run built-in `re_indd_inspect` (pure-Rust header & embedded XMP parser) or standalone `indd` CLI (`storytold/indd-utils`: `indd info`, `indd audit --tsv`, sandbox `indd convert <in.indd> <out.idml>`), then inspect XML spreads/stories or review in `DesignCraft`.
+   - **Raster / PDF / Vector / UI / RAW (`PSD`/`PSB`, `PDF`, `SVG`, `FIG`, `DNG`)**: parse headers/blocks via `re_hexdump` + `re_strings` and route across the 16 canonical Craft App Suite tools (`PhotoCraft`, `PdfCraft`, `VectorCraft`, `FigCraft`, `LightCraft`, `WordCraft`, `DeckCraft`, `GridCraft`, etc.).
+   - **Deep Inspection (`craft-anything` MCP)**: if standalone `craft-anything-cli` is installed, invoke read-only `conn__craft_anything__*` probes (never nest `craft-anything-cli rebuild`).
+2. Build clean-room pure-Rust parsers/converters in Stage 5 enforcing `craft-ext-core` hostile-input bounds (capped allocations, zero `unwrap()`, zero `unsafe`, no path traversal, host-assigned trust).",
     }
 }
 
@@ -360,13 +361,14 @@ mod tests {
                 use_playwright: false,
                 enable_network_enrichment: false,
                 offline_deterministic_only: true,
+                emit_autocraft_handoff: false,
             };
             let run = store.create_run(&opts);
             let md = generate_pipeline_handbook(&run, bp, &env, None, &skipped);
             assert!(md.contains("# REFORGE_PIPELINE.md"));
             assert!(md.contains(bp.slug));
             assert!(md.contains("Phase A"));
-            assert!(md.contains("06-autocraft-handoff.json"));
+            assert!(md.contains("06-verify-gate.json"));
         }
     }
 }

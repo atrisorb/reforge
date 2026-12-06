@@ -905,7 +905,7 @@ mod tests {
     fn structured_compaction_preserves_negative_constraints_and_tool_boundaries() {
         let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
         sess.push_message(ChatMessage::user(
-            "Analyze target.bin.\nDO NOT touch craft-anything or modify original binary.",
+            "Analyze target.bin.\nDO NOT touch production secrets or modify original binary.",
         ));
         sess.push_message(ChatMessage::assistant(
             "Found [SEEN] PE64 SHA-256: abcd1234",
@@ -924,7 +924,7 @@ mod tests {
         let msg = compact_session_structured(&mut sess, 2);
         assert!(msg.contains("Compacted"));
         assert_eq!(sess.messages[0].role, MessageRole::System);
-        assert!(sess.messages[0].content.contains("DO NOT touch craft-anything"));
+        assert!(sess.messages[0].content.contains("DO NOT touch production secrets"));
         assert!(sess.messages[0].content.contains("SHA-256: abcd1234"));
         // Ensure no orphaned Tool message starts the kept suffix.
         assert_ne!(sess.messages[1].role, MessageRole::Tool);
@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(rep.effective_threshold_pct, 50);
 
         sess.pinned_constraints
-            .push("Never touch craft-anything or emit unsafe Rust.".to_owned());
+            .push("Never touch production secrets or emit unsafe Rust.".to_owned());
         for i in 0..4 {
             sess.push_message(ChatMessage::user(format!("Turn {i}")));
             sess.push_message(ChatMessage::assistant(format!("Reply {i}"), None, vec![]));
@@ -993,6 +993,6 @@ mod tests {
         let msg = compact_session_structured_with_focus(&mut sess, 2, Some("Focus on ELF crypto"));
         assert!(msg.contains("Compacted"));
         assert!(sess.messages[0].content.contains("Focus on ELF crypto"));
-        assert!(sess.messages[0].content.contains("Never touch craft-anything"));
+        assert!(sess.messages[0].content.contains("Never touch production secrets"));
     }
 }

@@ -1361,7 +1361,7 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
                 (
                     "Color Theme".to_owned(),
                     format!("{} [{}]", t.name, wcag),
-                    "Space/Enter: cycle 8 themes (ArtCraft WCAG validator)".to_owned(),
+                    "Space/Enter: cycle themes (craft-ext-core WCAG 2.1 validator)".to_owned(),
                 ),
                 (
                     "Accessibility Mode".to_owned(),

@@ -1,8 +1,10 @@
 //! Cross-platform RE toolchain catalog covering Core CLI, Native Binaries,
 //! Mobile (Android & iOS), Emulators, Game Engines & 3D/Asset Tools (Unity,
-//! Godot, Unreal, Blender, RenderDoc, FFmpeg), Web/Playwright, ArtCraft Suite,
-//! and Driftwatch — with deep non-PATH resolution, semver >= minimum checks,
-//! and realistic disk-footprint estimates for preflight storage gating.
+//! Godot, Unreal, Blender, RenderDoc, FFmpeg), Web/Playwright, Craft App Suite,
+//! standalone RE/AI/Document/GitHub tools (`craft-anything`, `tokencraft`,
+//! `indd-utils`, `autocraft`, `craft-repo-status`), and Driftwatch — with deep
+//! non-PATH resolution, semver >= minimum checks, and realistic disk-footprint
+//! estimates for preflight storage gating.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,7 @@ pub enum PackageManager {
     Dnf,
     Pacman,
     Cargo,
+    Pnpm,
     Npm,
     Dotnet,
     Uv,
@@ -40,6 +43,7 @@ impl PackageManager {
             Self::Dnf => "dnf",
             Self::Pacman => "pacman",
             Self::Cargo => "cargo",
+            Self::Pnpm => "pnpm",
             Self::Npm => "npm",
             Self::Dotnet => "dotnet",
             Self::Uv => "uv",
@@ -778,12 +782,53 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
             is_visual: false,
             version_args: &[],
         },
+        // --- Craft App Suite Collection (Creative & Productivity) ---
+        ToolCatalogEntry {
+            id: "craft-launcher",
+            name: "Craft App Launcher (ArtCraft Suite)",
+            category: "Craft App Suite",
+            binaries: &["artcraft-launcher", "craft-launcher"],
+            purpose: "Official launcher & SHA-256 updater for the 16 pure-Rust Craft Suite creative apps",
+            fallback: "Built-in `craft_suite_inspect` format router & `craft-extensions` validator",
+            recommended: false,
+            estimated_disk_mb: 65,
+            min_version: None,
+            is_visual: true,
+            version_args: &["--version"],
+        },
+        // --- Standalone `storytold` Tools (Separated by Domain) ---
+        ToolCatalogEntry {
+            id: "craft-anything",
+            name: "Craft Anything Engine",
+            category: "RE Deep Engine",
+            binaries: &["craft-anything-cli", "craft-anything"],
+            purpose: "Standalone pure-Rust deep RE inspection MCP server (`craft-anything-cli mcp`) & pixel-parity verifier",
+            fallback: "Built-in Reforge `re_triage` / `re_strings` / `re_hexdump` + Playwright",
+            recommended: false,
+            estimated_disk_mb: 140,
+            min_version: None,
+            is_visual: false,
+            version_args: &["--version"],
+        },
+        ToolCatalogEntry {
+            id: "indd-utils",
+            name: "indd-utils (`indd` CLI)",
+            category: "Document RE",
+            binaries: &["indd"],
+            purpose: "Standalone pure-Rust Adobe InDesign (.indd/.indt) inspector, XMP extractor & IDML converter",
+            fallback: "Built-in pure-Rust `re_indd_inspect` header & XMP scanner",
+            recommended: false,
+            estimated_disk_mb: 35,
+            min_version: None,
+            is_visual: false,
+            version_args: &["--version"],
+        },
         ToolCatalogEntry {
             id: "tokencraft",
-            name: "ArtCraft TokenCraft",
-            category: "ArtCraft Suite",
+            name: "TokenCraft AI Gateway",
+            category: "AI Gateway",
             binaries: &["tokencraft"],
-            purpose: "Local ArtCraft multi-provider AI gateway with catalog pricing, quotes, and request tracing",
+            purpose: "Standalone multi-provider, multi-modal AI gateway (`/ready`, `/v1/catalog/models`, `/v1/quotes`)",
             fallback: "Direct built-in OpenAI/Anthropic/Gemini/Ollama providers",
             recommended: false,
             estimated_disk_mb: 85,
@@ -793,16 +838,29 @@ pub const fn tool_catalog() -> &'static [ToolCatalogEntry] {
         },
         ToolCatalogEntry {
             id: "autocraft",
-            name: "ArtCraft AutoCraft",
-            category: "ArtCraft Suite",
-            binaries: &["autocraft-server", "autocraft"],
-            purpose: "Structured GitHub backlog/PR task harness & single-gate merge pipeline receiving Reforge handoffs",
-            fallback: "Built-in Reforge AutoCraft-compatible handoff JSON exporter",
+            name: "AutoCraft GitHub Harness",
+            category: "GitHub Automation",
+            binaries: &["autocraft", "autocraft-server"],
+            purpose: "Standalone TypeScript/pnpm/SQLite GitHub issue & PR backlog harness with single-gate merge",
+            fallback: "Built-in opt-in AutoCraft packet exporter (`reforge autocraft handoff`)",
             recommended: false,
             estimated_disk_mb: 110,
             min_version: None,
             is_visual: false,
             version_args: &[],
+        },
+        ToolCatalogEntry {
+            id: "craft-repo-status",
+            name: "Craft Repo Status",
+            category: "GitHub Automation",
+            binaries: &["craft-repo-status", "craft-status"],
+            purpose: "Standalone local GitHub CI build & open PR status tray monitor",
+            fallback: "Built-in `reforge git status` / `F6` Git Workbench",
+            recommended: false,
+            estimated_disk_mb: 55,
+            min_version: None,
+            is_visual: true,
+            version_args: &["--version"],
         },
     ]
 }
@@ -1148,6 +1206,45 @@ fn resolve_tool_path(entry: &ToolCatalogEntry, dw_local: Option<&Path>) -> Optio
         }
     }
 
+    if let Some(ref h) = home {
+        match entry.id {
+            "autocraft" => {
+                for bin in entry.binaries {
+                    if cfg!(windows) {
+                        extra_paths.push(
+                            h.join(".autocraft")
+                                .join("node_modules")
+                                .join(".bin")
+                                .join(format!("{bin}.cmd")),
+                        );
+                    } else {
+                        extra_paths.push(h.join(".autocraft/node_modules/.bin").join(bin));
+                        extra_paths.push(h.join(".local/share/pnpm").join(bin));
+                    }
+                }
+            }
+            "craft-launcher" if cfg!(windows) => {
+                if let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                    for bin in entry.binaries {
+                        extra_paths.push(la.join("ArtCraft").join(format!("{bin}.exe")));
+                        extra_paths.push(la.join("craft-launcher").join(format!("{bin}.exe")));
+                    }
+                }
+            }
+            "craft-anything" | "indd-utils" | "tokencraft" => {
+                for bin in entry.binaries {
+                    let name = if cfg!(windows) {
+                        format!("{bin}.exe")
+                    } else {
+                        (*bin).to_owned()
+                    };
+                    extra_paths.push(h.join(".cargo").join("bin").join(name));
+                }
+            }
+            _ => {}
+        }
+    }
+
     extra_paths.into_iter().find(|p| p.is_file())
 }
 
@@ -1261,6 +1358,7 @@ pub fn detect_package_managers() -> Vec<PackageManager> {
         PackageManager::Dnf,
         PackageManager::Pacman,
         PackageManager::Cargo,
+        PackageManager::Pnpm,
         PackageManager::Npm,
         PackageManager::Dotnet,
         PackageManager::Uv,
@@ -1302,14 +1400,32 @@ pub fn resolve_install_command(
             }
             return Some("git clone https://github.com/atrisorb/driftwatch ~/.driftwatch && npm --prefix ~/.driftwatch install".to_owned());
         }
+        "craft-launcher" if has(PackageManager::Cargo) => {
+            return Some("cargo install --git https://github.com/storytold/craft-launcher --locked".to_owned());
+        }
+        "craft-anything" if has(PackageManager::Cargo) => {
+            if os == "windows" {
+                return Some("git clone https://github.com/storytold/craft-anything \"$HOME/.craft-anything\" && cargo install --path \"$HOME/.craft-anything/apps/craft-anything-cli\"".to_owned());
+            }
+            return Some("git clone https://github.com/storytold/craft-anything ~/.craft-anything && cargo install --path ~/.craft-anything/apps/craft-anything-cli".to_owned());
+        }
+        "indd-utils" if has(PackageManager::Cargo) => {
+            return Some("cargo install --git https://github.com/storytold/indd-utils --locked".to_owned());
+        }
         "tokencraft" if has(PackageManager::Cargo) => {
-            return Some("cargo install --git https://github.com/storytold/tokencraft tokencraft".to_owned());
+            return Some("cargo install --git https://github.com/storytold/tokencraft --locked tokencraft".to_owned());
+        }
+        "autocraft" if has(PackageManager::Pnpm) => {
+            if os == "windows" {
+                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && pnpm --dir \"$HOME/.autocraft\" install && pnpm --dir \"$HOME/.autocraft/web\" install && pnpm --dir \"$HOME/.autocraft/web\" build".to_owned());
+            }
+            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && pnpm --dir ~/.autocraft install && pnpm --dir ~/.autocraft/web install && pnpm --dir ~/.autocraft/web build".to_owned());
         }
         "autocraft" if has(PackageManager::Npm) => {
             if os == "windows" {
-                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && npm --prefix \"$HOME/.autocraft\" install".to_owned());
+                return Some("git clone https://github.com/storytold/autocraft \"$HOME/.autocraft\" && npx pnpm --dir \"$HOME/.autocraft\" install && npx pnpm --dir \"$HOME/.autocraft/web\" install && npx pnpm --dir \"$HOME/.autocraft/web\" build".to_owned());
             }
-            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && npm --prefix ~/.autocraft install".to_owned());
+            return Some("git clone https://github.com/storytold/autocraft ~/.autocraft && npx pnpm --dir ~/.autocraft install && npx pnpm --dir ~/.autocraft/web install && npx pnpm --dir ~/.autocraft/web build".to_owned());
         }
         "python" if has(PackageManager::Uv) => {
             return Some("uv python install --default".to_owned());
