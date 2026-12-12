@@ -3,3 +3,9 @@
 *.log
 .DS_Store
 Thumbs.db
+
+# Local configuration and generated runs
+.env
+.env.*
+!.env.example
+.reforge/pipelines/

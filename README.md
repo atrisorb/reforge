@@ -453,7 +453,11 @@ Shell command classification parses compound chains (`&&`, `||`, `;`, `|`, subsh
 - **De-Steganography & Injection Scanning**: Strips stealth/zero-width/BiDi/Unicode-Tag characters, scans for indirect prompt-injection patterns (including Base64-encoded payloads), and triggers a **Taint Interlock** that automatically suspends pre-approved mutations whenever injection is suspected (`off` | `standard` | `paranoid`). Also available offline at 0 tokens via `reforge defense scan <file>`.
 - **Secret Egress DLP (`host-only` | `strict` | `off-for-local`)**: Before any tool output leaves the machine to an LLM, `redact_secrets` strips active provider API keys, sensitive process env variables (including alias names), sensitive secrets loaded from `.env` files and Windows Registry, and (in `strict` mode) generic credential & PEM private key patterns.
 
+Reforge checks the HTTP(S) endpoint host to determine whether a provider runs locally. Only `localhost` and loopback IP addresses qualify for `off-for-local`. A remote Ollama server still works without a key and follows the remote redaction policy.
+
 ### 3-Stage Context Hygiene & Multi-Breakpoint Caching
+
+Token totals include cached input. The cache hit rate divides tokens read from cache by all input tokens, including cache writes. Older sessions keep their saved counters, so historical Anthropic totals can undercount cached input.
 
 - **2-Tier Cache-Stable Prompt + Env Delta Sensor**: Separates static instructions from deterministically sorted environment/connector manifests so prompt caches stay warm across turns, emitting compact `<reforge_env_delta>` updates only when host state changes.
 - **Stage 1 — Zero-Token Auto-Pruning (`/prune`)**: Masks stale bulky tool outputs into sandbox file pointers while keeping the most recent tool results and `[SEEN]` headers intact.
@@ -524,12 +528,17 @@ Global options available on every command:
 
 ## Development, Testing & Licensing Policy
 
+The streaming integration tests use a loopback HTTP server for all five protocols and require no provider accounts. Session JSON, pipeline manifests and configuration files are written to a temporary file in the destination directory and replaced after the write succeeds. Pipeline commands accept an exact run ID or a unique prefix.
+
 ```bash
-# Run full unit + integration test suite
-cargo test
+# Check formatting
+cargo fmt --all -- --check
+
+# Run unit, integration and documentation tests
+cargo test --locked
 
 # Enforce strict zero-warning lints (unsafe_code = "forbid", clippy::correctness = "deny")
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
 # Verify permissive-only dependency license policy (configured in deny.toml)
 cargo deny check licenses
