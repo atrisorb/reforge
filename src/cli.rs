@@ -896,9 +896,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     p.auth_status_label()
                 );
             }
-            let active_missing = cfg
-                .current_provider()
-                .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+            let active_missing = cfg.current_provider().is_some_and(|p| p.needs_api_key());
             if active_missing {
                 let detected = cfg.detected_cloud_providers();
                 if !detected.is_empty() {

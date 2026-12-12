@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "Universal cross-platform CLI/TUI LLM agent client specialized for software reverse engineering"
 license = "MIT"
 repository = "https://github.com/atrisorb/reforge"
-homepage = "https://github.com/atrisorb/reforge"
 readme = "README.md"
 keywords = ["cli", "tui", "llm", "agent", "reverse-engineering"]
 categories = ["command-line-utilities", "development-tools"]
@@ -35,6 +34,7 @@ serde_json = "1.0.154"
 serde-saphyr = "2.2"
 sha2 = "0.11"
 sysinfo = "0.40"
+tempfile = "3.27"
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7.20"
@@ -45,9 +45,6 @@ unicode-width = "0.2.3"
 uuid = { version = "1.29", features = ["v4", "serde"] }
 walkdir = "2.5"
 which = "8.0"
-
-[dev-dependencies]
-tempfile = "3.27"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -561,10 +561,7 @@ impl TuiApp {
             ));
         } else if let Some(ref auto) = cfg.auto_selected_provider {
             toast = Some(auto.summary());
-        } else if cfg
-            .current_provider()
-            .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none())
-        {
+        } else if cfg.current_provider().is_some_and(|p| p.needs_api_key()) {
             let detected = cfg.detected_cloud_providers();
             if !detected.is_empty() {
                 let ready: Vec<&str> = detected.iter().map(|(p, _)| p.id.as_str()).collect();
@@ -974,15 +971,47 @@ impl TuiApp {
         }
     }
 
-    /// Persist current session to disk silently.
-    pub fn persist_session(&mut self) {
-        let _ = self.session_store.save(&self.session);
-        self.sessions_cache = self.session_store.list();
+    /// Save only the active conversation and refresh its entry in the sorted picker.
+    pub fn persist_session(&mut self) -> bool {
+        let s = &self.session;
+        let path = match self.session_store.save(s) {
+            Ok(path) => path,
+            Err(err) => {
+                self.notify(format!("Could not save session: {err}"));
+                return false;
+            }
+        };
+        self.sessions_cache.retain(|item| item.id != s.id);
+        let index = self
+            .sessions_cache
+            .partition_point(|item| item.updated_at > s.updated_at);
+        self.sessions_cache.insert(
+            index,
+            SessionSummary {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                updated_at: s.updated_at,
+                model: s.model.clone(),
+                message_count: s.messages.len(),
+                path,
+            },
+        );
+        true
     }
 
     /// Start a fresh conversation inheriting current active provider/model/connectors.
     pub fn start_new_session(&mut self) {
-        self.persist_session();
+        if self.is_busy {
+            self.notify("Wait for the current turn to finish before starting a session.");
+            return;
+        }
+        if !self.persist_session() {
+            return;
+        }
+        self.reset_session();
+    }
+
+    pub(super) fn reset_session(&mut self) {
         self.session = Session::new(
             self.cfg.active_provider.clone(),
             self.cfg.current_model(),

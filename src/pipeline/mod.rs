@@ -244,19 +244,36 @@ impl PipelineStore {
     pub fn save(&self, run: &PipelineRun) -> Result<()> {
         std::fs::create_dir_all(&run.run_dir)?;
         let path = run.run_dir.join("manifest.json");
-        std::fs::write(path, serde_json::to_string_pretty(run)?)?;
+        crate::persistence::write_atomic(&path, serde_json::to_vec_pretty(run)?)?;
         Ok(())
     }
 
     /// Load a pipeline run by ID (exact or prefix match).
     ///
     /// # Errors
-    /// Returns `ReforgeError::ReEngine` if not found.
+    /// Returns `ReforgeError::ReEngine` if the ID is missing, empty or ambiguous.
     pub fn load(&self, id_or_prefix: &str) -> Result<PipelineRun> {
+        let id_or_prefix = id_or_prefix.trim();
+        if id_or_prefix.is_empty() {
+            return Err(ReforgeError::ReEngine("pipeline ID cannot be empty".into()));
+        }
+        let mut candidate = None;
+        let mut ambiguous = false;
         for run in self.list() {
-            if run.id == id_or_prefix || run.id.starts_with(id_or_prefix) {
+            if run.id == id_or_prefix {
                 return Ok(run);
             }
+            if run.id.starts_with(id_or_prefix) && candidate.replace(run).is_some() {
+                ambiguous = true;
+            }
+        }
+        if ambiguous {
+            return Err(ReforgeError::ReEngine(format!(
+                "ambiguous pipeline ID '{id_or_prefix}', specify more characters"
+            )));
+        }
+        if let Some(run) = candidate {
+            return Ok(run);
         }
         Err(ReforgeError::ReEngine(format!(
             "pipeline run '{id_or_prefix}' not found under {}",
@@ -1158,11 +1175,8 @@ fn resolve_target_path(raw: &str, cwd: &Path) -> PathBuf {
 }
 
 fn is_local_provider(cfg: &AppConfig) -> bool {
-    cfg.current_provider().is_some_and(|p| {
-        p.protocol == crate::config::ProviderProtocol::Ollama
-            || p.base_url.contains("127.0.0.1")
-            || p.base_url.contains("localhost")
-    })
+    cfg.current_provider()
+        .is_some_and(crate::config::ProviderConfig::is_local)
 }
 
 fn truncate_for_prompt(s: &str, max_bytes: usize) -> &str {
@@ -1248,6 +1262,13 @@ mod tests {
         assert!(run.run_dir.join("03-spec.md").is_file());
         assert!(run.run_dir.join("06-verify-gate.json").is_file());
 
+        assert!(store.load("").is_err());
+        assert_eq!(store.load(&run.id[..8])?.id, run.id);
+        let mut another = store.create_run(&opts);
+        another.id = format!("{}-other", &run.id[..8]);
+        another.run_dir = store.root.join(&another.id);
+        store.save(&another)?;
+        assert!(store.load(&run.id[..8]).is_err());
         let loaded = store.load(&run.id)?;
         assert_eq!(loaded.id, run.id);
         Ok(())

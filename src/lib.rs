@@ -10,6 +10,7 @@ pub mod error;
 pub mod git;
 pub mod integrations;
 pub mod llm;
+mod persistence;
 pub mod pipeline;
 pub mod re;
 pub mod session;

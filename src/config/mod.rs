@@ -150,12 +150,27 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// Whether this provider targets a local/self-hosted endpoint.
+    /// Whether this provider targets a loopback HTTP(S) endpoint.
     #[must_use]
     pub fn is_local(&self) -> bool {
-        self.protocol == ProviderProtocol::Ollama
-            || self.base_url.contains("localhost")
-            || self.base_url.contains("127.0.0.1")
+        reqwest::Url::parse(&self.base_url).ok().is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| {
+                    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })
+        })
+    }
+
+    /// Whether this protocol and endpoint require a key that has not been configured.
+    #[must_use]
+    pub fn needs_api_key(&self) -> bool {
+        self.protocol != ProviderProtocol::Ollama
+            && (self.protocol == ProviderProtocol::GoogleGemini || !self.is_local())
+            && self.resolve_api_key_detailed().is_none()
     }
 
     /// Ordered, deduplicated list of environment variable names checked for this provider:
@@ -247,7 +262,10 @@ impl ProviderConfig {
     /// Return a safe redacted summary of authentication status for UI display.
     #[must_use]
     pub fn auth_status_label(&self) -> String {
-        if self.is_local() {
+        if self.protocol == ProviderProtocol::Ollama && !self.is_local() {
+            return "Remote Ollama (no key required)".to_owned();
+        }
+        if self.is_local() && self.protocol != ProviderProtocol::GoogleGemini {
             if let Some(key) = self.resolve_api_key_detailed() {
                 if key.source == CredentialSource::InlineConfig {
                     return "Local (key set)".to_owned();
@@ -535,7 +553,7 @@ pub enum SecretRedactionMode {
     HostOnly,
     /// Redact host secrets + generic cloud/SaaS API token formats (`sk-`, `ghp_`, `AKIA`, etc.).
     Strict,
-    /// Disable redaction ONLY for localhost/Ollama providers; still applies `HostOnly` for cloud providers.
+    /// Disable redaction ONLY for loopback providers; still applies `HostOnly` for cloud providers.
     OffForLocal,
 }
 
@@ -759,6 +777,7 @@ impl AppConfig {
 
         for &priority_id in AUTO_SELECT_PRIORITY {
             if let Some(prov) = self.providers.get(priority_id)
+                && prov.protocol != ProviderProtocol::Ollama
                 && !prov.is_local()
                 && let Some(key) = prov.resolve_api_key_detailed()
             {
@@ -768,6 +787,7 @@ impl AppConfig {
         }
         for prov in self.providers.values() {
             if !seen.contains(prov.id.as_str())
+                && prov.protocol != ProviderProtocol::Ollama
                 && !prov.is_local()
                 && let Some(key) = prov.resolve_api_key_detailed()
             {
@@ -780,9 +800,7 @@ impl AppConfig {
     /// If the current active provider is a cloud provider with no resolved API key,
     /// automatically switch to the highest-priority cloud provider that DOES have a key.
     pub fn auto_select_provider_if_unconfigured(&mut self) -> Option<AutoSelectedProvider> {
-        let current_needs_key = self
-            .current_provider()
-            .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+        let current_needs_key = self.current_provider().is_some_and(|p| p.needs_api_key());
         if !current_needs_key {
             return None;
         }
@@ -1083,18 +1101,10 @@ impl AppConfig {
         let defaults = default_providers();
         let mut warnings = Vec::new();
 
-        let is_local_provider = |p: &ProviderConfig| -> bool {
-            p.protocol == ProviderProtocol::Ollama
-                || p.base_url.contains("127.0.0.1")
-                || p.base_url.contains("localhost")
-        };
-
         // 1. Check explicit active_model override when targeting a cloud provider.
         if let Some(ref active_m) = self.active_model {
             let trimmed = active_m.trim();
-            let active_is_cloud_routed = self
-                .current_provider()
-                .is_none_or(|p| !is_local_provider(p));
+            let active_is_cloud_routed = self.current_provider().is_none_or(|p| !p.is_local());
             if !trimmed.is_empty() && active_is_cloud_routed && is_legacy_or_retired_model(trimmed)
             {
                 warnings.push(ConfigMigrationWarning {
@@ -1109,7 +1119,7 @@ impl AppConfig {
 
         // 2. Check configured providers for retired defaults or stale built-in protocol/headers.
         for (id, prov) in &self.providers {
-            if is_local_provider(prov) {
+            if prov.is_local() {
                 continue;
             }
 
@@ -1398,7 +1408,7 @@ impl ConfigManager {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(cfg)?;
-        std::fs::write(&path, serialized)?;
+        crate::persistence::write_atomic(&path, serialized)?;
         match scope {
             ConfigScope::User => self.user_config_exists = true,
             ConfigScope::Project => self.project_config_exists = true,
@@ -1873,9 +1883,22 @@ mod tests {
         std::fs::create_dir_all(proj_path.parent().expect("parent exists"))?;
         std::fs::write(&proj_path, "[ui]\ntheme = \"high-contrast-dark\"\n")?;
 
-        let merged = mgr.load()?;
+        let merged = mgr.load_with_store(Arc::new(CredentialStore::default()))?;
         assert_eq!(merged.ui.theme, "high-contrast-dark");
         assert_eq!(merged.agent.max_steps_per_turn, 24);
+        let no_color = CredentialStore::from_synthetic(
+            vec![
+                ("NO_COLOR".into(), "1".into()),
+                ("REFORGE_THEME".into(), "nord".into()),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            mgr.load_with_store(Arc::new(no_color))?.ui.theme,
+            "monochrome"
+        );
         Ok(())
     }
 
@@ -1890,6 +1913,28 @@ mod tests {
         );
         assert_eq!(cfg.agent.security_profile, SecurityProfile::ReadOnly);
         assert!(cfg.set_by_key("nonexistent.key", "1").is_err());
+    }
+
+    #[test]
+    fn loopback_is_determined_by_the_endpoint_host() {
+        let mut provider = default_providers()["ollama"].clone();
+        for url in [
+            "http://LOCALHOST:9090",
+            "http://127.0.0.2",
+            "https://[::1]/v1",
+        ] {
+            provider.base_url = url.into();
+            assert!(provider.is_local());
+        }
+        for url in [
+            "https://example.org/localhost",
+            "https://localhost.example.org",
+            "invalid",
+        ] {
+            provider.base_url = url.into();
+            assert!(!provider.is_local());
+            assert!(!provider.needs_api_key());
+        }
     }
 
     #[test]

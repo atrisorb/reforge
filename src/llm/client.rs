@@ -5,7 +5,7 @@ use crate::config::{ProviderConfig, ProviderProtocol, ReasoningEffort};
 use crate::error::{ReforgeError, Result};
 use crate::llm::types::{LlmRequest, LlmResponse, StreamEvent, ToolDefinition};
 use crate::session::{ChatMessage, MessageRole, TokenUsage, ToolCall};
-use futures::StreamExt;
+use futures::{AsyncBufReadExt, StreamExt, TryStreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -59,26 +59,28 @@ impl LlmClient {
             if cancel.is_cancelled() {
                 return Err(ReforgeError::Cancelled);
             }
-            let result = match provider.protocol {
-                ProviderProtocol::OpenAiChat => {
-                    self.call_openai_chat(provider, req, tx.as_ref(), &cancel)
-                        .await
-                }
-                ProviderProtocol::OpenAiResponses => {
-                    self.call_openai_responses(provider, req, tx.as_ref(), &cancel)
-                        .await
-                }
-                ProviderProtocol::Anthropic => {
-                    self.call_anthropic(provider, req, tx.as_ref(), &cancel)
-                        .await
-                }
-                ProviderProtocol::GoogleGemini => {
-                    self.call_gemini(provider, req, tx.as_ref(), &cancel).await
-                }
-                ProviderProtocol::Ollama => {
-                    self.call_ollama(provider, req, tx.as_ref(), &cancel).await
-                }
-            };
+            let result = cancel
+                .run_until_cancelled(async {
+                    match provider.protocol {
+                        ProviderProtocol::OpenAiChat => {
+                            self.call_openai_chat(provider, req, tx.as_ref()).await
+                        }
+                        ProviderProtocol::OpenAiResponses => {
+                            self.call_openai_responses(provider, req, tx.as_ref()).await
+                        }
+                        ProviderProtocol::Anthropic => {
+                            self.call_anthropic(provider, req, tx.as_ref()).await
+                        }
+                        ProviderProtocol::GoogleGemini => {
+                            self.call_gemini(provider, req, tx.as_ref()).await
+                        }
+                        ProviderProtocol::Ollama => {
+                            self.call_ollama(provider, req, tx.as_ref()).await
+                        }
+                    }
+                })
+                .await
+                .ok_or(ReforgeError::Cancelled)?;
 
             match result {
                 Ok(resp) => return Ok(resp),
@@ -294,7 +296,6 @@ impl LlmClient {
         provider: &ProviderConfig,
         req: &LlmRequest,
         tx: Option<&UnboundedSender<StreamEvent>>,
-        cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let base = provider.base_url.trim_end_matches('/');
         let url = format!("{base}/chat/completions");
@@ -307,7 +308,7 @@ impl LlmClient {
                 HeaderValue::from_str(&format!("Bearer {key}"))
                     .map_err(|e| llm_err(provider, e.to_string()))?,
             );
-        } else if !is_local_url(base) {
+        } else if !provider.is_local() {
             return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
@@ -387,101 +388,94 @@ impl LlmClient {
             ..TokenUsage::default()
         };
         let mut finish_reason = None;
+        let mut done = false;
         let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
-        let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
-                chunk = stream.next() => chunk,
-            };
-            let Some(chunk_res) = next_chunk else {
+        let mut lines = response_lines(resp.bytes_stream().map_err(std::io::Error::other));
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| llm_err(provider, e.to_string()))?;
+            if line
+                .trim()
+                .strip_prefix("data:")
+                .is_some_and(|s| s.trim() == "[DONE]")
+            {
+                done = true;
                 break;
+            }
+            let Some(val) = stream_event(provider, &line)? else {
+                continue;
             };
-            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
 
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim().to_owned();
-                line_buf.drain(..=pos);
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let payload = payload.trim();
-                if payload.is_empty() || payload == "[DONE]" {
-                    continue;
+            if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
+                usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(usage.input_tokens);
+                usage.output_tokens = u["completion_tokens"]
+                    .as_u64()
+                    .unwrap_or(usage.output_tokens);
+                if let Some(cached) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                    usage.cache_read_tokens = cached;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(payload) else {
-                    continue;
-                };
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                }
+            }
 
-                if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
-                    usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(usage.input_tokens);
-                    usage.output_tokens = u["completion_tokens"]
-                        .as_u64()
-                        .unwrap_or(usage.output_tokens);
-                    if let Some(cached) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
-                        usage.cache_read_tokens = cached;
-                    }
+            if let Some(choice) = val["choices"].as_array().and_then(|c| c.first()) {
+                if let Some(fr) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_owned());
+                }
+                let delta = &choice["delta"];
+                if let Some(rc) = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                    && !rc.is_empty()
+                {
+                    thinking.push_str(rc);
                     if let Some(sender) = tx {
-                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                        let _ = sender.send(StreamEvent::ThinkingDelta(rc.to_owned()));
                     }
                 }
-
-                if let Some(choice) = val["choices"].as_array().and_then(|c| c.first()) {
-                    if let Some(fr) = choice["finish_reason"].as_str() {
-                        finish_reason = Some(fr.to_owned());
+                if let Some(txt) = delta["content"].as_str()
+                    && !txt.is_empty()
+                {
+                    content.push_str(txt);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
                     }
-                    let delta = &choice["delta"];
-                    if let Some(rc) = delta["reasoning_content"]
-                        .as_str()
-                        .or_else(|| delta["reasoning"].as_str())
-                        && !rc.is_empty()
-                    {
-                        thinking.push_str(rc);
-                        if let Some(sender) = tx {
-                            let _ = sender.send(StreamEvent::ThinkingDelta(rc.to_owned()));
+                }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = pending_calls
+                            .entry(idx)
+                            .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        if let Some(id) = tc["id"].as_str()
+                            && !id.is_empty()
+                        {
+                            entry.0 = id.to_owned();
                         }
-                    }
-                    if let Some(txt) = delta["content"].as_str()
-                        && !txt.is_empty()
-                    {
-                        content.push_str(txt);
-                        if let Some(sender) = tx {
-                            let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                        if let Some(name) = tc["function"]["name"].as_str() {
+                            entry.1.push_str(name);
                         }
-                    }
-                    if let Some(tcs) = delta["tool_calls"].as_array() {
-                        for tc in tcs {
-                            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                            let entry = pending_calls
-                                .entry(idx)
-                                .or_insert_with(|| (String::new(), String::new(), String::new()));
-                            if let Some(id) = tc["id"].as_str()
-                                && !id.is_empty()
-                            {
-                                entry.0 = id.to_owned();
-                            }
-                            if let Some(name) = tc["function"]["name"].as_str() {
-                                entry.1.push_str(name);
-                            }
-                            if let Some(args) = tc["function"]["arguments"].as_str() {
-                                entry.2.push_str(args);
-                            }
+                        if let Some(args) = tc["function"]["arguments"].as_str() {
+                            entry.2.push_str(args);
                         }
                     }
                 }
             }
         }
 
+        if !done && finish_reason.is_none() {
+            return Err(llm_err(
+                provider,
+                "stream ended before finish_reason or [DONE]".into(),
+            ));
+        }
         let tool_calls = pending_calls
             .into_iter()
             .filter(|(_, (_, name, _))| !name.is_empty())
             .map(|(idx, (id, name, args_str))| {
-                let arguments = serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
-                ToolCall {
+                let arguments = parse_arguments(&args_str)?;
+                Ok(ToolCall {
                     id: if id.is_empty() {
                         format!("call_{idx}")
                     } else {
@@ -490,9 +484,9 @@ impl LlmClient {
                     name,
                     arguments,
                     thought_signature: None,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(LlmResponse {
             content,
@@ -512,7 +506,6 @@ impl LlmClient {
         provider: &ProviderConfig,
         req: &LlmRequest,
         tx: Option<&UnboundedSender<StreamEvent>>,
-        cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let base = provider.base_url.trim_end_matches('/');
         let url = format!("{base}/responses");
@@ -524,7 +517,7 @@ impl LlmClient {
                 HeaderValue::from_str(&format!("Bearer {key}"))
                     .map_err(|e| llm_err(provider, e.to_string()))?,
             );
-        } else if !is_local_url(base) {
+        } else if !provider.is_local() {
             return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
@@ -623,90 +616,88 @@ impl LlmClient {
             turns: 1,
             ..TokenUsage::default()
         };
+        let mut completed = false;
         let mut pending: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-        let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
-                chunk = stream.next() => chunk,
+        let mut lines = response_lines(resp.bytes_stream().map_err(std::io::Error::other));
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| llm_err(provider, e.to_string()))?;
+            let Some(val) = stream_event(provider, &line)? else {
+                continue;
             };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim().to_owned();
-                line_buf.drain(..=pos);
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
-                    continue;
-                };
-                match val["type"].as_str().unwrap_or("") {
-                    "response.output_text.delta" => {
-                        if let Some(delta) = val["delta"].as_str() {
-                            content.push_str(delta);
-                            if let Some(sender) = tx {
-                                let _ = sender.send(StreamEvent::TextDelta(delta.to_owned()));
-                            }
-                        }
-                    }
-                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                        if let Some(delta) = val["delta"].as_str()
-                            && !delta.is_empty()
-                        {
-                            thinking.push_str(delta);
-                            if let Some(sender) = tx {
-                                let _ = sender.send(StreamEvent::ThinkingDelta(delta.to_owned()));
-                            }
-                        }
-                    }
-                    "response.output_item.added" => {
-                        if val["item"]["type"].as_str() == Some("function_call") {
-                            let item_id = val["item"]["id"].as_str().unwrap_or("").to_owned();
-                            let call_id = val["item"]["call_id"]
-                                .as_str()
-                                .unwrap_or(&item_id)
-                                .to_owned();
-                            let name = val["item"]["name"].as_str().unwrap_or("").to_owned();
-                            pending.insert(item_id, (call_id, name, String::new()));
-                        }
-                    }
-                    "response.function_call_arguments.delta" => {
-                        if let Some(item_id) = val["item_id"].as_str()
-                            && let Some(delta) = val["delta"].as_str()
-                            && let Some(entry) = pending.get_mut(item_id)
-                        {
-                            entry.2.push_str(delta);
-                        }
-                    }
-                    "response.completed" => {
-                        let u = &val["response"]["usage"];
-                        usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-                        usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_read_tokens = u["input_tokens_details"]["cached_tokens"]
-                            .as_u64()
-                            .unwrap_or(0);
+            match val["type"].as_str().unwrap_or("") {
+                "response.output_text.delta" => {
+                    if let Some(delta) = val["delta"].as_str() {
+                        content.push_str(delta);
                         if let Some(sender) = tx {
-                            let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                            let _ = sender.send(StreamEvent::TextDelta(delta.to_owned()));
                         }
                     }
-                    _ => {}
                 }
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                    if let Some(delta) = val["delta"].as_str()
+                        && !delta.is_empty()
+                    {
+                        thinking.push_str(delta);
+                        if let Some(sender) = tx {
+                            let _ = sender.send(StreamEvent::ThinkingDelta(delta.to_owned()));
+                        }
+                    }
+                }
+                "response.output_item.added" => {
+                    if val["item"]["type"].as_str() == Some("function_call") {
+                        let item_id = val["item"]["id"].as_str().unwrap_or("").to_owned();
+                        let call_id = val["item"]["call_id"]
+                            .as_str()
+                            .unwrap_or(&item_id)
+                            .to_owned();
+                        let name = val["item"]["name"].as_str().unwrap_or("").to_owned();
+                        pending.insert(item_id, (call_id, name, String::new()));
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    if let Some(item_id) = val["item_id"].as_str()
+                        && let Some(delta) = val["delta"].as_str()
+                        && let Some(entry) = pending.get_mut(item_id)
+                    {
+                        entry.2.push_str(delta);
+                    }
+                }
+                "response.function_call_arguments.done" => {
+                    if let Some(item_id) = val["item_id"].as_str()
+                        && let Some(args) = val["arguments"].as_str()
+                        && let Some(entry) = pending.get_mut(item_id)
+                    {
+                        entry.2 = args.to_owned();
+                    }
+                }
+                "response.completed" => {
+                    completed = true;
+                    let u = &val["response"]["usage"];
+                    usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                    usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                    usage.cache_read_tokens = u["input_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                    }
+                }
+                _ => {}
             }
         }
 
+        if !completed {
+            return Err(llm_err(
+                provider,
+                "stream ended before response.completed".into(),
+            ));
+        }
         for (_, (call_id, name, args)) in pending {
             if !name.is_empty() {
                 tool_calls.push(ToolCall {
                     id: call_id,
                     name,
-                    arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
+                    arguments: parse_arguments(&args)?,
                     thought_signature: None,
                 });
             }
@@ -730,7 +721,6 @@ impl LlmClient {
         provider: &ProviderConfig,
         req: &LlmRequest,
         tx: Option<&UnboundedSender<StreamEvent>>,
-        cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let base = provider.base_url.trim_end_matches('/');
         let url = if base.ends_with("/v1") {
@@ -770,7 +760,7 @@ impl LlmClient {
                         .map_err(|e| llm_err(provider, e.to_string()))?,
                 );
             }
-        } else if !is_local_url(base) {
+        } else if !provider.is_local() {
             return Err(llm_err(provider, provider.missing_key_hint()));
         }
 
@@ -876,124 +866,107 @@ impl LlmClient {
         let mut reasoning: BTreeMap<usize, (usize, Value)> = BTreeMap::new();
         let mut seen_text = false;
 
-        let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
-                chunk = stream.next() => chunk,
+        let mut lines = response_lines(resp.bytes_stream().map_err(std::io::Error::other));
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| llm_err(provider, e.to_string()))?;
+            let Some(val) = stream_event(provider, &line)? else {
+                continue;
             };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim().to_owned();
-                line_buf.drain(..=pos);
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
-                    continue;
-                };
-                match val["type"].as_str().unwrap_or("") {
-                    "message_start" => {
-                        let u = &val["message"]["usage"];
-                        usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_read_tokens =
-                            u["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_write_tokens =
-                            u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                    }
-                    "content_block_start" => {
-                        let idx = val["index"].as_u64().unwrap_or(0) as usize;
-                        match val["content_block"]["type"].as_str() {
-                            Some("tool_use") => {
-                                let id =
-                                    val["content_block"]["id"].as_str().unwrap_or("").to_owned();
-                                let name = val["content_block"]["name"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_owned();
-                                blocks.insert(idx, (id, name, String::new()));
-                            }
-                            Some("text") => seen_text = true,
-                            Some("thinking" | "redacted_thinking") => {
-                                // Replayed assistant content is `[text?, tool_use...]`.
-                                let at = usize::from(seen_text) + blocks.len();
-                                reasoning.insert(idx, (at, val["content_block"].clone()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    "content_block_delta" => {
-                        let idx = val["index"].as_u64().unwrap_or(0) as usize;
-                        let delta = &val["delta"];
-                        match delta["type"].as_str().unwrap_or("") {
-                            "text_delta" => {
-                                if let Some(txt) = delta["text"].as_str() {
-                                    content.push_str(txt);
-                                    if let Some(sender) = tx {
-                                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
-                                    }
-                                }
-                            }
-                            "signature_delta" => {
-                                if let Some(sig) = delta["signature"].as_str()
-                                    && let Some((_, block)) = reasoning.get_mut(&idx)
-                                {
-                                    block["signature"] = Value::String(sig.to_owned());
-                                }
-                            }
-                            "thinking_delta" => {
-                                if let Some(th) = delta["thinking"].as_str() {
-                                    if let Some((_, block)) = reasoning.get_mut(&idx) {
-                                        let mut full =
-                                            block["thinking"].as_str().unwrap_or("").to_owned();
-                                        full.push_str(th);
-                                        block["thinking"] = Value::String(full);
-                                    }
-                                    thinking.push_str(th);
-                                    if let Some(sender) = tx {
-                                        let _ =
-                                            sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
-                                    }
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(partial) = delta["partial_json"].as_str()
-                                    && let Some(entry) = blocks.get_mut(&idx)
-                                {
-                                    entry.2.push_str(partial);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(reason) = val["delta"]["stop_reason"].as_str() {
-                            finish_reason = Some(reason.to_owned());
-                        }
-                        if let Some(out) = val["usage"]["output_tokens"].as_u64() {
-                            usage.output_tokens = out;
-                        }
-                        if let Some(sender) = tx {
-                            let _ = sender.send(StreamEvent::Usage(usage.clone()));
-                        }
-                    }
-                    "error" => {
-                        let kind = val["error"]["type"].as_str().unwrap_or("error");
-                        let msg = val["error"]["message"].as_str().unwrap_or("stream error");
-                        return Err(llm_err(provider, format!("{kind}: {msg}")));
-                    }
-                    _ => {}
+            match val["type"].as_str().unwrap_or("") {
+                "message_start" => {
+                    let u = &val["message"]["usage"];
+                    usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                    usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    usage.cache_write_tokens =
+                        u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                    usage.input_tokens = usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.cache_write_tokens);
                 }
+                "content_block_start" => {
+                    let idx = val["index"].as_u64().unwrap_or(0) as usize;
+                    match val["content_block"]["type"].as_str() {
+                        Some("tool_use") => {
+                            let id = val["content_block"]["id"].as_str().unwrap_or("").to_owned();
+                            let name = val["content_block"]["name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned();
+                            blocks.insert(idx, (id, name, String::new()));
+                        }
+                        Some("text") => seen_text = true,
+                        Some("thinking" | "redacted_thinking") => {
+                            // Replayed assistant content is `[text?, tool_use...]`.
+                            let at = usize::from(seen_text) + blocks.len();
+                            reasoning.insert(idx, (at, val["content_block"].clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = val["index"].as_u64().unwrap_or(0) as usize;
+                    let delta = &val["delta"];
+                    match delta["type"].as_str().unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(txt) = delta["text"].as_str() {
+                                content.push_str(txt);
+                                if let Some(sender) = tx {
+                                    let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                                }
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig) = delta["signature"].as_str()
+                                && let Some((_, block)) = reasoning.get_mut(&idx)
+                            {
+                                block["signature"] = Value::String(sig.to_owned());
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(th) = delta["thinking"].as_str() {
+                                if let Some((_, block)) = reasoning.get_mut(&idx) {
+                                    if !block["thinking"].is_string() {
+                                        block["thinking"] = json!("");
+                                    }
+                                    if let Value::String(full) = &mut block["thinking"] {
+                                        full.push_str(th);
+                                    }
+                                }
+                                thinking.push_str(th);
+                                if let Some(sender) = tx {
+                                    let _ = sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
+                                }
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(partial) = delta["partial_json"].as_str()
+                                && let Some(entry) = blocks.get_mut(&idx)
+                            {
+                                entry.2.push_str(partial);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "message_delta" => {
+                    if let Some(reason) = val["delta"]["stop_reason"].as_str() {
+                        finish_reason = Some(reason.to_owned());
+                    }
+                    if let Some(out) = val["usage"]["output_tokens"].as_u64() {
+                        usage.output_tokens = out;
+                    }
+                    if let Some(sender) = tx {
+                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                    }
+                }
+                _ => {}
             }
         }
 
+        if finish_reason.is_none() {
+            return Err(llm_err(provider, "stream ended before stop_reason".into()));
+        }
         let reasoning_blocks = reasoning
             .into_values()
             .filter(|(_, block)| {
@@ -1006,13 +979,15 @@ impl LlmClient {
         let tool_calls = blocks
             .into_values()
             .filter(|(_, name, _)| !name.is_empty())
-            .map(|(id, name, args)| ToolCall {
-                id,
-                name,
-                arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
-                thought_signature: None,
+            .map(|(id, name, args)| {
+                Ok(ToolCall {
+                    id,
+                    name,
+                    arguments: parse_arguments(&args)?,
+                    thought_signature: None,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(LlmResponse {
             content,
@@ -1032,7 +1007,6 @@ impl LlmClient {
         provider: &ProviderConfig,
         req: &LlmRequest,
         tx: Option<&UnboundedSender<StreamEvent>>,
-        cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let Some(key) = provider.resolve_api_key() else {
             return Err(llm_err(provider, provider.missing_key_hint()));
@@ -1108,88 +1082,71 @@ impl LlmClient {
         let mut finish_reason = None;
         let mut call_counter = 0usize;
 
-        let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
-                chunk = stream.next() => chunk,
+        let mut lines = response_lines(resp.bytes_stream().map_err(std::io::Error::other));
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| llm_err(provider, e.to_string()))?;
+            let Some(val) = stream_event(provider, &line)? else {
+                continue;
             };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim().to_owned();
-                line_buf.drain(..=pos);
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(payload.trim()) else {
-                    continue;
-                };
-                if let Some(u) = val.get("usageMetadata") {
-                    usage.input_tokens =
-                        u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
-                    let cand_toks = u["candidatesTokenCount"].as_u64().unwrap_or(0);
-                    let thought_toks = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
-                    if cand_toks > 0 || thought_toks > 0 {
-                        usage.output_tokens = cand_toks.saturating_add(thought_toks);
-                    }
-                    usage.cache_read_tokens = u["cachedContentTokenCount"]
-                        .as_u64()
-                        .unwrap_or(usage.cache_read_tokens);
-                    if let Some(sender) = tx {
-                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
-                    }
+            if let Some(u) = val.get("usageMetadata") {
+                usage.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
+                let cand_toks = u["candidatesTokenCount"].as_u64().unwrap_or(0);
+                let thought_toks = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
+                if cand_toks > 0 || thought_toks > 0 {
+                    usage.output_tokens = cand_toks.saturating_add(thought_toks);
                 }
-                if let Some(cand) = val["candidates"].as_array().and_then(|c| c.first()) {
-                    if let Some(fr) = cand["finishReason"].as_str() {
-                        finish_reason = Some(fr.to_owned());
-                    }
-                    if let Some(parts) = cand["content"]["parts"].as_array() {
-                        for part in parts {
-                            let is_thought = part["thought"].as_bool() == Some(true);
-                            if let Some(txt) = part["text"].as_str()
-                                && !txt.is_empty()
-                            {
-                                if is_thought {
-                                    thinking.push_str(txt);
-                                    if let Some(sender) = tx {
-                                        let _ =
-                                            sender.send(StreamEvent::ThinkingDelta(txt.to_owned()));
-                                    }
-                                } else {
-                                    content.push_str(txt);
-                                    if let Some(sender) = tx {
-                                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
-                                    }
+                usage.cache_read_tokens = u["cachedContentTokenCount"]
+                    .as_u64()
+                    .unwrap_or(usage.cache_read_tokens);
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamEvent::Usage(usage.clone()));
+                }
+            }
+            if let Some(cand) = val["candidates"].as_array().and_then(|c| c.first()) {
+                if let Some(fr) = cand["finishReason"].as_str() {
+                    finish_reason = Some(fr.to_owned());
+                }
+                if let Some(parts) = cand["content"]["parts"].as_array() {
+                    for part in parts {
+                        let is_thought = part["thought"].as_bool() == Some(true);
+                        if let Some(txt) = part["text"].as_str()
+                            && !txt.is_empty()
+                        {
+                            if is_thought {
+                                thinking.push_str(txt);
+                                if let Some(sender) = tx {
+                                    let _ = sender.send(StreamEvent::ThinkingDelta(txt.to_owned()));
+                                }
+                            } else {
+                                content.push_str(txt);
+                                if let Some(sender) = tx {
+                                    let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
                                 }
                             }
-                            if let Some(fc) = part.get("functionCall")
-                                && let Some(name) = fc["name"].as_str()
-                            {
-                                call_counter += 1;
-                                let thought_sig = part["thoughtSignature"]
-                                    .as_str()
-                                    .or_else(|| part["thought_signature"].as_str())
-                                    .map(ToOwned::to_owned);
-                                tool_calls.push(ToolCall {
-                                    id: format!("gemini_call_{call_counter}"),
-                                    name: name.to_owned(),
-                                    arguments: fc.get("args").cloned().unwrap_or_else(|| json!({})),
-                                    thought_signature: thought_sig,
-                                });
-                            }
+                        }
+                        if let Some(fc) = part.get("functionCall")
+                            && let Some(name) = fc["name"].as_str()
+                        {
+                            call_counter += 1;
+                            let thought_sig = part["thoughtSignature"]
+                                .as_str()
+                                .or_else(|| part["thought_signature"].as_str())
+                                .map(ToOwned::to_owned);
+                            tool_calls.push(ToolCall {
+                                id: format!("gemini_call_{call_counter}"),
+                                name: name.to_owned(),
+                                arguments: fc.get("args").cloned().unwrap_or_else(|| json!({})),
+                                thought_signature: thought_sig,
+                            });
                         }
                     }
                 }
             }
         }
 
+        if finish_reason.is_none() {
+            return Err(llm_err(provider, "stream ended before finishReason".into()));
+        }
         Ok(LlmResponse {
             content,
             thinking: (!thinking.is_empty()).then_some(thinking),
@@ -1208,7 +1165,6 @@ impl LlmClient {
         provider: &ProviderConfig,
         req: &LlmRequest,
         tx: Option<&UnboundedSender<StreamEvent>>,
-        cancel: &CancellationToken,
     ) -> Result<LlmResponse> {
         let base = provider.base_url.trim_end_matches('/');
         let url = format!("{base}/api/chat");
@@ -1268,80 +1224,119 @@ impl LlmClient {
             ..TokenUsage::default()
         };
         let mut call_counter = 0usize;
-        let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-
-        loop {
-            let next_chunk = tokio::select! {
-                () = cancel.cancelled() => return Err(ReforgeError::Cancelled),
-                chunk = stream.next() => chunk,
+        let mut finish_reason = None;
+        let mut lines = response_lines(resp.bytes_stream().map_err(std::io::Error::other));
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| llm_err(provider, e.to_string()))?;
+            let Some(val) = stream_event(provider, &line)? else {
+                continue;
             };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|e| llm_err(provider, e.to_string()))?;
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim().to_owned();
-                line_buf.drain(..=pos);
-                if line.is_empty() {
-                    continue;
+            if let Some(th) = val["message"]["thinking"].as_str()
+                && !th.is_empty()
+            {
+                thinking.push_str(th);
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
                 }
-                let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Some(th) = val["message"]["thinking"].as_str()
-                    && !th.is_empty()
-                {
-                    thinking.push_str(th);
-                    if let Some(sender) = tx {
-                        let _ = sender.send(StreamEvent::ThinkingDelta(th.to_owned()));
+            }
+            if let Some(txt) = val["message"]["content"].as_str()
+                && !txt.is_empty()
+            {
+                content.push_str(txt);
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
+                }
+            }
+            if let Some(tcs) = val["message"]["tool_calls"].as_array() {
+                for tc in tcs {
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        call_counter += 1;
+                        tool_calls.push(ToolCall {
+                            id: format!("ollama_call_{call_counter}"),
+                            name: name.to_owned(),
+                            arguments: tc["function"]
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                            thought_signature: None,
+                        });
                     }
                 }
-                if let Some(txt) = val["message"]["content"].as_str()
-                    && !txt.is_empty()
-                {
-                    content.push_str(txt);
-                    if let Some(sender) = tx {
-                        let _ = sender.send(StreamEvent::TextDelta(txt.to_owned()));
-                    }
-                }
-                if let Some(tcs) = val["message"]["tool_calls"].as_array() {
-                    for tc in tcs {
-                        if let Some(name) = tc["function"]["name"].as_str() {
-                            call_counter += 1;
-                            tool_calls.push(ToolCall {
-                                id: format!("ollama_call_{call_counter}"),
-                                name: name.to_owned(),
-                                arguments: tc["function"]
-                                    .get("arguments")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({})),
-                                thought_signature: None,
-                            });
-                        }
-                    }
-                }
-                if val["done"].as_bool() == Some(true) {
-                    usage.input_tokens = val["prompt_eval_count"].as_u64().unwrap_or(0);
-                    usage.output_tokens = val["eval_count"].as_u64().unwrap_or(0);
-                    if let Some(sender) = tx {
-                        let _ = sender.send(StreamEvent::Usage(usage.clone()));
-                    }
+            }
+            if val["done"].as_bool() == Some(true) {
+                finish_reason = Some(val["done_reason"].as_str().unwrap_or("stop").to_owned());
+                usage.input_tokens = val["prompt_eval_count"].as_u64().unwrap_or(0);
+                usage.output_tokens = val["eval_count"].as_u64().unwrap_or(0);
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamEvent::Usage(usage.clone()));
                 }
             }
         }
 
+        if finish_reason.is_none() {
+            return Err(llm_err(provider, "stream ended before done".into()));
+        }
         Ok(LlmResponse {
             content,
             thinking: (!thinking.is_empty()).then_some(thinking),
             tool_calls,
             usage,
-            finish_reason: Some("stop".to_owned()),
+            finish_reason,
             ..LlmResponse::default()
         })
     }
+}
+
+// Decode UTF-8 only after assembling a complete line, including an unterminated last line.
+fn response_lines<B: AsRef<[u8]>, S: futures::Stream<Item = std::io::Result<B>> + Unpin>(
+    stream: S,
+) -> impl futures::Stream<Item = std::io::Result<String>> + Unpin {
+    futures::io::BufReader::new(stream.into_async_read()).lines()
+}
+
+fn stream_event(provider: &ProviderConfig, line: &str) -> Result<Option<Value>> {
+    let line = line.trim();
+    let payload = if provider.protocol == ProviderProtocol::Ollama {
+        line
+    } else if let Some(data) = line.strip_prefix("data:") {
+        data.trim()
+    } else {
+        return Ok(None);
+    };
+    if payload.is_empty() || payload == "[DONE]" {
+        return Ok(None);
+    }
+    let event: Value = serde_json::from_str(payload)
+        .map_err(|e| llm_err(provider, format!("invalid stream event: {e}")))?;
+    let kind = event["type"].as_str().unwrap_or_default();
+    if !event["error"].is_null()
+        || matches!(kind, "error" | "response.failed" | "response.incomplete")
+    {
+        let error = if event["error"].is_null() {
+            &event["response"]["error"]
+        } else {
+            &event["error"]
+        };
+        let message = error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .or_else(|| event["message"].as_str())
+            .or_else(|| event["response"]["incomplete_details"]["reason"].as_str())
+            .unwrap_or("stream error");
+        return Err(llm_err(
+            provider,
+            format!("{}: {message}", error["type"].as_str().unwrap_or(kind)),
+        ));
+    }
+    Ok(Some(event))
+}
+
+fn parse_arguments(raw: &str) -> Result<Value> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let object: serde_json::Map<String, Value> = serde_json::from_str(raw)?;
+    Ok(Value::Object(object))
 }
 
 fn openai_tool_schema(t: &ToolDefinition) -> Value {
@@ -1420,7 +1415,7 @@ fn parse_openai_non_streaming(
                 .unwrap_or_else(|| format!("call_{idx}"));
             let name = tc["function"]["name"].as_str().unwrap_or("").to_owned();
             let args_raw = tc["function"]["arguments"].as_str().unwrap_or("{}");
-            let arguments = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+            let arguments = parse_arguments(args_raw)?;
             if !name.is_empty() {
                 tool_calls.push(ToolCall {
                     id,
@@ -1607,10 +1602,6 @@ fn is_openai_reasoning_model(base_url: &str, model: &str) -> bool {
         || m.contains("/gpt-5")
 }
 
-fn is_local_url(url: &str) -> bool {
-    url.contains("localhost") || url.contains("127.0.0.1") || url.contains("[::1]")
-}
-
 fn is_retryable_error(err: &ReforgeError) -> bool {
     if let ReforgeError::Llm { message, .. } = err {
         return message.contains("HTTP 429")
@@ -1637,6 +1628,44 @@ fn llm_err(provider: &ProviderConfig, message: String) -> ReforgeError {
 mod tests {
     use super::*;
     use crate::session::ToolCall;
+
+    #[tokio::test]
+    async fn stream_handles_every_utf8_split_and_unterminated_tail() {
+        let bytes = "data: città 🦀\r\nlast".as_bytes();
+        for split in 1..bytes.len() {
+            let chunks = futures::stream::iter([Ok(&bytes[..split]), Ok(&bytes[split..])]);
+            let lines = response_lines(chunks)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(lines, ["data: città 🦀", "last"]);
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_are_not_replaced_with_an_empty_object() {
+        assert_eq!(parse_arguments("").unwrap(), json!({}));
+        assert_eq!(parse_arguments(r#"{"x":1}"#).unwrap(), json!({"x":1}));
+        for raw in ["{", "null", "[]"] {
+            assert!(parse_arguments(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn stream_reports_failed_and_malformed_events() {
+        let cfg = crate::config::AppConfig::default();
+        let p = &cfg.providers["openai"];
+        for line in [
+            r#"data: {"type":"response.failed","response":{"error":{"message":"failed"}}}"#,
+            "data: {",
+            r#"data: {"error":"failed"}"#,
+        ] {
+            assert!(stream_event(p, line).is_err());
+        }
+        assert!(stream_event(p, ": ping").unwrap().is_none());
+        assert!(stream_event(p, "data: [DONE]").unwrap().is_none());
+        assert!(stream_event(&cfg.providers["ollama"], r#"{"error":"failed"}"#).is_err());
+    }
 
     #[test]
     fn anthropic_replays_signed_thinking_blocks_before_their_tool_use() {

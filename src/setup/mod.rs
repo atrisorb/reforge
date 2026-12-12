@@ -381,9 +381,7 @@ pub(crate) fn run_provider_setup_section(
         )?;
     }
 
-    let active_missing = cfg
-        .current_provider()
-        .is_some_and(|p| !p.is_local() && p.resolve_api_key_detailed().is_none());
+    let active_missing = cfg.current_provider().is_some_and(|p| p.needs_api_key());
 
     if active_missing {
         let default_id = &detected_ids[0].0;

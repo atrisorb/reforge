@@ -3,7 +3,7 @@
 
 use crate::agent::defense::TaintLedger;
 use crate::config::SecurityProfile;
-use crate::error::Result;
+use crate::error::{ReforgeError, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -147,7 +147,7 @@ impl ChatMessage {
 /// Cumulative token accounting for a session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
-    /// Input/prompt tokens consumed.
+    /// Total input tokens, including cache reads and writes.
     pub input_tokens: u64,
     /// Output/completion tokens consumed.
     pub output_tokens: u64,
@@ -185,23 +185,9 @@ impl TokenUsage {
         if self.turns == 0 {
             return None;
         }
-        let denom = if self.cache_write_tokens > 0 || self.cache_read_tokens > self.input_tokens {
-            self.input_tokens
-                .saturating_add(self.cache_read_tokens)
-                .saturating_add(self.cache_write_tokens)
-        } else {
-            self.input_tokens
-        };
-        if denom == 0 {
-            return None;
-        }
-        let pct = self
-            .cache_read_tokens
-            .saturating_mul(100)
-            .checked_div(denom)
-            .unwrap_or(0)
-            .min(100);
-        Some(pct as u8)
+        let pct = (u128::from(self.cache_read_tokens) * 100)
+            .checked_div(u128::from(self.input_tokens))?;
+        Some(pct.min(100) as u8)
     }
 }
 
@@ -434,9 +420,9 @@ impl SessionStore {
     /// Returns an error if directory creation or serialization/write fails.
     pub fn save(&self, session: &Session) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.root)?;
-        let path = self.session_path(&session.id);
-        let data = serde_json::to_string_pretty(session)?;
-        std::fs::write(&path, data)?;
+        let path = self.session_path(&session.id)?;
+        let data = serde_json::to_vec_pretty(session)?;
+        crate::persistence::write_atomic(&path, data)?;
         Ok(path)
     }
 
@@ -445,9 +431,15 @@ impl SessionStore {
     /// # Errors
     /// Returns an error if the session file does not exist or is invalid JSON.
     pub fn load(&self, id: &str) -> Result<Session> {
-        let path = self.session_path(id);
+        let path = self.session_path(id)?;
         let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        let session: Session = serde_json::from_str(&raw)?;
+        if session.id != id {
+            return Err(ReforgeError::Session(
+                "session ID does not match filename".into(),
+            ));
+        }
+        Ok(session)
     }
 
     /// Delete a session by ID.
@@ -455,9 +447,11 @@ impl SessionStore {
     /// # Errors
     /// Returns an error if removal fails.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let path = self.session_path(id);
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        let path = self.session_path(id)?;
+        if let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
         }
         Ok(())
     }
@@ -474,8 +468,8 @@ impl SessionStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = std::fs::read_to_string(&path)
-                && let Ok(sess) = serde_json::from_str::<Session>(&raw)
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(sess) = self.load(id)
             {
                 items.push(SessionSummary {
                     id: sess.id,
@@ -505,8 +499,11 @@ impl SessionStore {
         Ok(())
     }
 
-    fn session_path(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{id}.json"))
+    fn session_path(&self, id: &str) -> Result<PathBuf> {
+        if Uuid::try_parse(id).is_err() {
+            return Err(ReforgeError::Session("expected a session UUID".into()));
+        }
+        Ok(self.root.join(format!("{id}.json")))
     }
 }
 
@@ -514,6 +511,39 @@ impl SessionStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn cache_ratio_uses_total_input_without_overflow() {
+        let mut usage = TokenUsage::default();
+        assert_eq!(usage.cache_hit_ratio_pct(), None);
+        usage.add(&TokenUsage {
+            input_tokens: 100,
+            cache_read_tokens: 70,
+            cache_write_tokens: 20,
+            turns: 1,
+            ..Default::default()
+        });
+        assert_eq!(usage.cache_hit_ratio_pct(), Some(70));
+        usage.cache_read_tokens = u64::MAX;
+        usage.input_tokens = u64::MAX;
+        assert_eq!(usage.cache_hit_ratio_pct(), Some(100));
+    }
+
+    #[test]
+    fn mismatched_session_is_neither_loaded_nor_listed() -> Result<()> {
+        let dir = tempdir()?;
+        let store = SessionStore::new(dir.path().into());
+        let session = Session::new("local", "demo", SecurityProfile::Assisted, BTreeSet::new());
+        let path = store.save(&session)?;
+        let other = Uuid::new_v4().to_string();
+        std::fs::rename(path, store.session_path(&other)?)?;
+        assert!(store.load(&other).is_err());
+        assert!(store.list().is_empty());
+        assert!(store.delete("").is_err());
+        store.delete(&other)?;
+        store.delete(&other)?;
+        Ok(())
+    }
 
     #[test]
     fn session_roundtrip_and_connector_toggle() -> Result<()> {

@@ -167,12 +167,13 @@ pub async fn run_tui(
         }
     };
 
-    app.persist_session();
+    let save_result = app.session_store.save(&app.session);
     let _ = terminal.show_cursor();
     drop(terminal);
     drop(_cleanup_guard);
 
     loop_result?;
+    save_result?;
     Ok((app.launch_setup_after_exit, app.cfg_mgr, app.cfg))
 }
 
@@ -373,9 +374,10 @@ fn handle_key_event(
                 if app.is_busy {
                     if let Some(ref cancel) = app.cancel_token {
                         cancel.cancel();
+                        app.notify("Cancelling agent turn…");
+                    } else {
+                        app.notify("Wait for the current operation to finish.");
                     }
-                    app.is_busy = false;
-                    app.notify("Cancelled active agent turn.");
                 } else {
                     app.should_quit = true;
                 }
@@ -459,9 +461,10 @@ fn handle_key_event(
         KeyCode::Esc if app.is_busy => {
             if let Some(ref cancel) = app.cancel_token {
                 cancel.cancel();
+                app.notify("Cancelling agent turn…");
+            } else {
+                app.notify("Wait for the current operation to finish.");
             }
-            app.is_busy = false;
-            app.notify("Cancelled running agent turn.");
             return;
         }
         _ => {}
@@ -979,7 +982,7 @@ fn execute_slash_command(
                     .providers
                     .values()
                     .map(|p| {
-                        let ready = p.is_local() || p.resolve_api_key_detailed().is_some();
+                        let ready = !p.needs_api_key();
                         if ready {
                             format!("*{}", p.id)
                         } else {
@@ -1867,6 +1870,17 @@ fn handle_sessions_key(app: &mut TuiApp, key: KeyEvent) {
         }
         KeyCode::Enter => {
             if let Some(summary) = app.sessions_cache.get(app.session_list_idx).cloned() {
+                if app.is_busy {
+                    app.notify("Wait for the current turn to finish before switching sessions.");
+                    return;
+                }
+                if summary.id == app.session.id {
+                    app.active_tab = ActiveTab::Chat;
+                    return;
+                }
+                if !app.persist_session() {
+                    return;
+                }
                 match app.session_store.load(&summary.id) {
                     Ok(loaded) => {
                         app.session = loaded;
@@ -1897,8 +1911,19 @@ fn handle_sessions_key(app: &mut TuiApp, key: KeyEvent) {
         }
         KeyCode::Char('d') => {
             if let Some(summary) = app.sessions_cache.get(app.session_list_idx).cloned() {
-                let _ = app.session_store.delete(&summary.id);
-                app.sessions_cache = app.session_store.list();
+                let active = summary.id == app.session.id;
+                if active && app.is_busy {
+                    app.notify("Wait for the current turn to finish before deleting this session.");
+                    return;
+                }
+                if let Err(err) = app.session_store.delete(&summary.id) {
+                    app.notify(format!("Could not delete session: {err}"));
+                    return;
+                }
+                if active {
+                    app.reset_session();
+                }
+                app.sessions_cache.remove(app.session_list_idx);
                 app.session_list_idx = app.session_list_idx.saturating_sub(1);
                 app.notify(format!("Deleted session '{}'.", summary.title));
             }

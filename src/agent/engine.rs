@@ -18,10 +18,10 @@ use crate::agent::tools::{
     ToolContext, classify_tool_call, collect_tool_definitions_for_profile, execute_tool,
 };
 use crate::awareness::{EnvironmentFingerprint, build_prompt_assembly};
-use crate::config::{AppConfig, ProviderProtocol};
+use crate::config::{AppConfig, ProviderConfig};
 use crate::connectors::ConnectorRegistry;
 use crate::error::{ReforgeError, Result};
-use crate::llm::{LlmClient, LlmRequest, StreamEvent};
+use crate::llm::{LlmClient, LlmRequest, LlmResponse, StreamEvent};
 use crate::re::{EnvironmentProbe, SandboxManager};
 use crate::session::{ChatMessage, Session, TokenUsage};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -118,6 +118,33 @@ impl AgentEngine {
         &self.llm
     }
 
+    // Drain every delta before returning, including on failure or context recovery.
+    // Only the caller publishes cumulative usage after a successful completion.
+    async fn stream_turn(
+        &self,
+        provider: &ProviderConfig,
+        request: &LlmRequest,
+        events: &UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<LlmResponse> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let response = self
+            .llm
+            .complete(provider, request, Some(tx), cancel.clone());
+        let forward = async {
+            while let Some(event) = rx.recv().await {
+                let event = match event {
+                    StreamEvent::TextDelta(text) => AgentEvent::TextDelta(text),
+                    StreamEvent::ThinkingDelta(text) => AgentEvent::ThinkingDelta(text),
+                    StreamEvent::Usage(_) => continue,
+                };
+                let _ = events.send(event);
+            }
+        };
+        let (result, ()) = tokio::join!(response, forward);
+        result
+    }
+
     /// Run a complete agentic turn (potentially spanning multiple tool-calling steps)
     /// for the latest user message already pushed into `session`.
     ///
@@ -141,10 +168,7 @@ impl AgentEngine {
             .ok_or_else(|| ReforgeError::Config("no LLM provider configured".to_owned()))?
             .clone();
 
-        let is_local_provider = provider.protocol == ProviderProtocol::Ollama
-            || provider.base_url.contains("localhost")
-            || provider.base_url.contains("127.0.0.1")
-            || provider.base_url.contains("[::1]");
+        let is_local_provider = provider.is_local();
 
         let tool_ctx = ToolContext {
             cwd: env.cwd.clone(),
@@ -269,29 +293,7 @@ impl AgentEngine {
                 enable_prompt_caching: cfg.agent.prompt_caching,
             };
 
-            let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
-            let fwd_tx = event_tx.clone();
-            let forwarder = tokio::spawn(async move {
-                while let Some(ev) = stream_rx.recv().await {
-                    match ev {
-                        StreamEvent::TextDelta(t) => {
-                            let _ = fwd_tx.send(AgentEvent::TextDelta(t));
-                        }
-                        StreamEvent::ThinkingDelta(t) => {
-                            let _ = fwd_tx.send(AgentEvent::ThinkingDelta(t));
-                        }
-                        StreamEvent::Usage(u) => {
-                            let _ = fwd_tx.send(AgentEvent::UsageUpdated(u));
-                        }
-                    }
-                }
-            });
-
-            let resp = match self
-                .llm
-                .complete(&provider, &req, Some(stream_tx), cancel.clone())
-                .await
-            {
+            let resp = match self.stream_turn(&provider, &req, &event_tx, &cancel).await {
                 Ok(r) => r,
                 Err(err) if is_context_overflow_error(&err) && session.messages.len() > 4 => {
                     // Graceful 1-shot recovery from provider context_length_exceeded HTTP 400.
@@ -302,34 +304,11 @@ impl AgentEngine {
                     )));
                     let mut retry_req = req;
                     retry_req.messages = session.messages.clone();
-                    let (retry_tx, mut retry_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
-                    let fwd2 = event_tx.clone();
-                    let retry_fwd = tokio::spawn(async move {
-                        while let Some(ev) = retry_rx.recv().await {
-                            match ev {
-                                StreamEvent::TextDelta(t) => {
-                                    let _ = fwd2.send(AgentEvent::TextDelta(t));
-                                }
-                                StreamEvent::ThinkingDelta(t) => {
-                                    let _ = fwd2.send(AgentEvent::ThinkingDelta(t));
-                                }
-                                StreamEvent::Usage(u) => {
-                                    let _ = fwd2.send(AgentEvent::UsageUpdated(u));
-                                }
-                            }
-                        }
-                    });
-                    let retry_res = self
-                        .llm
-                        .complete(&provider, &retry_req, Some(retry_tx), cancel.clone())
-                        .await?;
-                    let _ = retry_fwd.await;
-                    retry_res
+                    self.stream_turn(&provider, &retry_req, &event_tx, &cancel)
+                        .await?
                 }
                 Err(err) => return Err(err),
             };
-            let _ = forwarder.await;
 
             session.usage.add(&resp.usage);
             let _ = event_tx.send(AgentEvent::UsageUpdated(session.usage.clone()));
