@@ -7,10 +7,10 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -187,7 +187,11 @@ impl EnvironmentProbe {
             let handles: Vec<_> = catalog
                 .iter()
                 .map(|entry| {
-                    let (dw, os, pms) = (dw_local.as_deref(), os.as_str(), package_managers.as_slice());
+                    let (dw, os, pms) = (
+                        dw_local.as_deref(),
+                        os.as_str(),
+                        package_managers.as_slice(),
+                    );
                     let idx: &PathIndex = &path_index;
                     scope.spawn(move || probe_entry(entry, dw, idx, probe_versions, os, pms))
                 })
@@ -221,19 +225,16 @@ impl EnvironmentProbe {
     pub fn reprobe_tool(&self, id: &str) -> Option<ToolProbeStatus> {
         invalidate_detection_cache();
         let dw_local = crate::integrations::DriftwatchBridge::discover().server_js_path;
-        tool_catalog()
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| {
-                probe_entry(
-                    e,
-                    dw_local.as_deref(),
-                    &PathIndex::from_env(),
-                    true,
-                    &self.os,
-                    &self.package_managers,
-                )
-            })
+        tool_catalog().iter().find(|e| e.id == id).map(|e| {
+            probe_entry(
+                e,
+                dw_local.as_deref(),
+                &PathIndex::from_env(),
+                true,
+                &self.os,
+                &self.package_managers,
+            )
+        })
     }
 
     /// Refresh detected package managers from scratch (e.g. after installing `cargo`,
@@ -859,10 +860,11 @@ struct PathIndex {
 
 impl PathIndex {
     fn from_env() -> Self {
-        let pathext =
-            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
         Self::from_dirs(
-            std::env::var_os("PATH").iter().flat_map(std::env::split_paths),
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
             &pathext,
             cfg!(windows),
         )
@@ -1005,7 +1007,13 @@ fn probe_entry(
         || registered_tool_paths(entry),
         |p| probe_tool_version(p, entry.version_args),
     );
-    build_status(entry, installed_path, installed_version, os, package_managers)
+    build_status(
+        entry,
+        installed_path,
+        installed_version,
+        os,
+        package_managers,
+    )
 }
 
 /// Several copies can be registered (say Blender 3.6 and 5.3 in two custom folders) and
@@ -1031,7 +1039,13 @@ fn prefer_new_enough_copy(
         .filter(|p| Some(p) != found.as_ref())
         .filter_map(|p| probe(&p).map(|v| (p, v)))
         .filter(|(_, v)| semver_ge(v, min))
-        .reduce(|best, cand| if semver_ge(&best.1, &cand.1) { best } else { cand });
+        .reduce(|best, cand| {
+            if semver_ge(&best.1, &cand.1) {
+                best
+            } else {
+                cand
+            }
+        });
     match best {
         Some((path, version)) => (Some(path), Some(version)),
         None => (found, found_version),
@@ -1071,7 +1085,10 @@ fn build_status(
 /// True when `dir` is a per-user `...\Microsoft\WindowsApps` folder, where Windows keeps
 /// the execution aliases of MSIX / Store packages.
 fn is_windows_apps_dir(dir: &Path) -> bool {
-    let mut parts = dir.components().rev().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+    let mut parts = dir
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
     parts.next().as_deref() == Some("windowsapps") && parts.next().as_deref() == Some("microsoft")
 }
 
@@ -1108,9 +1125,8 @@ fn is_app_execution_alias(p: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     p.parent().is_some_and(is_windows_apps_dir)
-        && std::fs::symlink_metadata(p).is_ok_and(|m| {
-            !m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        })
+        && std::fs::symlink_metadata(p)
+            .is_ok_and(|m| !m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 #[cfg(not(windows))]
@@ -1264,9 +1280,8 @@ fn resolve_tool_path(
                     }
                 }
                 if let Some(ref h) = home {
-                    extra_paths.push(
-                        h.join(r"scoop\apps\ghidra\current\support\analyzeHeadless.bat"),
-                    );
+                    extra_paths
+                        .push(h.join(r"scoop\apps\ghidra\current\support\analyzeHeadless.bat"));
                 }
             }
             "llvm-objdump" => {
@@ -1349,7 +1364,13 @@ fn resolve_tool_path(
         if let Some(ref h) = home {
             for bin in entry.binaries {
                 let app = bin.to_ascii_lowercase();
-                extra_paths.push(h.join("scoop").join("apps").join(app).join("current").join(format!("{bin}.exe")));
+                extra_paths.push(
+                    h.join("scoop")
+                        .join("apps")
+                        .join(app)
+                        .join("current")
+                        .join(format!("{bin}.exe")),
+                );
             }
         }
         // MSIX / Store packages expose their executables as aliases here.
@@ -1415,7 +1436,9 @@ fn resolve_tool_path(
                 ));
             }
             "godot" => {
-                extra_paths.push(PathBuf::from("/Applications/Godot.app/Contents/MacOS/Godot"));
+                extra_paths.push(PathBuf::from(
+                    "/Applications/Godot.app/Contents/MacOS/Godot",
+                ));
             }
             "dolphin" => extra_paths.push(PathBuf::from(
                 "/Applications/Dolphin.app/Contents/MacOS/Dolphin",
@@ -1590,7 +1613,11 @@ fn latest_subdir_binary(
 /// starts with `pkg_prefix` (both lowercase), looking at most two levels deep.
 fn winget_package_binary(local_app: &Path, pkg_prefix: &str, exe_prefix: &str) -> Option<PathBuf> {
     fn find_exe(dir: &Path, exe_prefix: &str, depth: u8) -> Option<PathBuf> {
-        let entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         let hit = entries.iter().find(|p| {
             p.is_file()
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -1622,7 +1649,9 @@ fn winget_package_binary(local_app: &Path, pkg_prefix: &str, exe_prefix: &str) -
         })
         .collect();
     pkgs.sort();
-    pkgs.into_iter().rev().find_map(|p| find_exe(&p, exe_prefix, 2))
+    pkgs.into_iter()
+        .rev()
+        .find_map(|p| find_exe(&p, exe_prefix, 2))
 }
 
 /// Executable location, relative to an app's registered install folder, for tools whose
@@ -1709,7 +1738,10 @@ fn read_windows_install_index() -> WindowsInstallIndex {
             let Ok(app) = key.open(&name) else {
                 continue;
             };
-            let location = app.get_string("InstallLocation").ok().map(|v| PathBuf::from(clean(&v)));
+            let location = app
+                .get_string("InstallLocation")
+                .ok()
+                .map(|v| PathBuf::from(clean(&v)));
             let icon_dir = app
                 .get_string("DisplayIcon")
                 .ok()
@@ -1734,13 +1766,16 @@ fn read_windows_install_index() -> WindowsInstallIndex {
             if let Ok(exe) = key.open(&name).and_then(|k| k.get_string("")) {
                 let exe = clean(&exe);
                 if !exe.is_empty() {
-                    index.app_paths.push((name.to_ascii_lowercase(), PathBuf::from(exe)));
+                    index
+                        .app_paths
+                        .push((name.to_ascii_lowercase(), PathBuf::from(exe)));
                 }
             }
         }
     }
 
-    let machine_env = LOCAL_MACHINE.open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
+    let machine_env =
+        LOCAL_MACHINE.open(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
     let user_env = CURRENT_USER.open("Environment");
     for value in [machine_env, user_env]
         .into_iter()
@@ -1768,7 +1803,11 @@ fn display_icon_dir(value: &str) -> Option<PathBuf> {
         match value.rsplit_once(',') {
             Some((file, idx))
                 if !idx.trim().is_empty()
-                    && idx.trim().trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) =>
+                    && idx
+                        .trim()
+                        .trim_start_matches('-')
+                        .chars()
+                        .all(|c| c.is_ascii_digit()) =>
             {
                 file
             }
@@ -2077,11 +2116,7 @@ fn home_dir_arg(rel: &str, os: &str) -> String {
 /// Resolve the cleanest cross-platform install command for `tool_id` given
 /// the host OS and detected package managers.
 #[must_use]
-pub fn resolve_install_command(
-    tool_id: &str,
-    os: &str,
-    pms: &[PackageManager],
-) -> Option<String> {
+pub fn resolve_install_command(tool_id: &str, os: &str, pms: &[PackageManager]) -> Option<String> {
     let has = |pm: PackageManager| pms.contains(&pm);
 
     // Universal language / cross-platform tool installers
@@ -2117,7 +2152,10 @@ pub fn resolve_install_command(
             return Some(format!("{clone} && pnpm --dir {dir} install"));
         }
         "craft-launcher" if has(PackageManager::Cargo) => {
-            return Some("cargo install --git https://github.com/storytold/craft-launcher --locked".to_owned());
+            return Some(
+                "cargo install --git https://github.com/storytold/craft-launcher --locked"
+                    .to_owned(),
+            );
         }
         "craft-anything" if has(PackageManager::Cargo) => {
             let clone = clone_once(
@@ -2129,7 +2167,9 @@ pub fn resolve_install_command(
             return Some(format!("{clone} && cargo install --path {dir}"));
         }
         "indd-utils" if has(PackageManager::Cargo) => {
-            return Some("cargo install --git https://github.com/storytold/indd-utils --locked".to_owned());
+            return Some(
+                "cargo install --git https://github.com/storytold/indd-utils --locked".to_owned(),
+            );
         }
         "python" if has(PackageManager::Uv) => {
             return Some("uv python install --default".to_owned());
@@ -2474,7 +2514,10 @@ mod tests {
         assert_eq!(dir(r"C:\App\app.exe,-101"), Some(PathBuf::from(r"C:\App")));
         assert_eq!(dir(r#""C:\a,b\app.exe",0"#), Some(PathBuf::from(r"C:\a,b")));
         assert_eq!(dir(r"C:\a,b\app.exe"), Some(PathBuf::from(r"C:\a,b")));
-        assert_eq!(dir(r"  C:\Program Files\qemu\qemu-uninstall.exe "), Some(PathBuf::from(r"C:\Program Files\qemu")));
+        assert_eq!(
+            dir(r"  C:\Program Files\qemu\qemu-uninstall.exe "),
+            Some(PathBuf::from(r"C:\Program Files\qemu"))
+        );
         assert_eq!(dir("app.ico"), None);
         assert_eq!(dir(""), None);
     }
@@ -2503,8 +2546,10 @@ mod tests {
             assert_eq!(idx.resolved.get("python3"), None);
             assert_eq!(idx.resolved.get("unityhub"), Some(&other));
 
-            std::fs::create_dir_all(apps.join("PythonSoftwareFoundation.Python.3.14_qbz5n2kfra8p0"))
-                .expect("mkdir");
+            std::fs::create_dir_all(
+                apps.join("PythonSoftwareFoundation.Python.3.14_qbz5n2kfra8p0"),
+            )
+            .expect("mkdir");
             assert!(!is_store_python_stub(&python));
             assert!(is_launchable_file(&python));
         }
@@ -2530,9 +2575,15 @@ mod tests {
         };
         let slow = which::which(bin).expect("slow helper on PATH");
         let started = Instant::now();
-        assert_eq!(run_with_timeout(&slow, args, Duration::from_millis(300)), None);
+        assert_eq!(
+            run_with_timeout(&slow, args, Duration::from_millis(300)),
+            None
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(run_with_timeout(Path::new("no-such-binary-42"), &[], Duration::from_secs(1)), None);
+        assert_eq!(
+            run_with_timeout(Path::new("no-such-binary-42"), &[], Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]
@@ -2548,7 +2599,11 @@ mod tests {
         let norm = |p: Option<PathBuf>| {
             p.map(|p| {
                 let s = p.to_string_lossy().replace('/', "\\");
-                if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+                if cfg!(windows) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                }
             })
         };
         norm(a) == norm(b)
@@ -2565,14 +2620,19 @@ mod tests {
         if cfg!(windows) {
             // Case and extension are irrelevant on Windows, exactly as for `which`.
             assert!(idx.which("CARGO.EXE").is_some());
-            assert!(same_path(idx.which("CARGO.EXE"), which::which("CARGO.EXE").ok()));
+            assert!(same_path(
+                idx.which("CARGO.EXE"),
+                which::which("CARGO.EXE").ok()
+            ));
         }
         // Every catalog binary and package manager resolves like `which` does.
         let extra = [
             "winget", "scoop", "choco", "brew", "apt", "dnf", "pacman", "cargo", "pnpm", "npm",
             "dotnet", "uv", "pip", "pwsh", "git", "node", "sqlite3",
         ];
-        let catalog_bins = tool_catalog().iter().flat_map(|e| e.binaries.iter().copied());
+        let catalog_bins = tool_catalog()
+            .iter()
+            .flat_map(|e| e.binaries.iter().copied());
         for bin in catalog_bins.chain(extra) {
             // Like `which`, except that the Store's Python placeholder is skipped.
             let expected = which::which_all(bin)
@@ -2626,7 +2686,10 @@ mod tests {
     fn percent_vars_expand_from_the_environment() {
         let home = std::env::var("PATH").expect("PATH is set");
         assert_eq!(expand_percent_vars(r"%PATH%\bin"), format!(r"{home}\bin"));
-        assert_eq!(expand_percent_vars(r"C:\x\%NO_SUCH_VAR_42%\y"), r"C:\x\%NO_SUCH_VAR_42%\y");
+        assert_eq!(
+            expand_percent_vars(r"C:\x\%NO_SUCH_VAR_42%\y"),
+            r"C:\x\%NO_SUCH_VAR_42%\y"
+        );
         assert_eq!(expand_percent_vars("100%"), "100%");
     }
 
@@ -2650,7 +2713,10 @@ mod tests {
             Some("winget install --id mitmproxy.mitmproxy -e --source winget")
         );
         // Radare2 has no official winget-pkgs ID; must fall through cleanly to Scoop or Choco.
-        assert_eq!(resolve_install_command("radare2", "windows", &win_winget), None);
+        assert_eq!(
+            resolve_install_command("radare2", "windows", &win_winget),
+            None
+        );
         assert_eq!(
             resolve_install_command(
                 "radare2",
@@ -2690,7 +2756,11 @@ mod tests {
             resolve_install_command(
                 "dolphin",
                 "windows",
-                &[PackageManager::Winget, PackageManager::Scoop, PackageManager::Choco]
+                &[
+                    PackageManager::Winget,
+                    PackageManager::Scoop,
+                    PackageManager::Choco
+                ]
             )
             .as_deref(),
             Some("scoop bucket add games; scoop install games/dolphin")
@@ -2763,33 +2833,79 @@ mod tests {
         let r = |id: &str, os: &str, pms: &[PackageManager]| resolve_install_command(id, os, pms);
 
         // macOS: Homebrew formulae and casks.
-        assert_eq!(r("rg", "macos", &[Brew]).as_deref(), Some("brew install ripgrep"));
-        assert_eq!(r("blender", "macos", &[Brew]).as_deref(), Some("brew install --cask blender"));
-        assert_eq!(r("ipsw", "macos", &[Brew]).as_deref(), Some("brew install blacktop/tap/ipsw"));
+        assert_eq!(
+            r("rg", "macos", &[Brew]).as_deref(),
+            Some("brew install ripgrep")
+        );
+        assert_eq!(
+            r("blender", "macos", &[Brew]).as_deref(),
+            Some("brew install --cask blender")
+        );
+        assert_eq!(
+            r("ipsw", "macos", &[Brew]).as_deref(),
+            Some("brew install blacktop/tap/ipsw")
+        );
         assert_eq!(r("rg", "macos", &[]), None);
         // Linux package managers are never offered on macOS.
         assert_eq!(r("rg", "macos", &[Apt, Dnf, Pacman]), None);
 
         // Linux: apt first, then dnf, then pacman, then Linuxbrew.
-        assert_eq!(r("fd", "linux", &[Apt, Dnf, Pacman]).as_deref(), Some("sudo apt-get install -y fd-find"));
-        assert_eq!(r("adb", "linux", &[Dnf, Pacman]).as_deref(), Some("sudo dnf install -y android-tools"));
-        assert_eq!(r("qemu", "linux", &[Pacman]).as_deref(), Some("sudo pacman -S --needed qemu-full"));
+        assert_eq!(
+            r("fd", "linux", &[Apt, Dnf, Pacman]).as_deref(),
+            Some("sudo apt-get install -y fd-find")
+        );
+        assert_eq!(
+            r("adb", "linux", &[Dnf, Pacman]).as_deref(),
+            Some("sudo dnf install -y android-tools")
+        );
+        assert_eq!(
+            r("qemu", "linux", &[Pacman]).as_deref(),
+            Some("sudo pacman -S --needed qemu-full")
+        );
         // apt has no rustup package: the next manager that has one answers.
-        assert_eq!(r("cargo", "linux", &[Apt, Pacman]).as_deref(), Some("sudo pacman -S --needed rustup"));
-        assert_eq!(r("rg", "linux", &[Brew]).as_deref(), Some("brew install ripgrep"));
+        assert_eq!(
+            r("cargo", "linux", &[Apt, Pacman]).as_deref(),
+            Some("sudo pacman -S --needed rustup")
+        );
+        assert_eq!(
+            r("rg", "linux", &[Brew]).as_deref(),
+            Some("brew install ripgrep")
+        );
         // Casks are macOS-only: Linuxbrew gets no recipe for GUI apps.
         assert_eq!(r("blender", "linux", &[Brew]), None);
         assert_eq!(r("ghidra", "linux", &[Brew]), None);
-        assert_eq!(r("ghidra", "linux", &[Pacman, Brew]).as_deref(), Some("sudo pacman -S --needed ghidra"));
+        assert_eq!(
+            r("ghidra", "linux", &[Pacman, Brew]).as_deref(),
+            Some("sudo pacman -S --needed ghidra")
+        );
         // winget / scoop never apply off Windows.
-        assert_eq!(r("jadx", "linux", &[PackageManager::Winget, PackageManager::Scoop]), None);
+        assert_eq!(
+            r(
+                "jadx",
+                "linux",
+                &[PackageManager::Winget, PackageManager::Scoop]
+            ),
+            None
+        );
         // Cross-platform installers win over the system package manager.
-        assert_eq!(r("python", "linux", &[Apt, Uv]).as_deref(), Some("uv python install --default"));
-        assert_eq!(r("binwalk", "linux", &[Cargo]).as_deref(), Some("cargo install binwalk"));
-        assert_eq!(r("binwalk", "linux", &[Apt, Cargo]).as_deref(), Some("sudo apt-get install -y binwalk"));
+        assert_eq!(
+            r("python", "linux", &[Apt, Uv]).as_deref(),
+            Some("uv python install --default")
+        );
+        assert_eq!(
+            r("binwalk", "linux", &[Cargo]).as_deref(),
+            Some("cargo install binwalk")
+        );
+        assert_eq!(
+            r("binwalk", "linux", &[Apt, Cargo]).as_deref(),
+            Some("sudo apt-get install -y binwalk")
+        );
         // Unix recipes use `~`, never PowerShell's `$HOME` / `2>$null`.
         let dw = r("driftwatch", "macos", &[PackageManager::Npm]).expect("driftwatch macOS recipe");
-        assert!(dw.contains("~/.driftwatch") && !dw.contains("$HOME") && !dw.contains("$null"), "{dw}");
+        assert!(
+            dw.contains("~/.driftwatch") && !dw.contains("$HOME") && !dw.contains("$null"),
+            "{dw}"
+        );
     }
 
     #[test]
@@ -2804,7 +2920,11 @@ mod tests {
         std::fs::write(&not_a_dir, b"").expect("write");
 
         // Unix rules: every entry name, lowercased; no PATHEXT, nothing resolved here.
-        let idx = PathIndex::from_dirs([bin.clone(), tmp.path().join("missing")].into_iter(), ".EXE", false);
+        let idx = PathIndex::from_dirs(
+            [bin.clone(), tmp.path().join("missing")].into_iter(),
+            ".EXE",
+            false,
+        );
         assert!(!idx.windows && idx.resolved.is_empty());
         let mut names: Vec<&str> = idx.names.iter().map(String::as_str).collect();
         names.sort_unstable();
@@ -2813,20 +2933,31 @@ mod tests {
         assert!(!idx.incomplete);
         // Names no directory has are answered without asking `which`.
         assert_eq!(idx.which("definitely-not-a-real-binary-42"), None);
-        assert_eq!(idx.which("cargo"), None, "cargo's folder is not in this snapshot");
+        assert_eq!(
+            idx.which("cargo"),
+            None,
+            "cargo's folder is not in this snapshot"
+        );
 
         // A PATH entry that exists but cannot be listed makes the snapshot incomplete,
         // and then misses fall back to `which` on the real PATH.
         let partial = PathIndex::from_dirs([not_a_dir, bin].into_iter(), "", false);
         assert!(partial.incomplete);
-        assert!(same_path(partial.which("cargo"), which::which("cargo").ok()));
+        assert!(same_path(
+            partial.which("cargo"),
+            which::which("cargo").ok()
+        ));
         assert_eq!(partial.which("definitely-not-a-real-binary-42"), None);
 
         // Hits are confirmed by `which`: build the snapshot from cargo's own folder.
         let cargo = which::which("cargo").expect("cargo on PATH");
         let cargo_dir = cargo.parent().expect("cargo dir").to_path_buf();
         let real = PathIndex::from_dirs([cargo_dir].into_iter(), "", false);
-        let file = cargo.file_name().and_then(|n| n.to_str()).expect("name").to_owned();
+        let file = cargo
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("name")
+            .to_owned();
         assert!(real.names.contains(&file.to_lowercase()));
         assert!(same_path(real.which(&file), which::which(&file).ok()));
         let upper = file.to_uppercase();
@@ -2868,35 +2999,86 @@ mod tests {
 
         // Old copy found first, newer registered copy second: the newer one wins.
         let table = [("old", "3.6.1"), ("new", "5.3.0")];
-        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["old", "new"]), table_probe(&table, &asked));
+        let chosen = prefer_new_enough_copy(
+            p("old"),
+            v("3.6.1"),
+            Some("4.0.0"),
+            || cands(&["old", "new"]),
+            table_probe(&table, &asked),
+        );
         assert_eq!(chosen, (p("new"), v("5.3.0")));
         // The first hit is not asked again.
         assert_eq!(asked.get(), 1);
 
         // Two copies new enough: the highest version wins, wherever it is listed.
         let table = [("a", "4.1.0"), ("b", "5.3.0"), ("c", "4.5"), ("broken", "")];
-        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["a", "broken", "b", "c"]), table_probe(&table, &asked));
+        let chosen = prefer_new_enough_copy(
+            p("old"),
+            v("3.6.1"),
+            Some("4.0.0"),
+            || cands(&["a", "broken", "b", "c"]),
+            table_probe(&table, &asked),
+        );
         assert_eq!(chosen, (p("b"), v("5.3.0")));
         // Same version twice: the earliest registered copy is kept.
         let table = [("x", "4.2.0"), ("y", "4.2.0")];
-        let chosen = prefer_new_enough_copy(p("old"), v("1.0"), Some("4.0.0"), || cands(&["x", "y"]), table_probe(&table, &asked));
+        let chosen = prefer_new_enough_copy(
+            p("old"),
+            v("1.0"),
+            Some("4.0.0"),
+            || cands(&["x", "y"]),
+            table_probe(&table, &asked),
+        );
         assert_eq!(chosen, (p("x"), v("4.2.0")));
 
         // None new enough (or none answering): the original stays and stays outdated.
         let table = [("x", "3.0.0"), ("y", "2.9")];
-        let chosen = prefer_new_enough_copy(p("old"), v("3.6.1"), Some("4.0.0"), || cands(&["x", "y", "silent"]), table_probe(&table, &asked));
+        let chosen = prefer_new_enough_copy(
+            p("old"),
+            v("3.6.1"),
+            Some("4.0.0"),
+            || cands(&["x", "y", "silent"]),
+            table_probe(&table, &asked),
+        );
         assert_eq!(chosen, (p("old"), v("3.6.1")));
-        let entry = tool_catalog().iter().find(|e| e.min_version.is_some()).expect("entry with a minimum");
+        let entry = tool_catalog()
+            .iter()
+            .find(|e| e.min_version.is_some())
+            .expect("entry with a minimum");
         let status = build_status(entry, chosen.0, Some("0.0.1".to_owned()), "windows", &[]);
         assert!(status.needs_upgrade() && !status.is_installed());
 
         // Nothing to look for when the first hit is fine, has no version or no minimum.
         let before = asked.get();
         let never = || -> Vec<PathBuf> { panic!("candidates must not be listed") };
-        assert_eq!(prefer_new_enough_copy(p("ok"), v("4.0.0"), Some("4.0.0"), never, table_probe(&[], &asked)), (p("ok"), v("4.0.0")));
-        assert_eq!(prefer_new_enough_copy(p("ok"), None, Some("4.0.0"), never, table_probe(&[], &asked)), (p("ok"), None));
-        assert_eq!(prefer_new_enough_copy(p("ok"), v("1.0"), None, never, table_probe(&[], &asked)), (p("ok"), v("1.0")));
-        assert_eq!(prefer_new_enough_copy(None, None, Some("4.0.0"), never, table_probe(&[], &asked)), (None, None));
+        assert_eq!(
+            prefer_new_enough_copy(
+                p("ok"),
+                v("4.0.0"),
+                Some("4.0.0"),
+                never,
+                table_probe(&[], &asked)
+            ),
+            (p("ok"), v("4.0.0"))
+        );
+        assert_eq!(
+            prefer_new_enough_copy(
+                p("ok"),
+                None,
+                Some("4.0.0"),
+                never,
+                table_probe(&[], &asked)
+            ),
+            (p("ok"), None)
+        );
+        assert_eq!(
+            prefer_new_enough_copy(p("ok"), v("1.0"), None, never, table_probe(&[], &asked)),
+            (p("ok"), v("1.0"))
+        );
+        assert_eq!(
+            prefer_new_enough_copy(None, None, Some("4.0.0"), never, table_probe(&[], &asked)),
+            (None, None)
+        );
         assert_eq!(asked.get(), before);
     }
 
@@ -2913,7 +3095,8 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
             }
             path
         }
@@ -2938,7 +3121,13 @@ mod tests {
         );
         assert_eq!(chosen, (Some(new), Some("5.3.0".to_owned())));
 
-        let chosen = prefer_new_enough_copy(Some(old.clone()), first_version, Some("6.0.0"), || vec![mid], probe);
+        let chosen = prefer_new_enough_copy(
+            Some(old.clone()),
+            first_version,
+            Some("6.0.0"),
+            || vec![mid],
+            probe,
+        );
         assert_eq!(chosen, (Some(old), Some("3.6.1".to_owned())));
     }
 

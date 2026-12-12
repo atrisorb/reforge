@@ -776,7 +776,9 @@ impl LlmClient {
 
         let use_cache = req.enable_prompt_caching && provider.supports_prompt_caching;
         let mut system_blocks = Vec::new();
-        if let (Some(static_pref), Some(env_blk)) = (&req.system_static_prefix, &req.system_env_block) {
+        if let (Some(static_pref), Some(env_blk)) =
+            (&req.system_static_prefix, &req.system_env_block)
+        {
             if !static_pref.is_empty() {
                 let mut b1 = json!({ "type": "text", "text": static_pref });
                 if use_cache {
@@ -901,7 +903,8 @@ impl LlmClient {
                     "message_start" => {
                         let u = &val["message"]["usage"];
                         usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-                        usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                        usage.cache_read_tokens =
+                            u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                         usage.cache_write_tokens =
                             u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
                     }
@@ -1129,7 +1132,8 @@ impl LlmClient {
                     continue;
                 };
                 if let Some(u) = val.get("usageMetadata") {
-                    usage.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
+                    usage.input_tokens =
+                        u["promptTokenCount"].as_u64().unwrap_or(usage.input_tokens);
                     let cand_toks = u["candidatesTokenCount"].as_u64().unwrap_or(0);
                     let thought_toks = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
                     if cand_toks > 0 || thought_toks > 0 {
@@ -1155,8 +1159,8 @@ impl LlmClient {
                                 if is_thought {
                                     thinking.push_str(txt);
                                     if let Some(sender) = tx {
-                                        let _ = sender
-                                            .send(StreamEvent::ThinkingDelta(txt.to_owned()));
+                                        let _ =
+                                            sender.send(StreamEvent::ThinkingDelta(txt.to_owned()));
                                     }
                                 } else {
                                     content.push_str(txt);
@@ -1176,10 +1180,7 @@ impl LlmClient {
                                 tool_calls.push(ToolCall {
                                     id: format!("gemini_call_{call_counter}"),
                                     name: name.to_owned(),
-                                    arguments: fc
-                                        .get("args")
-                                        .cloned()
-                                        .unwrap_or_else(|| json!({})),
+                                    arguments: fc.get("args").cloned().unwrap_or_else(|| json!({})),
                                     thought_signature: thought_sig,
                                 });
                             }
@@ -1667,7 +1668,13 @@ mod tests {
             .collect();
         assert_eq!(
             types,
-            ["thinking", "text", "tool_use", "redacted_thinking", "tool_use"]
+            [
+                "thinking",
+                "text",
+                "tool_use",
+                "redacted_thinking",
+                "tool_use"
+            ]
         );
         assert_eq!(built[1]["content"][0]["signature"], "sig-1");
         assert_eq!(built[1]["content"][0]["thinking"], "plan");
@@ -1676,6 +1683,9 @@ mod tests {
     #[test]
     fn assistant_messages_without_reasoning_are_unchanged() {
         let built = build_anthropic_messages(&[ChatMessage::assistant("hi", None, vec![])], false);
-        assert_eq!(built[0]["content"], json!([{ "type": "text", "text": "hi" }]));
+        assert_eq!(
+            built[0]["content"],
+            json!([{ "type": "text", "text": "hi" }])
+        );
     }
 }

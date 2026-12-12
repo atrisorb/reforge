@@ -425,9 +425,7 @@ impl AgentEngine {
                                 }
                                 Ok(())
                             }
-                            ApprovalResponse::Deny => {
-                                Err("User denied tool execution.".to_owned())
-                            }
+                            ApprovalResponse::Deny => Err("User denied tool execution.".to_owned()),
                         }
                     }
                 };
@@ -515,11 +513,7 @@ impl AgentEngine {
                     preview,
                 });
 
-                session.push_message(ChatMessage::tool_result(
-                    tc.id,
-                    tc.name,
-                    sanitized.content,
-                ));
+                session.push_message(ChatMessage::tool_result(tc.id, tc.name, sanitized.content));
             }
 
             if step + 1 == max_steps {

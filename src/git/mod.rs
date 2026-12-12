@@ -316,7 +316,9 @@ fn validate_git_ref(raw: &str, field: &str) -> Result<String> {
     if t.starts_with('-') || t.contains('\0') || t.contains('\n') || t.contains('\r') {
         return Err(ReforgeError::ToolExecution {
             tool: "git".to_owned(),
-            message: format!("invalid git {field} `{t}` (cannot start with `-` or contain control chars)"),
+            message: format!(
+                "invalid git {field} `{t}` (cannot start with `-` or contain control chars)"
+            ),
         });
     }
     Ok(t.to_owned())
@@ -365,7 +367,9 @@ pub fn inspect_repo(cwd: &Path) -> GitSnapshot {
     let staged_stats = parse_numstat(&root, true);
 
     for (idx, line) in status_raw.lines().enumerate() {
-        if idx == 0 && let Some(header) = line.strip_prefix("## ") {
+        if idx == 0
+            && let Some(header) = line.strip_prefix("## ")
+        {
             parse_branch_header(header, &mut snap);
             continue;
         }
@@ -383,10 +387,7 @@ pub fn inspect_repo(cwd: &Path) -> GitSnapshot {
         };
 
         let untracked = x == '?' && y == '?';
-        let conflicted = matches!(
-            (x, y),
-            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
-        );
+        let conflicted = matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'));
         let staged = !untracked && !conflicted && x != ' ';
         let unstaged = !untracked && !conflicted && y != ' ';
 
@@ -463,7 +464,9 @@ pub fn quick_git_summary(cwd: &Path) -> Option<(String, usize, usize, usize)> {
     let mut untracked = 0usize;
 
     for (idx, line) in text.lines().enumerate() {
-        if idx == 0 && let Some(h) = line.strip_prefix("## ") {
+        if idx == 0
+            && let Some(h) = line.strip_prefix("## ")
+        {
             let mut tmp = GitSnapshot::default();
             parse_branch_header(h, &mut tmp);
             branch = tmp.branch;
@@ -499,10 +502,7 @@ fn parse_branch_header(header: &str, snap: &mut GitSnapshot) {
         return;
     }
     if header.starts_with("HEAD (no branch)") {
-        snap.branch = format!(
-            "detached@{}",
-            snap.head_short.as_deref().unwrap_or("HEAD")
-        );
+        snap.branch = format!("detached@{}", snap.head_short.as_deref().unwrap_or("HEAD"));
         return;
     }
 
@@ -583,7 +583,11 @@ fn list_branches(root: &Path) -> Vec<GitBranchEntry> {
             if name.is_empty() {
                 return None;
             }
-            let up = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let up = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let track = parts.next().map(str::trim).unwrap_or("").to_owned();
             Some(GitBranchEntry {
                 name: name.to_owned(),
@@ -821,7 +825,11 @@ pub fn git_stage(cwd: &Path, paths: &[String]) -> Result<String> {
         args.push(p.as_str());
     }
     run_git_checked(cwd, &args, "git_stage")?;
-    Ok(format!("Staged {} path(s): {}", paths.len(), paths.join(", ")))
+    Ok(format!(
+        "Staged {} path(s): {}",
+        paths.len(),
+        paths.join(", ")
+    ))
 }
 
 /// Stage all tracked & untracked changes (`git add -A`).
@@ -856,7 +864,11 @@ pub fn git_unstage(cwd: &Path, paths: &[String]) -> Result<String> {
         }
         run_git_checked(cwd, &rm_args, "git_unstage")?;
     }
-    Ok(format!("Unstaged {} path(s): {}", paths.len(), paths.join(", ")))
+    Ok(format!(
+        "Unstaged {} path(s): {}",
+        paths.len(),
+        paths.join(", ")
+    ))
 }
 
 /// Discard unstaged changes to a tracked file (`git checkout -- <path>`).
@@ -922,7 +934,9 @@ pub fn git_commit(
     if staged_diff.trim().is_empty() {
         return Err(ReforgeError::ToolExecution {
             tool: "git_commit".to_owned(),
-            message: "nothing staged to commit (stage files first with `git_stage` or `Space` in F6 Git)".to_owned(),
+            message:
+                "nothing staged to commit (stage files first with `git_stage` or `Space` in F6 Git)"
+                    .to_owned(),
         });
     }
 
@@ -979,7 +993,11 @@ pub fn git_checkout(cwd: &Path, target: &str) -> Result<String> {
 ///
 /// # Errors
 /// Returns an error if git fails.
-pub fn git_stash_push(cwd: &Path, message: Option<&str>, include_untracked: bool) -> Result<String> {
+pub fn git_stash_push(
+    cwd: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<String> {
     let mut args: Vec<String> = vec!["stash".to_owned(), "push".to_owned()];
     if include_untracked {
         args.push("-u".to_owned());
@@ -1029,7 +1047,11 @@ pub fn git_checkpoint(cwd: &Path, label: Option<&str>) -> Result<GitCheckpointRe
         .collect::<String>()
         .trim_matches('-')
         .to_owned();
-    let slug = if slug.is_empty() { "snap".to_owned() } else { slug };
+    let slug = if slug.is_empty() {
+        "snap".to_owned()
+    } else {
+        slug
+    };
 
     let created = run_git_checked(cwd, &["stash", "create"], "git_checkpoint")?;
     let trimmed = created.trim();
@@ -1087,17 +1109,19 @@ pub fn git_apply_patch(cwd: &Path, patch_text: &str, check_only: bool) -> Result
                 message: format!("failed to spawn git apply: {e}"),
             })?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(patch_text.as_bytes()).map_err(|e| {
-                ReforgeError::ToolExecution {
+            stdin
+                .write_all(patch_text.as_bytes())
+                .map_err(|e| ReforgeError::ToolExecution {
                     tool: "git_apply_patch".to_owned(),
                     message: format!("failed to write patch to git apply stdin: {e}"),
-                }
-            })?;
+                })?;
         }
-        let out = child.wait_with_output().map_err(|e| ReforgeError::ToolExecution {
-            tool: "git_apply_patch".to_owned(),
-            message: format!("git apply failed: {e}"),
-        })?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| ReforgeError::ToolExecution {
+                tool: "git_apply_patch".to_owned(),
+                message: format!("git apply failed: {e}"),
+            })?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             return Err(ReforgeError::ToolExecution {
@@ -1124,8 +1148,12 @@ mod tests {
     fn init_temp_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         run_git_checked(dir.path(), &["init", "-b", "main"], "test").expect("git init");
-        run_git_checked(dir.path(), &["config", "user.email", "test@reforge.local"], "test")
-            .expect("email");
+        run_git_checked(
+            dir.path(),
+            &["config", "user.email", "test@reforge.local"],
+            "test",
+        )
+        .expect("email");
         run_git_checked(dir.path(), &["config", "user.name", "Reforge Test"], "test")
             .expect("name");
         std::fs::write(dir.path().join("hello.txt"), "hello\nworld\n").expect("write");
@@ -1189,7 +1217,13 @@ mod tests {
     #[test]
     fn git_apply_patch_verifies_and_applies_cleanly() {
         let repo = init_temp_repo();
-        let patch = diff_text_unified("hello.txt", "hello\nworld\n", "hello.txt", "hello\npatched\n", 2);
+        let patch = diff_text_unified(
+            "hello.txt",
+            "hello\nworld\n",
+            "hello.txt",
+            "hello\npatched\n",
+            2,
+        );
         let msg = git_apply_patch(repo.path(), &patch, false).expect("apply patch");
         assert!(msg.contains("applied cleanly"));
         let updated = std::fs::read_to_string(repo.path().join("hello.txt"))

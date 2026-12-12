@@ -119,8 +119,10 @@ impl CraftAnythingBridge {
         work_dir: &Path,
     ) -> Result<PathBuf> {
         std::fs::create_dir_all(work_dir)?;
-        let before_abs = std::fs::canonicalize(before_png).unwrap_or_else(|_| before_png.to_path_buf());
-        let after_abs = std::fs::canonicalize(after_png).unwrap_or_else(|_| after_png.to_path_buf());
+        let before_abs =
+            std::fs::canonicalize(before_png).unwrap_or_else(|_| before_png.to_path_buf());
+        let after_abs =
+            std::fs::canonicalize(after_png).unwrap_or_else(|_| after_png.to_path_buf());
         let compare_json_path = work_dir.join("compare.json");
         let payload = json!({
             "before": { "path": before_abs },
@@ -182,7 +184,10 @@ impl CraftAnythingBridge {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::with_capacity(512);
-        let _ = writeln!(out, "### Craft Anything Engine (`storytold/craft-anything` — Standalone)");
+        let _ = writeln!(
+            out,
+            "### Craft Anything Engine (`storytold/craft-anything` — Standalone)"
+        );
         let _ = writeln!(
             out,
             "- **CLI / MCP Server (`craft-anything-cli`)**: {}",
@@ -215,7 +220,9 @@ impl CraftAnythingBridge {
             Command::new(bin).args(args).output(),
         )
         .await
-        .map_err(|_| ReforgeError::ReEngine("`craft-anything-cli` timed out after 15s".to_owned()))??;
+        .map_err(|_| {
+            ReforgeError::ReEngine("`craft-anything-cli` timed out after 15s".to_owned())
+        })??;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

@@ -67,7 +67,10 @@ impl PipelineKind {
         ) {
             return Some(Self::CreativeDocumentFormat);
         }
-        Self::ALL.iter().copied().find(|k| k.blueprint().slug == norm)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|k| k.blueprint().slug == norm)
     }
 
     /// Return the static `PipelineBlueprint` for this archetype.
@@ -80,8 +83,22 @@ impl PipelineKind {
                 display_name: "Android Mobile App (APK / AAB / Flutter / Hermes)",
                 summary: "Static DEX/manifest decompilation, Flutter/Hermes/IL2CPP sub-routing, optional emulator/adb/mitmproxy/Frida dynamic inspection & clean-room rebuild.",
                 required_tools: &["jadx", "apktool"],
-                optional_tools: &["adb", "android-emulator", "scrcpy", "mitmproxy", "frida", "hermes-dec", "rg"],
-                recommended_connectors: &["leanrea-core", "mobile-apk-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                optional_tools: &[
+                    "adb",
+                    "android-emulator",
+                    "scrcpy",
+                    "mitmproxy",
+                    "frida",
+                    "hermes-dec",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "mobile-apk-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "kotlin",
             },
             Self::IosMobile => PipelineBlueprint {
@@ -90,8 +107,22 @@ impl PipelineKind {
                 display_name: "iOS / Apple Mobile App (IPA / Mach-O / IPSW)",
                 summary: "Mach-O/Fat triage, Info.plist & entitlements, ObjC/Swift metadata via ipsw, optional mitmproxy/Frida/radare2 analysis & clean-room spec.",
                 required_tools: &["ipsw"],
-                optional_tools: &["radare2", "llvm-objdump", "mitmproxy", "frida", "ghidra", "rg"],
-                recommended_connectors: &["leanrea-core", "native-binary-re", "ios-mobile-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                optional_tools: &[
+                    "radare2",
+                    "llvm-objdump",
+                    "mitmproxy",
+                    "frida",
+                    "ghidra",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "native-binary-re",
+                    "ios-mobile-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "swift",
             },
             Self::UnityGame => PipelineBlueprint {
@@ -100,8 +131,23 @@ impl PipelineKind {
                 display_name: "Unity Game (IL2CPP / Mono / AssetBundles)",
                 summary: "Unity Mono (`ilspycmd`) or IL2CPP (`Il2CppDumper`) script recovery, `AssetRipper` asset/scene extraction, optional Unity Editor, Blender 3D & RenderDoc GPU verification.",
                 required_tools: &["ilspycmd"],
-                optional_tools: &["assetripper", "il2cppdumper", "unity", "blender", "renderdoc", "ffmpeg", "radare2", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                optional_tools: &[
+                    "assetripper",
+                    "il2cppdumper",
+                    "unity",
+                    "blender",
+                    "renderdoc",
+                    "ffmpeg",
+                    "radare2",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "game-engines-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "csharp",
             },
             Self::GodotGame => PipelineBlueprint {
@@ -111,7 +157,13 @@ impl PipelineKind {
                 summary: "Deterministic `.pck` / `.tscn` / GDScript recovery via `gdre_tools`, optional Godot Engine headless/visual validation, Blender 3D & FFmpeg media inspection.",
                 required_tools: &["gdre-tools"],
                 optional_tools: &["godot", "blender", "renderdoc", "ffmpeg", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "game-engines-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "gdscript",
             },
             Self::UnrealGame => PipelineBlueprint {
@@ -120,8 +172,22 @@ impl PipelineKind {
                 display_name: "Unreal Engine Game (.pak / .utoc / .ucas / Native)",
                 summary: "Unreal binary & `.pak`/IoStore structural inventory, native symbol/string mapping, Blender 3D asset validation, RenderDoc GPU pipeline & clean-room spec.",
                 required_tools: &["radare2"],
-                optional_tools: &["llvm-objdump", "ghidra", "blender", "renderdoc", "ffmpeg", "python", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "native-binary-re", "craft-app-suite", "context7-docs"],
+                optional_tools: &[
+                    "llvm-objdump",
+                    "ghidra",
+                    "blender",
+                    "renderdoc",
+                    "ffmpeg",
+                    "python",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "game-engines-re",
+                    "native-binary-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                ],
                 default_stack: "rust",
             },
             Self::GenericGameAnd3D => PipelineBlueprint {
@@ -130,8 +196,22 @@ impl PipelineKind {
                 display_name: "Game / Console ROM / Emulator / 3D Asset Pipeline",
                 summary: "Game archive/ROM/3D scene inspection with Blender headless CLI, FFmpeg media analysis, RenderDoc & emulators (RetroArch/Dolphin/QEMU) for behavioral parity.",
                 required_tools: &["ffmpeg"],
-                optional_tools: &["blender", "retroarch", "dolphin", "qemu", "renderdoc", "radare2", "python", "rg"],
-                recommended_connectors: &["leanrea-core", "game-engines-re", "craft-app-suite", "context7-docs"],
+                optional_tools: &[
+                    "blender",
+                    "retroarch",
+                    "dolphin",
+                    "qemu",
+                    "renderdoc",
+                    "radare2",
+                    "python",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "game-engines-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                ],
                 default_stack: "rust",
             },
             Self::ElectronDesktop => PipelineBlueprint {
@@ -141,7 +221,13 @@ impl PipelineKind {
                 summary: "ASAR extraction, package.json & native `.node` mapping, IPC/contextBridge surface audit, Driftwatch npm audit, Context7 Electron docs & clean-room rebuild.",
                 required_tools: &["node"],
                 optional_tools: &["asar", "rg", "jq", "playwright", "driftwatch"],
-                recommended_connectors: &["leanrea-core", "electron-web-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "electron-web-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "typescript",
             },
             Self::WebApplication => PipelineBlueprint {
@@ -151,7 +237,13 @@ impl PipelineKind {
                 summary: "Zero-browser HTTP recon, native headless Playwright DOM/XHR/GraphQL/WebSocket capture & multi-viewport screenshots, SourceMap/HAR distillation & clean-room build.",
                 required_tools: &["node"],
                 optional_tools: &["playwright", "jq", "mitmproxy", "rg", "driftwatch"],
-                recommended_connectors: &["leanrea-core", "web-playwright-re", "craft-app-suite", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "web-playwright-re",
+                    "craft-app-suite",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "typescript",
             },
             Self::NativeBinary => PipelineBlueprint {
@@ -160,8 +252,22 @@ impl PipelineKind {
                 display_name: "Native Executable / Library (PE / ELF / Mach-O / Rust / Go)",
                 summary: "Pure-Rust triage + entropy + imports/exports, Go/Rust metadata extraction, targeted disassembly (`llvm-objdump`/`radare2`), Driftwatch crate audit & clean-room rebuild.",
                 required_tools: &[],
-                optional_tools: &["llvm-objdump", "radare2", "ghidra", "cargo", "cargo-audit", "go", "qemu", "rg"],
-                recommended_connectors: &["leanrea-core", "native-binary-re", "context7-docs", "driftwatch-re"],
+                optional_tools: &[
+                    "llvm-objdump",
+                    "radare2",
+                    "ghidra",
+                    "cargo",
+                    "cargo-audit",
+                    "go",
+                    "qemu",
+                    "rg",
+                ],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "native-binary-re",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "rust",
             },
             Self::DotNetApplication => PipelineBlueprint {
@@ -171,7 +277,12 @@ impl PipelineKind {
                 summary: "CLR detection, full C# project decompilation via `ilspycmd`, P/Invoke boundary audit, Context7 .NET docs & clean-room reimplementation.",
                 required_tools: &["ilspycmd"],
                 optional_tools: &["rg", "jq", "radare2"],
-                recommended_connectors: &["leanrea-core", "native-binary-re", "context7-docs", "driftwatch-re"],
+                recommended_connectors: &[
+                    "leanrea-core",
+                    "native-binary-re",
+                    "context7-docs",
+                    "driftwatch-re",
+                ],
                 default_stack: "csharp",
             },
             Self::WebAssemblyModule => PipelineBlueprint {
@@ -210,7 +321,14 @@ impl PipelineKind {
                 display_name: "Creative & Document Format (DWG/DXF/INDD/IDML/PSD/PDF/SVG/FIG)",
                 summary: "Format triage routed across the Craft App Suite (CADCraft via `hakanaktt/acadrust`, DesignCraft + standalone `indd-utils`, PhotoCraft, PdfCraft, VectorCraft, FigCraft) & clean-room parser build.",
                 required_tools: &[],
-                optional_tools: &["indd-utils", "craft-launcher", "craft-anything", "cargo", "python", "rg"],
+                optional_tools: &[
+                    "indd-utils",
+                    "craft-launcher",
+                    "craft-anything",
+                    "cargo",
+                    "python",
+                    "rg",
+                ],
                 recommended_connectors: &["leanrea-core", "craft-app-suite", "context7-docs"],
                 default_stack: "rust",
             },
@@ -316,34 +434,90 @@ fn classify_file(path: &Path) -> ClassificationResult {
 
     // High-confidence filename & extension routing
     if matches!(ext.as_str(), "apk" | "aab" | "xapk" | "dex") {
-        return hi(PipelineKind::AndroidMobile, format!("Android package/bytecode extension `.{ext}`"));
+        return hi(
+            PipelineKind::AndroidMobile,
+            format!("Android package/bytecode extension `.{ext}`"),
+        );
     }
     if matches!(ext.as_str(), "ipa" | "ipsw") {
-        return hi(PipelineKind::IosMobile, format!("iOS archive extension `.{ext}`"));
+        return hi(
+            PipelineKind::IosMobile,
+            format!("iOS archive extension `.{ext}`"),
+        );
     }
-    if fname == "global-metadata.dat" || fname == "gameassembly.dll" || fname == "unityplayer.dll" || fname == "libil2cpp.so" || matches!(ext.as_str(), "unity3d" | "assets" | "bundle") {
-        return hi(PipelineKind::UnityGame, format!("Unity engine artifact `{fname}`"));
+    if fname == "global-metadata.dat"
+        || fname == "gameassembly.dll"
+        || fname == "unityplayer.dll"
+        || fname == "libil2cpp.so"
+        || matches!(ext.as_str(), "unity3d" | "assets" | "bundle")
+    {
+        return hi(
+            PipelineKind::UnityGame,
+            format!("Unity engine artifact `{fname}`"),
+        );
     }
     if ext == "pck" || fname == "project.godot" {
-        return hi(PipelineKind::GodotGame, format!("Godot package/project `{fname}`"));
+        return hi(
+            PipelineKind::GodotGame,
+            format!("Godot package/project `{fname}`"),
+        );
     }
     if matches!(ext.as_str(), "pak" | "utoc" | "ucas" | "uasset") {
-        return hi(PipelineKind::UnrealGame, format!("Unreal Engine archive `.{ext}`"));
+        return hi(
+            PipelineKind::UnrealGame,
+            format!("Unreal Engine archive `.{ext}`"),
+        );
     }
-    if matches!(ext.as_str(), "blend" | "glb" | "gltf" | "fbx" | "swf" | "nes" | "sfc" | "gba" | "nds" | "gcm" | "wbfs" | "nsp" | "xci" | "wad" | "vpk" | "rpgmvp") {
-        return hi(PipelineKind::GenericGameAnd3D, format!("Game ROM / 3D / Flash asset `.{ext}`"));
+    if matches!(
+        ext.as_str(),
+        "blend"
+            | "glb"
+            | "gltf"
+            | "fbx"
+            | "swf"
+            | "nes"
+            | "sfc"
+            | "gba"
+            | "nds"
+            | "gcm"
+            | "wbfs"
+            | "nsp"
+            | "xci"
+            | "wad"
+            | "vpk"
+            | "rpgmvp"
+    ) {
+        return hi(
+            PipelineKind::GenericGameAnd3D,
+            format!("Game ROM / 3D / Flash asset `.{ext}`"),
+        );
     }
     if ext == "asar" {
-        return hi(PipelineKind::ElectronDesktop, "Electron `.asar` archive".to_owned());
+        return hi(
+            PipelineKind::ElectronDesktop,
+            "Electron `.asar` archive".to_owned(),
+        );
     }
     if matches!(ext.as_str(), "har" | "map" | "html" | "htm") {
-        return hi(PipelineKind::WebApplication, format!("Web artifact `.{ext}`"));
+        return hi(
+            PipelineKind::WebApplication,
+            format!("Web artifact `.{ext}`"),
+        );
     }
     if ext == "wasm" {
-        return hi(PipelineKind::WebAssemblyModule, "WebAssembly `.wasm` extension".to_owned());
+        return hi(
+            PipelineKind::WebAssemblyModule,
+            "WebAssembly `.wasm` extension".to_owned(),
+        );
     }
-    if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "pcap" | "pcapng" | "plist") {
-        return hi(PipelineKind::DataNetworkForensics, format!("Data/network artifact `.{ext}`"));
+    if matches!(
+        ext.as_str(),
+        "sqlite" | "sqlite3" | "db" | "pcap" | "pcapng" | "plist"
+    ) {
+        return hi(
+            PipelineKind::DataNetworkForensics,
+            format!("Data/network artifact `.{ext}`"),
+        );
     }
     if matches!(
         ext.as_str(),
@@ -383,7 +557,10 @@ fn classify_file(path: &Path) -> ClassificationResult {
         );
     }
     if matches!(ext.as_str(), "fw" | "squashfs" | "trx") {
-        return hi(PipelineKind::FirmwareEmbedded, format!("Firmware extension `.{ext}`"));
+        return hi(
+            PipelineKind::FirmwareEmbedded,
+            format!("Firmware extension `.{ext}`"),
+        );
     }
 
     // Magic-byte & structural triage via pure-Rust `re_triage`
@@ -396,7 +573,10 @@ fn classify_file(path: &Path) -> ClassificationResult {
             return hi(PipelineKind::UnityGame, format!("Magic bytes: {fmt}"));
         }
         if fmt.contains("Blender") || fmt.contains("glTF") || fmt.contains("Flash") {
-            return hi(PipelineKind::GenericGameAnd3D, format!("Magic bytes: {fmt}"));
+            return hi(
+                PipelineKind::GenericGameAnd3D,
+                format!("Magic bytes: {fmt}"),
+            );
         }
         if fmt.contains("Android") {
             return hi(PipelineKind::AndroidMobile, format!("Magic bytes: {fmt}"));
@@ -405,16 +585,25 @@ fn classify_file(path: &Path) -> ClassificationResult {
             return hi(PipelineKind::IosMobile, format!("Magic bytes: {fmt}"));
         }
         if fmt.contains("WebAssembly") {
-            return hi(PipelineKind::WebAssemblyModule, format!("Magic bytes: {fmt}"));
+            return hi(
+                PipelineKind::WebAssemblyModule,
+                format!("Magic bytes: {fmt}"),
+            );
         }
         if fmt.contains("Electron") {
             return hi(PipelineKind::ElectronDesktop, format!("Magic bytes: {fmt}"));
         }
         if fmt.contains("SQLite") || fmt.contains("PCAP") || fmt.contains("Property List") {
-            return hi(PipelineKind::DataNetworkForensics, format!("Magic bytes: {fmt}"));
+            return hi(
+                PipelineKind::DataNetworkForensics,
+                format!("Magic bytes: {fmt}"),
+            );
         }
         if fmt.contains("SquashFS") {
-            return hi(PipelineKind::FirmwareEmbedded, format!("Magic bytes: {fmt}"));
+            return hi(
+                PipelineKind::FirmwareEmbedded,
+                format!("Magic bytes: {fmt}"),
+            );
         }
         if fmt.contains("CAD Drawing")
             || fmt.contains("InDesign")
@@ -424,16 +613,25 @@ fn classify_file(path: &Path) -> ClassificationResult {
             || fmt.contains("UI Design")
             || fmt.contains("Camera RAW")
         {
-            return hi(PipelineKind::CreativeDocumentFormat, format!("Magic bytes: {fmt}"));
+            return hi(
+                PipelineKind::CreativeDocumentFormat,
+                format!("Magic bytes: {fmt}"),
+            );
         }
         if rep.markers.iter().any(|m| m.contains(".NET CLR")) {
-            return hi(PipelineKind::DotNetApplication, ".NET CLR `mscoree.dll` import detected".to_owned());
+            return hi(
+                PipelineKind::DotNetApplication,
+                ".NET CLR `mscoree.dll` import detected".to_owned(),
+            );
         }
         if fmt.contains("PE/COFF") || fmt.contains("ELF") || fmt.contains("Mach-O") {
             return ClassificationResult {
                 kind: PipelineKind::NativeBinary,
                 confidence: ClassificationConfidence::High,
-                evidence: vec![format!("Native binary header: {fmt} ({})", rep.architecture.unwrap_or_default())],
+                evidence: vec![format!(
+                    "Native binary header: {fmt} ({})",
+                    rep.architecture.unwrap_or_default()
+                )],
                 alternatives: vec![PipelineKind::UnityGame, PipelineKind::FirmwareEmbedded],
             };
         }
@@ -441,7 +639,10 @@ fn classify_file(path: &Path) -> ClassificationResult {
             return ClassificationResult {
                 kind: PipelineKind::FirmwareEmbedded,
                 confidence: ClassificationConfidence::Medium,
-                evidence: vec![format!("High-entropy ({:.2}) `.{ext}` blob", rep.overall_entropy)],
+                evidence: vec![format!(
+                    "High-entropy ({:.2}) `.{ext}` blob",
+                    rep.overall_entropy
+                )],
                 alternatives: vec![PipelineKind::GenericGameAnd3D, PipelineKind::NativeBinary],
             };
         }
@@ -477,7 +678,10 @@ fn classify_directory(dir: &Path) -> ClassificationResult {
 
     for entry in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if matches!(name.as_str(), "unityplayer.dll" | "gameassembly.dll" | "global-metadata.dat" | "assembly-csharp.dll") {
+        if matches!(
+            name.as_str(),
+            "unityplayer.dll" | "gameassembly.dll" | "global-metadata.dat" | "assembly-csharp.dll"
+        ) {
             has_unity = true;
             hits.push(format!("found `{name}`"));
         } else if name == "project.godot" || name.ends_with(".pck") {

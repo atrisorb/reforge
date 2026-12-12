@@ -115,7 +115,11 @@ pub fn convert_foreign_path(
         if let Some((dup_id, reason)) = find_duplicate(&candidate, &known) {
             match dedup {
                 DedupStrategy::MergeOrSkip => {
-                    if dup_id == candidate.id && known.iter().any(|c| c.id == dup_id && c.content_hash != candidate.content_hash) {
+                    if dup_id == candidate.id
+                        && known
+                            .iter()
+                            .any(|c| c.id == dup_id && c.content_hash != candidate.content_hash)
+                    {
                         report.actions.push(ConversionAction::Updated {
                             id: candidate.id.clone(),
                             origin: candidate.origin,
@@ -299,10 +303,7 @@ fn extract_from_directory(dir: &Path, scope: ConnectorScope) -> Result<Vec<Conne
             continue;
         }
         let p = entry.path();
-        let fname = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         if fname.eq_ignore_ascii_case("SKILL.md") {
             if let Ok(mut c) = parse_skill_markdown(p, scope) {
@@ -406,7 +407,11 @@ fn extract_from_file(path: &Path, scope: ConnectorScope) -> Result<Vec<Connector
         return parse_mcp_json(path, scope);
     }
 
-    if fname.eq_ignore_ascii_case("SKILL.md") || ext == "md" || ext == "mdc" || fname.starts_with('.') {
+    if fname.eq_ignore_ascii_case("SKILL.md")
+        || ext == "md"
+        || ext == "mdc"
+        || fname.starts_with('.')
+    {
         let raw = std::fs::read_to_string(path)?;
         if raw.trim_start().starts_with("---") {
             return Ok(vec![parse_skill_markdown(path, scope)?]);
@@ -718,7 +723,11 @@ fn parse_craft_theme_json(path: &Path, scope: ConnectorScope) -> Result<Vec<Conn
             report.format, report.wcag_grade
         ),
         category: "Craft Extension".to_owned(),
-        tags: vec!["craft-suite".to_owned(), "theme".to_owned(), "converted".to_owned()],
+        tags: vec![
+            "craft-suite".to_owned(),
+            "theme".to_owned(),
+            "converted".to_owned(),
+        ],
         scope,
         origin: ConnectorOrigin::ConvertedFromPlugin,
         source_path: Some(path.display().to_string()),

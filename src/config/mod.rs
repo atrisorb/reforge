@@ -303,9 +303,15 @@ impl SecurityProfile {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::ReadOnly => "Only read-only inspection commands & tools allowed; all mutations blocked.",
-            Self::Assisted => "Read-only RE inspection auto-approved; writes, network, and installs require confirmation.",
-            Self::Autonomous => "Read-only and isolated sandbox/workspace actions auto-approved; destructive/install actions ask confirmation.",
+            Self::ReadOnly => {
+                "Only read-only inspection commands & tools allowed; all mutations blocked."
+            }
+            Self::Assisted => {
+                "Read-only RE inspection auto-approved; writes, network, and installs require confirmation."
+            }
+            Self::Autonomous => {
+                "Read-only and isolated sandbox/workspace actions auto-approved; destructive/install actions ask confirmation."
+            }
         }
     }
 
@@ -850,7 +856,11 @@ impl AppConfig {
                 if !self.providers.contains_key(value) {
                     return Err(ReforgeError::Config(format!(
                         "unknown provider '{value}'; available: {}",
-                        self.providers.keys().cloned().collect::<Vec<_>>().join(", ")
+                        self.providers
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )));
                 }
                 self.active_provider = value.to_owned();
@@ -1085,7 +1095,8 @@ impl AppConfig {
             let active_is_cloud_routed = self
                 .current_provider()
                 .is_none_or(|p| !is_local_provider(p));
-            if !trimmed.is_empty() && active_is_cloud_routed && is_legacy_or_retired_model(trimmed) {
+            if !trimmed.is_empty() && active_is_cloud_routed && is_legacy_or_retired_model(trimmed)
+            {
                 warnings.push(ConfigMigrationWarning {
                     target: "active_model".to_owned(),
                     detail: format!(
@@ -1133,10 +1144,7 @@ impl AppConfig {
             }
 
             if id == "openrouter"
-                && prov
-                    .extra_headers
-                    .get("HTTP-Referer")
-                    .map(String::as_str)
+                && prov.extra_headers.get("HTTP-Referer").map(String::as_str)
                     == Some("https://github.com/reforge-cli/reforge")
             {
                 warnings.push(ConfigMigrationWarning {
@@ -1513,7 +1521,10 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
                 "x-ai/grok-4.7".to_owned(),
             ],
             extra_headers: BTreeMap::from([
-                ("HTTP-Referer".to_owned(), "https://github.com/atrisorb/reforge".to_owned()),
+                (
+                    "HTTP-Referer".to_owned(),
+                    "https://github.com/atrisorb/reforge".to_owned(),
+                ),
                 ("X-Title".to_owned(), "reforge RE CLI".to_owned()),
             ]),
             timeout_secs: 120,
@@ -1693,10 +1704,7 @@ pub fn default_providers() -> BTreeMap<String, ProviderConfig> {
             api_key_env_aliases: Vec::new(),
             api_key: None,
             default_model: "claude-sonnet-5-5".to_owned(),
-            models: vec![
-                "claude-sonnet-5-5".to_owned(),
-                "claude-opus-5-5".to_owned(),
-            ],
+            models: vec!["claude-sonnet-5-5".to_owned(), "claude-opus-5-5".to_owned()],
             extra_headers: BTreeMap::new(),
             timeout_secs: 120,
             max_retries: 2,
@@ -1876,7 +1884,10 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(cfg.set_by_key("ui.theme", "catppuccin").is_ok());
         assert_eq!(cfg.ui.theme, "catppuccin");
-        assert!(cfg.set_by_key("agent.security_profile", "read-only").is_ok());
+        assert!(
+            cfg.set_by_key("agent.security_profile", "read-only")
+                .is_ok()
+        );
         assert_eq!(cfg.agent.security_profile, SecurityProfile::ReadOnly);
         assert!(cfg.set_by_key("nonexistent.key", "1").is_err());
     }
@@ -1968,7 +1979,10 @@ mod tests {
 
         // Only Gemini alias GOOGLE_API_KEY is set -> must auto-select gemini (not lmstudio!).
         let store = Arc::new(CredentialStore::from_synthetic(
-            vec![("GOOGLE_API_KEY".to_owned(), "AIzaSyTestAutoSelect12345".to_owned())],
+            vec![(
+                "GOOGLE_API_KEY".to_owned(),
+                "AIzaSyTestAutoSelect12345".to_owned(),
+            )],
             vec![],
             vec![],
             vec![],
@@ -1979,13 +1993,23 @@ mod tests {
         assert_eq!(auto.provider_id, "gemini");
         assert_eq!(auto.var_name.as_deref(), Some("GOOGLE_API_KEY"));
         assert!(auto.is_alias);
-        assert!(cfg.providers["gemini"].auth_status_label().contains("GOOGLE_API_KEY [alias, env]"));
+        assert!(
+            cfg.providers["gemini"]
+                .auth_status_label()
+                .contains("GOOGLE_API_KEY [alias, env]")
+        );
 
         // When both Anthropic and Gemini are set, priority prefers Anthropic over Gemini.
         let store2 = Arc::new(CredentialStore::from_synthetic(
             vec![
-                ("GOOGLE_API_KEY".to_owned(), "AIzaSyTestAutoSelect12345".to_owned()),
-                ("CLAUDE_API_KEY".to_owned(), "sk-ant-test-priority-12345".to_owned()),
+                (
+                    "GOOGLE_API_KEY".to_owned(),
+                    "AIzaSyTestAutoSelect12345".to_owned(),
+                ),
+                (
+                    "CLAUDE_API_KEY".to_owned(),
+                    "sk-ant-test-priority-12345".to_owned(),
+                ),
             ],
             vec![],
             vec![],
@@ -2017,7 +2041,10 @@ mod tests {
         mgr.save(&AppConfig::default(), ConfigScope::User)?;
 
         let store = Arc::new(CredentialStore::from_synthetic(
-            vec![("GEMINI_API_KEY".to_owned(), "AIzaSyExplicitCheck12345".to_owned())],
+            vec![(
+                "GEMINI_API_KEY".to_owned(),
+                "AIzaSyExplicitCheck12345".to_owned(),
+            )],
             vec![],
             vec![],
             vec![],
@@ -2074,7 +2101,11 @@ mod tests {
             cfg.providers["xai"].resolve_api_key().as_deref(),
             Some("xai-user-dotenv-12345")
         );
-        assert!(cfg.providers["xai"].auth_status_label().contains("GROK_API_KEY [alias,"));
+        assert!(
+            cfg.providers["xai"]
+                .auth_status_label()
+                .contains("GROK_API_KEY [alias,")
+        );
 
         // Saving config.toml must NEVER persist secrets loaded from .env.
         let mut mgr = ConfigManager {
@@ -2100,7 +2131,10 @@ mod tests {
             user_config_exists: false,
         };
         let store = Arc::new(CredentialStore::from_synthetic(
-            vec![("REFORGE_API_KEY".to_owned(), "sk-runtime-override-98765".to_owned())],
+            vec![(
+                "REFORGE_API_KEY".to_owned(),
+                "sk-runtime-override-98765".to_owned(),
+            )],
             vec![],
             vec![],
             vec![],

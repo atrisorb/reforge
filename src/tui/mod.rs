@@ -250,7 +250,10 @@ fn handle_agent_event(app: &mut TuiApp, ev: AgentEvent) {
                 "[SECURITY ALERT — {} in `{source}`] {summary}",
                 risk.label()
             )));
-            app.notify(format!("SECURITY ALERT [{}]: {source} — taint interlock active!", risk.label()));
+            app.notify(format!(
+                "SECURITY ALERT [{}]: {source} — taint interlock active!",
+                risk.label()
+            ));
             app.auto_scroll = true;
         }
         AgentEvent::UsageUpdated(usage) => {
@@ -407,7 +410,9 @@ fn handle_key_event(
             KeyCode::Char('t') => {
                 let next = next_theme_id(&app.cfg.ui.theme);
                 app.cfg.ui.theme = next.to_owned();
-                app.notify(format!("Switched theme to '{next}' (save in Settings F3 -> u/p)."));
+                app.notify(format!(
+                    "Switched theme to '{next}' (save in Settings F3 -> u/p)."
+                ));
                 return;
             }
             KeyCode::Char('h') => {
@@ -571,8 +576,10 @@ fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) {
                             app.reload_selected_git_diff();
                         }
                     } else {
-                        app.git_diff_scroll =
-                            app.git_diff_scroll.saturating_add(4).min(app.git_diff_max_scroll);
+                        app.git_diff_scroll = app
+                            .git_diff_scroll
+                            .saturating_add(4)
+                            .min(app.git_diff_max_scroll);
                     }
                 }
             }
@@ -760,11 +767,7 @@ fn handle_command_palette_key(
     }
 }
 
-fn handle_chat_key(
-    app: &mut TuiApp,
-    key: KeyEvent,
-    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
-) {
+fn handle_chat_key(app: &mut TuiApp, key: KeyEvent, agent_tx: &mpsc::UnboundedSender<AgentEvent>) {
     // Ctrl editing shortcuts inside chat prompt
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
@@ -959,7 +962,9 @@ fn execute_slash_command(
                 "autonomous" | "auto" => SecurityProfile::Autonomous,
                 "" => app.session.security_profile.next(),
                 other => {
-                    app.notify(format!("Unknown profile '{other}'. Use read-only | assisted | autonomous."));
+                    app.notify(format!(
+                        "Unknown profile '{other}'. Use read-only | assisted | autonomous."
+                    ));
                     return;
                 }
             };
@@ -1025,7 +1030,8 @@ fn execute_slash_command(
                 let target = arg.to_owned();
                 let cls = crate::pipeline::classify_target_deterministic(&target, &app.cwd);
                 let bp = cls.kind.blueprint();
-                let store = crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"));
+                let store =
+                    crate::pipeline::PipelineStore::new(app.cfg_mgr.project_dir.join("pipelines"));
                 let opts = crate::pipeline::PipelineOptions {
                     kind: cls.kind,
                     target: target.clone(),
@@ -1113,7 +1119,10 @@ fn execute_slash_command(
             let mut sess = app.session.clone();
             let tx = agent_tx.clone();
             app.is_busy = true;
-            app.notify(format!("Running Driftwatch RE audit on {}...", target.display()));
+            app.notify(format!(
+                "Running Driftwatch RE audit on {}...",
+                target.display()
+            ));
             tokio::spawn(async move {
                 let dw = crate::integrations::DriftwatchBridge::discover();
                 match dw.audit_target(&target, 15).await {
@@ -1174,49 +1183,44 @@ fn execute_slash_command(
         }
         "/compact" => {
             let focus = (!arg.is_empty()).then_some(arg);
-            let msg = crate::agent::compact_session_structured_with_focus(
-                &mut app.session,
-                4,
-                focus,
-            );
+            let msg =
+                crate::agent::compact_session_structured_with_focus(&mut app.session, 4, focus);
             app.persist_session();
             app.notify(msg);
         }
-        "/pin" => {
-            match arg {
-                "" | "list" => {
-                    if app.session.pinned_constraints.is_empty() {
-                        app.notify("No pinned constraints yet. Usage: /pin <constraint> | /pin clear");
-                    } else {
-                        let list = app
-                            .session
-                            .pinned_constraints
-                            .iter()
-                            .enumerate()
-                            .map(|(i, p)| format!("{}. {p}", i + 1))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        app.session.push_message(ChatMessage::system(format!(
-                            "### Pinned Session Constraints\n{list}"
-                        )));
-                        app.auto_scroll = true;
-                    }
-                }
-                "clear" => {
-                    app.session.pinned_constraints.clear();
-                    app.persist_session();
-                    app.notify("Cleared all pinned session constraints.");
-                }
-                rule => {
-                    app.session.pinned_constraints.push(rule.to_owned());
-                    app.persist_session();
-                    app.notify(format!(
-                        "Pinned constraint #{} (preserved across /compact & /handoff).",
-                        app.session.pinned_constraints.len()
-                    ));
+        "/pin" => match arg {
+            "" | "list" => {
+                if app.session.pinned_constraints.is_empty() {
+                    app.notify("No pinned constraints yet. Usage: /pin <constraint> | /pin clear");
+                } else {
+                    let list = app
+                        .session
+                        .pinned_constraints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| format!("{}. {p}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    app.session.push_message(ChatMessage::system(format!(
+                        "### Pinned Session Constraints\n{list}"
+                    )));
+                    app.auto_scroll = true;
                 }
             }
-        }
+            "clear" => {
+                app.session.pinned_constraints.clear();
+                app.persist_session();
+                app.notify("Cleared all pinned session constraints.");
+            }
+            rule => {
+                app.session.pinned_constraints.push(rule.to_owned());
+                app.persist_session();
+                app.notify(format!(
+                    "Pinned constraint #{} (preserved across /compact & /handoff).",
+                    app.session.pinned_constraints.len()
+                ));
+            }
+        },
         "/prune" => {
             let rep = crate::agent::prune_stale_tool_outputs(
                 &mut app.session,
@@ -1255,9 +1259,7 @@ fn execute_slash_command(
         "/handoff" => {
             let dest = if arg.is_empty() {
                 let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
-                app.cfg_mgr
-                    .project_dir
-                    .join(format!("HANDOFF-{ts}.md"))
+                app.cfg_mgr.project_dir.join(format!("HANDOFF-{ts}.md"))
             } else {
                 PathBuf::from(arg)
             };
@@ -1272,64 +1274,63 @@ fn execute_slash_command(
                 Err(e) => app.notify(format!("Failed to write handoff: {e}")),
             }
         }
-        "/defense" => {
-            match arg.to_ascii_lowercase().as_str() {
-                "" | "status" => {
-                    let mut info = format!(
-                        "### Prompt-Injection Defense & DLP Status\n- **Mode**: `{}`\n- **Secret DLP**: `{}`\n- **Session Shield**: `{}`\n- **Detections**: {} | **Redactions**: {} | **Stealth Unicode Stripped**: {}\n",
-                        app.cfg.agent.prompt_injection_defense.label(),
-                        app.cfg.agent.secret_redaction.label(),
-                        app.session.taint.badge(),
-                        app.session.taint.total_detections,
-                        app.session.taint.total_redactions,
-                        app.session.taint.total_invisible_stripped,
-                    );
-                    if !app.session.taint.events.is_empty() {
-                        info.push_str("\n**Recent Events**:\n");
-                        for ev in app.session.taint.events.iter().rev().take(8) {
-                            use std::fmt::Write as _;
-                            let _ = writeln!(
-                                info,
-                                "- [{}] `{}` ({}) — {}",
-                                ev.timestamp.strftime("%H:%M:%S UTC"),
-                                ev.source,
-                                ev.risk.label(),
-                                ev.summary
-                            );
-                        }
+        "/defense" => match arg.to_ascii_lowercase().as_str() {
+            "" | "status" => {
+                let mut info = format!(
+                    "### Prompt-Injection Defense & DLP Status\n- **Mode**: `{}`\n- **Secret DLP**: `{}`\n- **Session Shield**: `{}`\n- **Detections**: {} | **Redactions**: {} | **Stealth Unicode Stripped**: {}\n",
+                    app.cfg.agent.prompt_injection_defense.label(),
+                    app.cfg.agent.secret_redaction.label(),
+                    app.session.taint.badge(),
+                    app.session.taint.total_detections,
+                    app.session.taint.total_redactions,
+                    app.session.taint.total_invisible_stripped,
+                );
+                if !app.session.taint.events.is_empty() {
+                    info.push_str("\n**Recent Events**:\n");
+                    for ev in app.session.taint.events.iter().rev().take(8) {
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            info,
+                            "- [{}] `{}` ({}) — {}",
+                            ev.timestamp.strftime("%H:%M:%S UTC"),
+                            ev.source,
+                            ev.risk.label(),
+                            ev.summary
+                        );
                     }
-                    app.session.push_message(ChatMessage::system(info));
-                    app.auto_scroll = true;
                 }
-                "clear" => {
-                    app.session.taint.clear_active_taint();
-                    app.persist_session();
-                    app.notify("Cleared active prompt-injection taint interlock (audit log preserved).");
-                }
-                "off" => {
-                    app.cfg.agent.prompt_injection_defense = crate::config::PromptDefenseMode::Off;
-                    app.notify("Prompt-injection defense set to OFF (not recommended for untrusted RE targets).");
-                }
-                "standard" => {
-                    app.cfg.agent.prompt_injection_defense =
-                        crate::config::PromptDefenseMode::Standard;
-                    app.notify("Prompt-injection defense set to STANDARD.");
-                }
-                "paranoid" | "strict" => {
-                    app.cfg.agent.prompt_injection_defense =
-                        crate::config::PromptDefenseMode::Paranoid;
-                    app.notify("Prompt-injection defense set to PARANOID.");
-                }
-                other => {
-                    app.notify(format!(
+                app.session.push_message(ChatMessage::system(info));
+                app.auto_scroll = true;
+            }
+            "clear" => {
+                app.session.taint.clear_active_taint();
+                app.persist_session();
+                app.notify(
+                    "Cleared active prompt-injection taint interlock (audit log preserved).",
+                );
+            }
+            "off" => {
+                app.cfg.agent.prompt_injection_defense = crate::config::PromptDefenseMode::Off;
+                app.notify("Prompt-injection defense set to OFF (not recommended for untrusted RE targets).");
+            }
+            "standard" => {
+                app.cfg.agent.prompt_injection_defense = crate::config::PromptDefenseMode::Standard;
+                app.notify("Prompt-injection defense set to STANDARD.");
+            }
+            "paranoid" | "strict" => {
+                app.cfg.agent.prompt_injection_defense = crate::config::PromptDefenseMode::Paranoid;
+                app.notify("Prompt-injection defense set to PARANOID.");
+            }
+            other => {
+                app.notify(format!(
                         "Unknown /defense subcommand '{other}'. Use: status | clear | off | standard | paranoid"
                     ));
-                }
             }
-        }
+        },
         "/export" => {
             let dest = if arg.is_empty() {
-                app.cwd.join(format!("reforge-report-{}.md", &app.session.id[..8]))
+                app.cwd
+                    .join(format!("reforge-report-{}.md", &app.session.id[..8]))
             } else {
                 PathBuf::from(arg)
             };
@@ -1500,20 +1501,27 @@ fn handle_settings_key(
                 app.settings_idx = (app.settings_idx + 1).min(rows_len - 1);
             }
         }
-        KeyCode::Left if app.settings_cat == SettingsCategory::Providers && app.settings_idx == 0 => {
+        KeyCode::Left
+            if app.settings_cat == SettingsCategory::Providers && app.settings_idx == 0 =>
+        {
             let len = app.cfg.providers.len();
             if len > 0 {
                 app.selected_provider_idx = (app.selected_provider_idx + len - 1) % len;
             }
         }
-        KeyCode::Right if app.settings_cat == SettingsCategory::Providers && app.settings_idx == 0 => {
+        KeyCode::Right
+            if app.settings_cat == SettingsCategory::Providers && app.settings_idx == 0 =>
+        {
             let len = app.cfg.providers.len();
             if len > 0 {
                 app.selected_provider_idx = (app.selected_provider_idx + 1) % len;
             }
         }
         KeyCode::Char('u') => match app.cfg_mgr.save(&app.cfg, ConfigScope::User) {
-            Ok(p) => app.notify(format!("Saved configuration to User Scope ({}).", p.display())),
+            Ok(p) => app.notify(format!(
+                "Saved configuration to User Scope ({}).",
+                p.display()
+            )),
             Err(e) => app.notify(format!("Failed saving User config: {e}")),
         },
         KeyCode::Char('p') => match app.cfg_mgr.save(&app.cfg, ConfigScope::Project) {
@@ -1609,7 +1617,12 @@ fn activate_setting_row(app: &mut TuiApp) {
                         .get(&pid)
                         .map(|p| p.base_url.clone())
                         .unwrap_or_default();
-                    open_edit_modal(app, "Provider Base URL", &format!("providers.{pid}.base_url"), cur);
+                    open_edit_modal(
+                        app,
+                        "Provider Base URL",
+                        &format!("providers.{pid}.base_url"),
+                        cur,
+                    );
                 }
                 4 => {
                     let cur = app
@@ -1618,7 +1631,12 @@ fn activate_setting_row(app: &mut TuiApp) {
                         .get(&pid)
                         .map(|p| p.api_key_env.clone())
                         .unwrap_or_default();
-                    open_edit_modal(app, "API Key Env Variable", &format!("providers.{pid}.api_key_env"), cur);
+                    open_edit_modal(
+                        app,
+                        "API Key Env Variable",
+                        &format!("providers.{pid}.api_key_env"),
+                        cur,
+                    );
                 }
                 5 => {
                     open_edit_modal(
@@ -1634,7 +1652,12 @@ fn activate_setting_row(app: &mut TuiApp) {
                         .providers
                         .get(&pid)
                         .map_or_else(|| "128000".to_owned(), |p| p.context_window.to_string());
-                    open_edit_modal(app, "Context Window Tokens", &format!("providers.{pid}.context_window"), cur);
+                    open_edit_modal(
+                        app,
+                        "Context Window Tokens",
+                        &format!("providers.{pid}.context_window"),
+                        cur,
+                    );
                 }
                 7 => {
                     if let Some(p) = app.cfg.providers.get_mut(&pid) {
@@ -2015,7 +2038,10 @@ fn handle_input_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 }
                 PromptPurpose::ExportSession => {
                     if !val.is_empty() {
-                        match app.session_store.export_markdown(&app.session, Path::new(&val)) {
+                        match app
+                            .session_store
+                            .export_markdown(&app.session, Path::new(&val))
+                        {
                             Ok(()) => app.notify(format!("Exported report to {val}")),
                             Err(e) => app.notify(format!("Export failed: {e}")),
                         }
@@ -2126,9 +2152,7 @@ fn run_connector_import(app: &mut TuiApp, path: &Path, scope: ConfigScope) {
                         existing_id,
                         reason,
                     } => {
-                        summary.push(format!(
-                            "={candidate_id} dedup->{existing_id} ({reason})"
-                        ));
+                        summary.push(format!("={candidate_id} dedup->{existing_id} ({reason})"));
                     }
                 }
             }
@@ -2138,11 +2162,7 @@ fn run_connector_import(app: &mut TuiApp, path: &Path, scope: ConfigScope) {
     }
 }
 
-fn handle_git_key(
-    app: &mut TuiApp,
-    key: KeyEvent,
-    agent_tx: &mpsc::UnboundedSender<AgentEvent>,
-) {
+fn handle_git_key(app: &mut TuiApp, key: KeyEvent, agent_tx: &mpsc::UnboundedSender<AgentEvent>) {
     match key.code {
         KeyCode::Char('1') => {
             app.git_subview = GitSubView::Changes;
@@ -2184,7 +2204,11 @@ fn handle_git_key(
             app.reload_selected_git_diff();
             app.notify(format!(
                 "Diff preview mode: {}",
-                if app.git_show_staged { "STAGED" } else { "UNSTAGED" }
+                if app.git_show_staged {
+                    "STAGED"
+                } else {
+                    "UNSTAGED"
+                }
             ));
         }
         KeyCode::Char('r') => {
@@ -2234,30 +2258,30 @@ fn handle_git_key(
         KeyCode::Char('C') => {
             handle_commit_slash_command(app, "ai", agent_tx);
         }
-        KeyCode::Char('R') => {
-            match app.git_subview {
-                GitSubView::History => {
-                    if let Some(commit) = app.git_snapshot.recent_commits.get(app.git_item_idx) {
-                        let rev = commit.short_hash.clone();
-                        handle_review_slash_command(app, &rev, agent_tx);
-                    }
-                }
-                _ => {
-                    let arg = if app.git_show_staged || app.git_snapshot.staged_count > 0 {
-                        "staged"
-                    } else {
-                        ""
-                    };
-                    handle_review_slash_command(app, arg, agent_tx);
+        KeyCode::Char('R') => match app.git_subview {
+            GitSubView::History => {
+                if let Some(commit) = app.git_snapshot.recent_commits.get(app.git_item_idx) {
+                    let rev = commit.short_hash.clone();
+                    handle_review_slash_command(app, &rev, agent_tx);
                 }
             }
-        }
+            _ => {
+                let arg = if app.git_show_staged || app.git_snapshot.staged_count > 0 {
+                    "staged"
+                } else {
+                    ""
+                };
+                handle_review_slash_command(app, arg, agent_tx);
+            }
+        },
         KeyCode::Char('d') => {
             let staged = app.git_snapshot.staged_count > 0;
             match crate::git::audit_repo_diff(&app.cwd, staged, &app.cfg) {
                 Ok(audit) => {
-                    app.session
-                        .push_message(ChatMessage::system(format!("```text\n{}```", audit.format_summary())));
+                    app.session.push_message(ChatMessage::system(format!(
+                        "```text\n{}```",
+                        audit.format_summary()
+                    )));
                     app.notify(if audit.should_block_commit() {
                         format!(
                             "SECURITY GATE: {} secret hit(s), BiDi={} — inspect F1 Chat!",
@@ -2273,16 +2297,14 @@ fn handle_git_key(
                 Err(e) => app.notify(format!("Diff audit failed: {e}")),
             }
         }
-        KeyCode::Char('w') => {
-            match crate::git::git_checkpoint(&app.cwd, Some("tui")) {
-                Ok(ck) => app.notify(format!(
-                    "Saved non-destructive checkpoint `{}` ({}).",
-                    ck.ref_name,
-                    &ck.commit_hash[..ck.commit_hash.len().min(8)]
-                )),
-                Err(e) => app.notify(format!("Checkpoint failed: {e}")),
-            }
-        }
+        KeyCode::Char('w') => match crate::git::git_checkpoint(&app.cwd, Some("tui")) {
+            Ok(ck) => app.notify(format!(
+                "Saved non-destructive checkpoint `{}` ({}).",
+                ck.ref_name,
+                &ck.commit_hash[..ck.commit_hash.len().min(8)]
+            )),
+            Err(e) => app.notify(format!("Checkpoint failed: {e}")),
+        },
         KeyCode::Char('x') if app.git_subview == GitSubView::Changes => {
             if let Some(entry) = app.git_snapshot.entries.get(app.git_item_idx).cloned() {
                 if entry.untracked {
@@ -2336,7 +2358,11 @@ fn handle_git_key(
                 match crate::git::git_stash_pop(&app.cwd, Some(&st.reference)) {
                     Ok(msg) => {
                         app.refresh_git();
-                        app.notify(format!("Popped {}: {}", st.reference, msg.lines().next().unwrap_or("ok")));
+                        app.notify(format!(
+                            "Popped {}: {}",
+                            st.reference,
+                            msg.lines().next().unwrap_or("ok")
+                        ));
                     }
                     Err(e) => app.notify(format!("Stash pop failed: {e}")),
                 }
@@ -2364,8 +2390,9 @@ fn handle_git_slash_command(
         "status" | "st" => {
             app.refresh_git();
             let rep = app.git_snapshot.format_status_report();
-            app.session
-                .push_message(ChatMessage::system(format!("### Git Status\n```text\n{rep}```")));
+            app.session.push_message(ChatMessage::system(format!(
+                "### Git Status\n```text\n{rep}```"
+            )));
             app.auto_scroll = true;
         }
         "log" => {
@@ -2374,11 +2401,14 @@ fn handle_git_slash_command(
                 Ok(commits) => {
                     let body = commits
                         .into_iter()
-                        .map(|c| format!("{} | {:14} | {}", c.short_hash, c.relative_date, c.subject))
+                        .map(|c| {
+                            format!("{} | {:14} | {}", c.short_hash, c.relative_date, c.subject)
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    app.session
-                        .push_message(ChatMessage::system(format!("### Git Log\n```text\n{body}\n```")));
+                    app.session.push_message(ChatMessage::system(format!(
+                        "### Git Log\n```text\n{body}\n```"
+                    )));
                     app.auto_scroll = true;
                 }
                 Err(e) => app.notify(format!("git log failed: {e}")),
@@ -2459,7 +2489,9 @@ fn handle_diff_slash_command(app: &mut TuiApp, arg: &str) {
                     unified,
                 }) => {
                     let msg = if identical {
-                        format!("### Diff [SEEN]\n`{path_a}` and `{path_b}` are identical (0 changes).")
+                        format!(
+                            "### Diff [SEEN]\n`{path_a}` and `{path_b}` are identical (0 changes)."
+                        )
                     } else {
                         format!(
                             "### Text Diff (`+{additions} / -{deletions}`)\n```diff\n{unified}```"
@@ -2532,7 +2564,9 @@ fn handle_commit_slash_command(
         ) {
             Ok(d) if !d.trim().is_empty() => d,
             Ok(_) => {
-                app.notify("Nothing staged — stage files first in F6 Git ([Space]/[a]) or `/git stage`.");
+                app.notify(
+                    "Nothing staged — stage files first in F6 Git ([Space]/[a]) or `/git stage`.",
+                );
                 return;
             }
             Err(e) => {
@@ -2584,8 +2618,9 @@ fn handle_commit_slash_command(
                 ));
             }
             Err(e) => {
-                app.session
-                    .push_message(ChatMessage::system(format!("### Commit Blocked / Failed\n{e}")));
+                app.session.push_message(ChatMessage::system(format!(
+                    "### Commit Blocked / Failed\n{e}"
+                )));
                 app.notify("Commit blocked or failed — see details in F1 Chat.");
             }
         }
@@ -2680,21 +2715,11 @@ mod tests {
 
     #[test]
     fn windows_key_release_events_are_ignored_to_prevent_double_arrow_steps() {
-        let press = KeyEvent::new_with_kind(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-            KeyEventKind::Press,
-        );
-        let repeat = KeyEvent::new_with_kind(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-            KeyEventKind::Repeat,
-        );
-        let release = KeyEvent::new_with_kind(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        );
+        let press = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Press);
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
         assert!(is_actionable_key_event(press));
         assert!(is_actionable_key_event(repeat));
         assert!(

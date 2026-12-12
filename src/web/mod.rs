@@ -55,7 +55,11 @@ impl WebReconReport {
             self.title.as_deref().unwrap_or("(none)")
         );
         if !self.frameworks.is_empty() {
-            let _ = writeln!(out, "- **Detected Stack [SEEN]**: {}", self.frameworks.join(", "));
+            let _ = writeln!(
+                out,
+                "- **Detected Stack [SEEN]**: {}",
+                self.frameworks.join(", ")
+            );
         }
         if !self.hydration_markers.is_empty() {
             let _ = writeln!(
@@ -80,7 +84,11 @@ impl WebReconReport {
             }
         }
         if !self.api_hints.is_empty() {
-            let _ = writeln!(out, "\n**API / Endpoint Hints ({})**:", self.api_hints.len());
+            let _ = writeln!(
+                out,
+                "\n**API / Endpoint Hints ({})**:",
+                self.api_hints.len()
+            );
             for a in self.api_hints.iter().take(25) {
                 let _ = writeln!(out, "  - `{a}`");
             }
@@ -132,7 +140,11 @@ impl PlaywrightCaptureReport {
             let _ = writeln!(out, "- **Screenshots**: {}", shots.join(", "));
         }
         if !self.api_endpoints.is_empty() {
-            let _ = writeln!(out, "\n**Observed XHR/Fetch/GraphQL Endpoints ({})**:", self.api_endpoints.len());
+            let _ = writeln!(
+                out,
+                "\n**Observed XHR/Fetch/GraphQL Endpoints ({})**:",
+                self.api_endpoints.len()
+            );
             for ep in self.api_endpoints.iter().take(30) {
                 let _ = writeln!(out, "  - `{ep}`");
             }
@@ -225,7 +237,8 @@ fn parse_static_html(
         .into_iter()
         .collect();
 
-    let link_re = Regex::new(r#"(?i)<link[^>]+href=["']([^"']+\.css[^"']*)["']"#).expect("valid regex");
+    let link_re =
+        Regex::new(r#"(?i)<link[^>]+href=["']([^"']+\.css[^"']*)["']"#).expect("valid regex");
     let stylesheets: Vec<String> = link_re
         .captures_iter(html)
         .map(|c| c[1].to_owned())
@@ -233,8 +246,10 @@ fn parse_static_html(
         .into_iter()
         .collect();
 
-    let api_re = Regex::new(r#"["']((?:https?://[^"']+|)/(?:api|graphql|v[0-9]+|rpc|_next/data)[^"'\s]{0,120})["']"#)
-        .expect("valid regex");
+    let api_re = Regex::new(
+        r#"["']((?:https?://[^"']+|)/(?:api|graphql|v[0-9]+|rpc|_next/data)[^"'\s]{0,120})["']"#,
+    )
+    .expect("valid regex");
     let api_hints: Vec<String> = api_re
         .captures_iter(html)
         .map(|c| c[1].to_owned())
@@ -498,7 +513,10 @@ await browser.close();
         script_urls: str_list("scriptUrls"),
         storage_keys: str_list("storageKeys"),
         console_errors: str_list("consoleErrors"),
-        screenshots: str_list("screenshots").into_iter().map(PathBuf::from).collect(),
+        screenshots: str_list("screenshots")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
         dom_snapshot_path: dom_path,
         network_json_path: net_path,
     })
@@ -518,7 +536,10 @@ pub fn parse_har_summary(har_path: &Path, max_endpoints: usize) -> Result<String
 
     let mut grouped: BTreeMap<(String, String), (usize, Vec<u64>, String)> = BTreeMap::new();
     for entry in entries {
-        let method = entry["request"]["method"].as_str().unwrap_or("GET").to_owned();
+        let method = entry["request"]["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .to_owned();
         let full_url = entry["request"]["url"].as_str().unwrap_or("");
         // Strip query string params for clean endpoint grouping
         let base_url = full_url.split('?').next().unwrap_or(full_url).to_owned();
@@ -547,7 +568,11 @@ pub fn parse_har_summary(har_path: &Path, max_endpoints: usize) -> Result<String
     out.push_str("| Method | Endpoint [SEEN] | Hits | Status | MIME |\n|---|---|---|---|---|\n");
     for ((method, url), (hits, statuses, mime)) in grouped.into_iter().take(cap) {
         let st: Vec<String> = statuses.iter().map(ToString::to_string).collect();
-        let _ = writeln!(out, "| `{method}` | `{url}` | {hits} | {} | `{mime}` |", st.join(","));
+        let _ = writeln!(
+            out,
+            "| `{method}` | `{url}` | {hits} | {} | `{mime}` |",
+            st.join(",")
+        );
     }
     Ok(out)
 }

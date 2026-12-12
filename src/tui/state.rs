@@ -3,7 +3,9 @@
 use crate::agent::{AgentEngine, ApprovalRequest};
 use crate::config::{AppConfig, ConfigManager, ConfigScope};
 use crate::connectors::{Connector, ConnectorRegistry};
-use crate::git::{GitDiffOptions, GitSnapshot, diff_untracked_file, git_diff, git_show, inspect_repo};
+use crate::git::{
+    GitDiffOptions, GitSnapshot, diff_untracked_file, git_diff, git_show, inspect_repo,
+};
 use crate::re::{EnvironmentProbe, SandboxManager, ToolProbeStatus};
 use crate::session::{Session, SessionStore, SessionSummary};
 use ratatui::layout::Rect;
@@ -238,35 +240,180 @@ pub struct PaletteAction {
 
 /// Curated Command Palette entries for instant keyboard discovery.
 pub const PALETTE_ACTIONS: &[PaletteAction] = &[
-    PaletteAction { title: "Quick Native Binary Triage (0 tokens)", category: "RE", shortcut: "/triage", slash_cmd: "/triage" },
-    PaletteAction { title: "Open Connectors Switchboard (Live ON/OFF)", category: "View", shortcut: "F2 / Ctrl+K", slash_cmd: "/connectors" },
-    PaletteAction { title: "Open Universal Settings Studio", category: "View", shortcut: "F3 / Ctrl+O", slash_cmd: "/settings" },
-    PaletteAction { title: "Inspect Host Self-Awareness & RE Toolchain", category: "View", shortcut: "F4 / Ctrl+E", slash_cmd: "/env-tab" },
-    PaletteAction { title: "Open Saved Sessions Browser", category: "View", shortcut: "F5 / Ctrl+S", slash_cmd: "/sessions-tab" },
-    PaletteAction { title: "Open Git & Diff Workbench (Stage, Diff, Log, Review)", category: "Git", shortcut: "F6 / Ctrl+G", slash_cmd: "/git" },
-    PaletteAction { title: "AI Review Current Working-Tree / Staged Diff", category: "Git", shortcut: "/review", slash_cmd: "/review" },
-    PaletteAction { title: "AI Draft Conventional Commit from Staged Diff", category: "Git", shortcut: "/commit ai", slash_cmd: "/commit ai" },
-    PaletteAction { title: "Pre-Commit Secret-DLP & Trojan-Source Diff Scan", category: "Git", shortcut: "/git scan", slash_cmd: "/git scan" },
-    PaletteAction { title: "Create Safe Non-Destructive Git Checkpoint", category: "Git", shortcut: "/git checkpoint", slash_cmd: "/git checkpoint" },
-    PaletteAction { title: "Cycle Color & Accessibility Theme", category: "Visual", shortcut: "Ctrl+T", slash_cmd: "/theme" },
-    PaletteAction { title: "Switch Theme: Forge Ember (Official Brand)", category: "Visual", shortcut: "/theme", slash_cmd: "/theme forge-ember" },
-    PaletteAction { title: "Switch Theme: Obsidian RE", category: "Visual", shortcut: "/theme", slash_cmd: "/theme obsidian" },
-    PaletteAction { title: "Switch Theme: Tokyo Night RE", category: "Visual", shortcut: "/theme", slash_cmd: "/theme tokyo-night" },
-    PaletteAction { title: "Switch Theme: High Contrast Dark (WCAG AAA)", category: "Access", shortcut: "/theme", slash_cmd: "/theme high-contrast-dark" },
-    PaletteAction { title: "Switch Theme: Colorblind Safe (Okabe-Ito)", category: "Access", shortcut: "/theme", slash_cmd: "/theme colorblind-safe" },
-    PaletteAction { title: "Show REFORGE Pixel-Perfect Brand Logo & Telemetry", category: "Visual", shortcut: "/logo", slash_cmd: "/logo" },
-    PaletteAction { title: "Cycle Security Profile (ReadOnly/Assisted/Autonomous)", category: "Safety", shortcut: "/profile", slash_cmd: "/profile" },
-    PaletteAction { title: "Show Context Hygiene, Prompt-Cache & Shield Telemetry", category: "LLM", shortcut: "/hygiene", slash_cmd: "/hygiene" },
-    PaletteAction { title: "Micro-Prune Stale Tool Outputs (0 tokens)", category: "LLM", shortcut: "/prune", slash_cmd: "/prune" },
-    PaletteAction { title: "Compact Conversation Preserving [SEEN] & Constraints", category: "LLM", shortcut: "/compact", slash_cmd: "/compact" },
-    PaletteAction { title: "Export Context Handoff Markdown", category: "LLM", shortcut: "/handoff", slash_cmd: "/handoff" },
-    PaletteAction { title: "Defense Shield Status & Prompt-Injection Telemetry", category: "Safety", shortcut: "/defense", slash_cmd: "/defense status" },
-    PaletteAction { title: "Run Reforge x Driftwatch Audit on Current Workspace", category: "RE", shortcut: "/drift", slash_cmd: "/drift ." },
-    PaletteAction { title: "Import Skill / MCP JSON / Plugin into Connector", category: "Conn", shortcut: "/import", slash_cmd: "/import-modal" },
-    PaletteAction { title: "Export Session Markdown RE Report", category: "Session", shortcut: "/export", slash_cmd: "/export" },
-    PaletteAction { title: "Start New RE Session", category: "Session", shortcut: "Ctrl+N", slash_cmd: "/new" },
-    PaletteAction { title: "Run One-by-One RE Tools Setup Wizard", category: "RE", shortcut: "/setup", slash_cmd: "/setup" },
-    PaletteAction { title: "Show Keyboard Shortcuts & Help", category: "Help", shortcut: "Ctrl+H", slash_cmd: "/help" },
+    PaletteAction {
+        title: "Quick Native Binary Triage (0 tokens)",
+        category: "RE",
+        shortcut: "/triage",
+        slash_cmd: "/triage",
+    },
+    PaletteAction {
+        title: "Open Connectors Switchboard (Live ON/OFF)",
+        category: "View",
+        shortcut: "F2 / Ctrl+K",
+        slash_cmd: "/connectors",
+    },
+    PaletteAction {
+        title: "Open Universal Settings Studio",
+        category: "View",
+        shortcut: "F3 / Ctrl+O",
+        slash_cmd: "/settings",
+    },
+    PaletteAction {
+        title: "Inspect Host Self-Awareness & RE Toolchain",
+        category: "View",
+        shortcut: "F4 / Ctrl+E",
+        slash_cmd: "/env-tab",
+    },
+    PaletteAction {
+        title: "Open Saved Sessions Browser",
+        category: "View",
+        shortcut: "F5 / Ctrl+S",
+        slash_cmd: "/sessions-tab",
+    },
+    PaletteAction {
+        title: "Open Git & Diff Workbench (Stage, Diff, Log, Review)",
+        category: "Git",
+        shortcut: "F6 / Ctrl+G",
+        slash_cmd: "/git",
+    },
+    PaletteAction {
+        title: "AI Review Current Working-Tree / Staged Diff",
+        category: "Git",
+        shortcut: "/review",
+        slash_cmd: "/review",
+    },
+    PaletteAction {
+        title: "AI Draft Conventional Commit from Staged Diff",
+        category: "Git",
+        shortcut: "/commit ai",
+        slash_cmd: "/commit ai",
+    },
+    PaletteAction {
+        title: "Pre-Commit Secret-DLP & Trojan-Source Diff Scan",
+        category: "Git",
+        shortcut: "/git scan",
+        slash_cmd: "/git scan",
+    },
+    PaletteAction {
+        title: "Create Safe Non-Destructive Git Checkpoint",
+        category: "Git",
+        shortcut: "/git checkpoint",
+        slash_cmd: "/git checkpoint",
+    },
+    PaletteAction {
+        title: "Cycle Color & Accessibility Theme",
+        category: "Visual",
+        shortcut: "Ctrl+T",
+        slash_cmd: "/theme",
+    },
+    PaletteAction {
+        title: "Switch Theme: Forge Ember (Official Brand)",
+        category: "Visual",
+        shortcut: "/theme",
+        slash_cmd: "/theme forge-ember",
+    },
+    PaletteAction {
+        title: "Switch Theme: Obsidian RE",
+        category: "Visual",
+        shortcut: "/theme",
+        slash_cmd: "/theme obsidian",
+    },
+    PaletteAction {
+        title: "Switch Theme: Tokyo Night RE",
+        category: "Visual",
+        shortcut: "/theme",
+        slash_cmd: "/theme tokyo-night",
+    },
+    PaletteAction {
+        title: "Switch Theme: High Contrast Dark (WCAG AAA)",
+        category: "Access",
+        shortcut: "/theme",
+        slash_cmd: "/theme high-contrast-dark",
+    },
+    PaletteAction {
+        title: "Switch Theme: Colorblind Safe (Okabe-Ito)",
+        category: "Access",
+        shortcut: "/theme",
+        slash_cmd: "/theme colorblind-safe",
+    },
+    PaletteAction {
+        title: "Show REFORGE Pixel-Perfect Brand Logo & Telemetry",
+        category: "Visual",
+        shortcut: "/logo",
+        slash_cmd: "/logo",
+    },
+    PaletteAction {
+        title: "Cycle Security Profile (ReadOnly/Assisted/Autonomous)",
+        category: "Safety",
+        shortcut: "/profile",
+        slash_cmd: "/profile",
+    },
+    PaletteAction {
+        title: "Show Context Hygiene, Prompt-Cache & Shield Telemetry",
+        category: "LLM",
+        shortcut: "/hygiene",
+        slash_cmd: "/hygiene",
+    },
+    PaletteAction {
+        title: "Micro-Prune Stale Tool Outputs (0 tokens)",
+        category: "LLM",
+        shortcut: "/prune",
+        slash_cmd: "/prune",
+    },
+    PaletteAction {
+        title: "Compact Conversation Preserving [SEEN] & Constraints",
+        category: "LLM",
+        shortcut: "/compact",
+        slash_cmd: "/compact",
+    },
+    PaletteAction {
+        title: "Export Context Handoff Markdown",
+        category: "LLM",
+        shortcut: "/handoff",
+        slash_cmd: "/handoff",
+    },
+    PaletteAction {
+        title: "Defense Shield Status & Prompt-Injection Telemetry",
+        category: "Safety",
+        shortcut: "/defense",
+        slash_cmd: "/defense status",
+    },
+    PaletteAction {
+        title: "Run Reforge x Driftwatch Audit on Current Workspace",
+        category: "RE",
+        shortcut: "/drift",
+        slash_cmd: "/drift .",
+    },
+    PaletteAction {
+        title: "Import Skill / MCP JSON / Plugin into Connector",
+        category: "Conn",
+        shortcut: "/import",
+        slash_cmd: "/import-modal",
+    },
+    PaletteAction {
+        title: "Export Session Markdown RE Report",
+        category: "Session",
+        shortcut: "/export",
+        slash_cmd: "/export",
+    },
+    PaletteAction {
+        title: "Start New RE Session",
+        category: "Session",
+        shortcut: "Ctrl+N",
+        slash_cmd: "/new",
+    },
+    PaletteAction {
+        title: "Run One-by-One RE Tools Setup Wizard",
+        category: "RE",
+        shortcut: "/setup",
+        slash_cmd: "/setup",
+    },
+    PaletteAction {
+        title: "Show Keyboard Shortcuts & Help",
+        category: "Help",
+        shortcut: "Ctrl+H",
+        slash_cmd: "/help",
+    },
 ];
 
 /// Interactive layout hitboxes captured during render for accurate mouse clicks.
@@ -282,9 +429,7 @@ pub struct UiHitboxes {
 /// Convert a UTF-8 character index to its byte offset inside `s`.
 #[must_use]
 pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map_or(s.len(), |(b, _)| b)
+    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
 }
 
 /// Active tool-execution log entry shown while streaming.
@@ -728,13 +873,16 @@ impl TuiApp {
         match self.git_subview {
             GitSubView::Changes => {
                 let Some(entry) = self.git_snapshot.entries.get(self.git_item_idx).cloned() else {
-                    self.git_diff_title = format!("Working Tree Clean ({})", self.git_snapshot.branch);
+                    self.git_diff_title =
+                        format!("Working Tree Clean ({})", self.git_snapshot.branch);
                     self.git_diff_text = self
                         .git_snapshot
                         .recent_commits
                         .first()
                         .and_then(|c| git_show(&repo_root, &c.short_hash, None, false).ok())
-                        .unwrap_or_else(|| "Working tree is clean — no uncommitted changes.".to_owned());
+                        .unwrap_or_else(|| {
+                            "Working tree is clean — no uncommitted changes.".to_owned()
+                        });
                     return;
                 };
 
@@ -760,13 +908,18 @@ impl TuiApp {
                     );
                     self.git_diff_text = match diff_res {
                         Ok(d) if !d.trim().is_empty() => d,
-                        Ok(_) => "(empty diff for this mode — press [t] to switch staged/unstaged)".to_owned(),
+                        Ok(_) => "(empty diff for this mode — press [t] to switch staged/unstaged)"
+                            .to_owned(),
                         Err(e) => format!("Failed to compute diff: {e}"),
                     };
                 }
             }
             GitSubView::History => {
-                let Some(commit) = self.git_snapshot.recent_commits.get(self.git_item_idx).cloned()
+                let Some(commit) = self
+                    .git_snapshot
+                    .recent_commits
+                    .get(self.git_item_idx)
+                    .cloned()
                 else {
                     self.git_diff_title = "Commit History".to_owned();
                     self.git_diff_text = "(no commits yet)".to_owned();
@@ -780,14 +933,20 @@ impl TuiApp {
                 let branch_len = self.git_snapshot.branches.len();
                 if let Some(br) = self.git_snapshot.branches.get(self.git_item_idx).cloned() {
                     self.git_diff_title = format!("Branch: {}", br.name);
-                    let log_preview = crate::git::git_log(&repo_root, 12, None, None, Some(&br.name))
-                        .map(|list| {
-                            list.into_iter()
-                                .map(|c| format!("{}  {:14}  {}", c.short_hash, c.relative_date, c.subject))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_else(|e| format!("(log unavailable: {e})"));
+                    let log_preview =
+                        crate::git::git_log(&repo_root, 12, None, None, Some(&br.name))
+                            .map(|list| {
+                                list.into_iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{}  {:14}  {}",
+                                            c.short_hash, c.relative_date, c.subject
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_else(|e| format!("(log unavailable: {e})"));
                     let up = br.upstream.as_deref().unwrap_or("(no upstream)");
                     self.git_diff_text = format!(
                         "Branch   : {}{}\nUpstream : {} {}\n\nRecent commits on `{}`:\n{}\n\nPress [Enter] to checkout | [n] to create new branch",
@@ -842,33 +1001,108 @@ impl TuiApp {
 /// Built-in slash commands for live autocomplete and help display.
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show all keyboard shortcuts and slash commands"),
-    ("/triage <path>", "Run instant zero-token native RE triage on a file"),
-    ("/pipeline <target>", "Run structured 6-stage RE pipeline (Ingest->Extract->Spec->Verify)"),
-    ("/web <url>", "Run instant static Web RE recon on an HTTP/HTTPS URL"),
-    ("/drift [path]", "Run Reforge x Driftwatch dependency audit on workspace/binary"),
-    ("/docs <lib> <topic>", "Fetch cached Context7 live docs for a library/framework"),
-    ("/connectors", "Open Connectors Switchboard (toggle ON/OFF live)"),
-    ("/import <path>", "Deterministically convert a skill/MCP/plugin/Craft extension or theme.json into a Connector"),
-    ("/settings", "Open Universal Settings Studio (providers, themes, scopes)"),
+    (
+        "/triage <path>",
+        "Run instant zero-token native RE triage on a file",
+    ),
+    (
+        "/pipeline <target>",
+        "Run structured 6-stage RE pipeline (Ingest->Extract->Spec->Verify)",
+    ),
+    (
+        "/web <url>",
+        "Run instant static Web RE recon on an HTTP/HTTPS URL",
+    ),
+    (
+        "/drift [path]",
+        "Run Reforge x Driftwatch dependency audit on workspace/binary",
+    ),
+    (
+        "/docs <lib> <topic>",
+        "Fetch cached Context7 live docs for a library/framework",
+    ),
+    (
+        "/connectors",
+        "Open Connectors Switchboard (toggle ON/OFF live)",
+    ),
+    (
+        "/import <path>",
+        "Deterministically convert a skill/MCP/plugin/Craft extension or theme.json into a Connector",
+    ),
+    (
+        "/settings",
+        "Open Universal Settings Studio (providers, themes, scopes)",
+    ),
     ("/env", "Open Host Self-Awareness & RE Tools Workbench"),
-    ("/git [subcmd]", "Open F6 Git Workbench or run: status | log | scan | checkpoint | review"),
-    ("/diff [args]", "Instant diff: working tree, staged, refA..refB, or <fileA> <fileB> (incl. RE binary diff)"),
-    ("/commit [msg|ai]", "Commit staged changes (Secret-DLP/BiDi gated) or draft message with AI"),
-    ("/review [staged|rev]", "Send bounded, noise-filtered diff to the RE Agent for deep review"),
-    ("/blame <file> [a-b]", "Show bounded git blame provenance for a file/line range"),
-    ("/profile [mode]", "Switch security profile (read-only | assisted | autonomous)"),
-    ("/theme [id]", "Cycle or select visual/accessibility theme (incl. forge-ember, tokyo-night)"),
-    ("/logo", "Display the pixel-perfect REFORGE brand emblem & palette telemetry"),
-    ("/provider <id>", "Switch active LLM provider (openai, anthropic, gemini, xai, mistral, deepseek, ollama)"),
+    (
+        "/git [subcmd]",
+        "Open F6 Git Workbench or run: status | log | scan | checkpoint | review",
+    ),
+    (
+        "/diff [args]",
+        "Instant diff: working tree, staged, refA..refB, or <fileA> <fileB> (incl. RE binary diff)",
+    ),
+    (
+        "/commit [msg|ai]",
+        "Commit staged changes (Secret-DLP/BiDi gated) or draft message with AI",
+    ),
+    (
+        "/review [staged|rev]",
+        "Send bounded, noise-filtered diff to the RE Agent for deep review",
+    ),
+    (
+        "/blame <file> [a-b]",
+        "Show bounded git blame provenance for a file/line range",
+    ),
+    (
+        "/profile [mode]",
+        "Switch security profile (read-only | assisted | autonomous)",
+    ),
+    (
+        "/theme [id]",
+        "Cycle or select visual/accessibility theme (incl. forge-ember, tokyo-night)",
+    ),
+    (
+        "/logo",
+        "Display the pixel-perfect REFORGE brand emblem & palette telemetry",
+    ),
+    (
+        "/provider <id>",
+        "Switch active LLM provider (openai, anthropic, gemini, xai, mistral, deepseek, ollama)",
+    ),
     ("/model <name>", "Switch active model"),
-    ("/compact [focus]", "Condense earlier messages preserving [SEEN] evidence & negative constraints"),
-    ("/pin <rule|list|clear>", "Pin a mandatory rule/constraint that survives every /compact & /handoff"),
-    ("/prune", "Zero-token micro-compaction: mask old tool outputs to sandbox pointers"),
-    ("/hygiene", "Show live Context Budget, Prompt-Cache Hit %, and Defense Shield telemetry"),
-    ("/handoff [path]", "Export portable Context Handoff Markdown (goals, constraints, [SEEN])"),
-    ("/defense [cmd]", "Prompt-injection shield control: status | clear | off | standard | paranoid"),
-    ("/export [path]", "Export conversation as Markdown RE Report"),
-    ("/setup", "Exit to one-by-one optional RE tools Setup Wizard"),
+    (
+        "/compact [focus]",
+        "Condense earlier messages preserving [SEEN] evidence & negative constraints",
+    ),
+    (
+        "/pin <rule|list|clear>",
+        "Pin a mandatory rule/constraint that survives every /compact & /handoff",
+    ),
+    (
+        "/prune",
+        "Zero-token micro-compaction: mask old tool outputs to sandbox pointers",
+    ),
+    (
+        "/hygiene",
+        "Show live Context Budget, Prompt-Cache Hit %, and Defense Shield telemetry",
+    ),
+    (
+        "/handoff [path]",
+        "Export portable Context Handoff Markdown (goals, constraints, [SEEN])",
+    ),
+    (
+        "/defense [cmd]",
+        "Prompt-injection shield control: status | clear | off | standard | paranoid",
+    ),
+    (
+        "/export [path]",
+        "Export conversation as Markdown RE Report",
+    ),
+    (
+        "/setup",
+        "Exit to one-by-one optional RE tools Setup Wizard",
+    ),
     ("/new", "Start a fresh conversation session"),
     ("/quit", "Save session and exit Reforge"),
 ];

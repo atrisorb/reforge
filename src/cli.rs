@@ -459,7 +459,11 @@ pub enum PipelineCmd {
         #[arg(long)]
         kind: Option<String>,
         /// Objective for spec/build synthesis.
-        #[arg(short, long, default_value = "Understand architecture, contracts, and produce clean-room spec")]
+        #[arg(
+            short,
+            long,
+            default_value = "Understand architecture, contracts, and produce clean-room spec"
+        )]
         goal: String,
         /// Clean-room behavioral mode vs deep internal analysis mode.
         #[arg(long, value_enum, default_value_t = CliPipelineMode::CleanRoom)]
@@ -631,7 +635,10 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         None | Some(Commands::Chat) => {
             // First-run one-by-one optional RE tools setup wizard
-            if !cfg.re.setup_completed && !cli.no_setup && std::io::IsTerminal::is_terminal(&io::stdin()) {
+            if !cfg.re.setup_completed
+                && !cli.no_setup
+                && std::io::IsTerminal::is_terminal(&io::stdin())
+            {
                 run_interactive_setup(&mut cfg_mgr, &mut cfg, &cwd)?;
             }
             loop {
@@ -641,9 +648,15 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     cfg.connectors.auto_import_inbox,
                     cfg.connectors.dedup_strategy,
                 );
-                let (want_setup, mgr_back, cfg_back) =
-                    run_tui(cwd.clone(), cfg_mgr, cfg, fresh_env, sandbox.clone(), fresh_reg)
-                        .await?;
+                let (want_setup, mgr_back, cfg_back) = run_tui(
+                    cwd.clone(),
+                    cfg_mgr,
+                    cfg,
+                    fresh_env,
+                    sandbox.clone(),
+                    fresh_reg,
+                )
+                .await?;
                 cfg_mgr = mgr_back;
                 cfg = cfg_back;
                 if want_setup {
@@ -808,7 +821,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     "Defense: {} | DLP: {} | Prompt Cache: {}",
                     cfg.agent.prompt_injection_defense.label(),
                     cfg.agent.secret_redaction.label(),
-                    if cfg.agent.prompt_caching { "ON" } else { "OFF" }
+                    if cfg.agent.prompt_caching {
+                        "ON"
+                    } else {
+                        "OFF"
+                    }
                 ),
             ];
             println!();
@@ -826,8 +843,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 "{}",
                 format_awareness_summary(&cfg, &deep_env, &sandbox, &registry, &sess)
             );
-            println!("User Config   : {}", cfg_mgr.config_path(ConfigScope::User).display());
-            println!("Project Config: {}", cfg_mgr.config_path(ConfigScope::Project).display());
+            println!(
+                "User Config   : {}",
+                cfg_mgr.config_path(ConfigScope::User).display()
+            );
+            println!(
+                "Project Config: {}",
+                cfg_mgr.config_path(ConfigScope::Project).display()
+            );
             println!("\nMounted Storage Volumes:");
             for vol in &storage.volumes {
                 println!(
@@ -841,7 +864,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             if let Some(ref store) = cfg.credential_store {
                 let dotenvs = store.loaded_dotenv_paths();
                 if dotenvs.is_empty() {
-                    println!("  .env files      : none found (checked CWD, project root, .reforge/, user config dir)");
+                    println!(
+                        "  .env files      : none found (checked CWD, project root, .reforge/, user config dir)"
+                    );
                 } else {
                     for p in dotenvs {
                         println!("  .env loaded     : {}", p.display());
@@ -849,7 +874,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
                 if cfg!(windows) {
                     let (hkcu, hklm) = store.windows_registry_counts();
-                    println!("  Windows Registry: active fallback ({hkcu} HKCU + {hklm} HKLM env vars)");
+                    println!(
+                        "  Windows Registry: active fallback ({hkcu} HKCU + {hklm} HKLM env vars)"
+                    );
                 }
             }
             if let Some(ref auto) = cfg.auto_selected_provider {
@@ -857,7 +884,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
             println!("\nProviders:");
             for p in cfg.providers.values() {
-                let active = if p.id == cfg.active_provider { "*" } else { " " };
+                let active = if p.id == cfg.active_provider {
+                    "*"
+                } else {
+                    " "
+                };
                 println!(
                     "  {active} {:<18} [{:<28}] {}",
                     p.id,
@@ -910,11 +941,17 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     .map(|p| format!("CONNECTED ({})", p.display()))
                     .unwrap_or_else(|| "Native Rust Registry Auditor active (set REFORGE_DRIFTWATCH_DIR for local MCP)".to_owned())
             );
-            println!("  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)");
+            println!(
+                "  - Context7 Live Docs  : READY (https://mcp.context7.com/mcp + local sandbox cache)"
+            );
             let craft_suite = CraftSuiteBridge::discover();
             println!(
                 "  - Craft App Suite     : launcher={} | {}/{} apps installed | extensions_store={}",
-                if craft_suite.launcher_path.is_some() { "FOUND" } else { "missing" },
+                if craft_suite.launcher_path.is_some() {
+                    "FOUND"
+                } else {
+                    "missing"
+                },
                 craft_suite.installed_app_count(),
                 craft_suite.apps.len(),
                 craft_suite
@@ -925,18 +962,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             let ca_bridge = CraftAnythingBridge::discover();
             println!(
                 "  - Craft Anything      : {} (standalone MCP stdio + Stage 6 web-pixels-compare)",
-                ca_bridge
-                    .cli_path
-                    .as_ref()
-                    .map_or_else(|| "not installed (Reforge native triage active)".to_owned(), |p| format!("READY ({})", p.display()))
+                ca_bridge.cli_path.as_ref().map_or_else(
+                    || "not installed (Reforge native triage active)".to_owned(),
+                    |p| format!("READY ({})", p.display())
+                )
             );
             let indd_bridge = InddCliBridge::discover();
             println!(
                 "  - indd-utils (INDD)   : {} (standalone CLI + built-in pure-Rust header/XMP fallback)",
-                indd_bridge
-                    .binary_path
-                    .as_ref()
-                    .map_or_else(|| "not installed (pure-Rust fallback active)".to_owned(), |p| format!("READY ({})", p.display()))
+                indd_bridge.binary_path.as_ref().map_or_else(
+                    || "not installed (pure-Rust fallback active)".to_owned(),
+                    |p| format!("READY ({})", p.display())
+                )
             );
             println!("\nLLM Hygiene & Prompt-Injection Defense:");
             println!(
@@ -1118,7 +1155,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 PipelineCmd::List => {
                     let runs = store.list();
                     if runs.is_empty() {
-                        println!("No pipeline runs yet. Start one with `reforge pipeline run <target>`.");
+                        println!(
+                            "No pipeline runs yet. Start one with `reforge pipeline run <target>`."
+                        );
                     } else {
                         println!(
                             "{:<25} {:<20} {:<10} TARGET",
@@ -1202,7 +1241,10 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 }
                 DriftCmd::Sync { path, max_deps } => {
                     let lines = dw.sync_target_to_driftwatch(&path, max_deps).await?;
-                    println!("Synced {} dependency entries to local driftwatch:", lines.len());
+                    println!(
+                        "Synced {} dependency entries to local driftwatch:",
+                        lines.len()
+                    );
                     for l in lines {
                         println!("  {l}");
                     }
@@ -1234,8 +1276,15 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 } else {
                     println!("=== REFORGE PROMPT-INJECTION SCAN ===");
                     println!("Target          : {}", path.display());
-                    println!("Risk            : {} (score: {})", report.risk.label(), report.score);
-                    println!("Stealth Unicode : {} char(s) detected", report.invisible_chars_stripped);
+                    println!(
+                        "Risk            : {} (score: {})",
+                        report.risk.label(),
+                        report.score
+                    );
+                    println!(
+                        "Stealth Unicode : {} char(s) detected",
+                        report.invisible_chars_stripped
+                    );
                     if report.findings.is_empty() {
                         println!("Findings        : none (clean)");
                     } else {
@@ -1332,8 +1381,13 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                         if identical {
                             println!("IDENTICAL [SEEN]: `{path_a}` == `{path_b}` (0 changes)");
                         } else {
-                            println!("Text Diff [SEEN]: `{path_a}` vs `{path_b}` (+{additions} / -{deletions})\n");
-                            print!("{}", crate::git::render_diff_ansi(&unified, cfg.ui.ascii_only));
+                            println!(
+                                "Text Diff [SEEN]: `{path_a}` vs `{path_b}` (+{additions} / -{deletions})\n"
+                            );
+                            print!(
+                                "{}",
+                                crate::git::render_diff_ansi(&unified, cfg.ui.ascii_only)
+                            );
                         }
                     }
                     crate::git::UniversalDiffOutput::Binary(rep) => {
@@ -1374,7 +1428,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     }
                 }
                 CraftCmd::Route { file, json } => {
-                    let p = if file.is_absolute() { file } else { cwd.join(file) };
+                    let p = if file.is_absolute() {
+                        file
+                    } else {
+                        cwd.join(file)
+                    };
                     if let Some(route) = bridge.route_file(&p) {
                         if json {
                             println!("{}", serde_json::to_string_pretty(&route)?);
@@ -1399,11 +1457,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             println!("Note   : {}", route.note);
                         }
                     } else {
-                        println!("No canonical Craft App Suite routing for `{}`.", p.display());
+                        println!(
+                            "No canonical Craft App Suite routing for `{}`.",
+                            p.display()
+                        );
                     }
                 }
                 CraftCmd::Theme { path, json } => {
-                    let p = if path.is_absolute() { path } else { cwd.join(path) };
+                    let p = if path.is_absolute() {
+                        path
+                    } else {
+                        cwd.join(path)
+                    };
                     let rep = validate_and_inspect_craft_theme(&p)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1425,7 +1490,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     convert_idml,
                     json,
                 } => {
-                    let p = if file.is_absolute() { file } else { cwd.join(file) };
+                    let p = if file.is_absolute() {
+                        file
+                    } else {
+                        cwd.join(file)
+                    };
                     let rep = inspect_indd_native(&p)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -1605,8 +1674,9 @@ async fn handle_cli_git(
             if audit.should_block_commit() {
                 return Err(crate::error::ReforgeError::ToolExecution {
                     tool: "git_scan".to_owned(),
-                    message: "Diff security scan detected secret(s) or Trojan-Source BiDi character(s)."
-                        .to_owned(),
+                    message:
+                        "Diff security scan detected secret(s) or Trojan-Source BiDi character(s)."
+                            .to_owned(),
                 });
             }
         }
@@ -1664,8 +1734,18 @@ async fn handle_cli_git(
                 },
                 distilled.rendered
             );
-            run_headless_ask(cfg, env, sandbox, registry, prompt, None, Vec::new(), yes, false)
-                .await?;
+            run_headless_ask(
+                cfg,
+                env,
+                sandbox,
+                registry,
+                prompt,
+                None,
+                Vec::new(),
+                yes,
+                false,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1725,7 +1805,10 @@ async fn run_headless_ask(
 
     let full_prompt = if let Some(ref fpath) = file {
         let triage = triage_file(fpath, cfg.re.max_preview_items)?;
-        format!("{}\n\nUser request:\n{prompt}", triage.to_compact_markdown())
+        format!(
+            "{}\n\nUser request:\n{prompt}",
+            triage.to_compact_markdown()
+        )
     } else {
         prompt
     };
@@ -1769,7 +1852,10 @@ async fn run_headless_ask(
                 risk,
                 summary,
             } => {
-                eprintln!("\n[SECURITY ALERT — {} in `{source}`] {summary}", risk.label());
+                eprintln!(
+                    "\n[SECURITY ALERT — {} in `{source}`] {summary}",
+                    risk.label()
+                );
             }
             AgentEvent::Notice(msg) if !json_output => {
                 eprintln!("\n[notice] {msg}");
@@ -1841,9 +1927,18 @@ async fn resolve_ambiguous_pipeline_interactively(
     let stdin = io::stdin();
     let mut reader = stdin.lock();
 
-    writeln!(out, "\n==================================================================")?;
-    writeln!(out, "  AMBIGUOUS TARGET — Deterministic Pipeline Classification Uncertain")?;
-    writeln!(out, "==================================================================")?;
+    writeln!(
+        out,
+        "\n=================================================================="
+    )?;
+    writeln!(
+        out,
+        "  AMBIGUOUS TARGET — Deterministic Pipeline Classification Uncertain"
+    )?;
+    writeln!(
+        out,
+        "=================================================================="
+    )?;
     writeln!(out, "  Target   : {target}")?;
     writeln!(out, "  Evidence : {}", cls.evidence.join(" ; "))?;
     writeln!(
@@ -1853,9 +1948,19 @@ async fn resolve_ambiguous_pipeline_interactively(
         cls.kind.blueprint().slug
     )?;
     writeln!(out, "\n  How would you like to choose the pipeline?")?;
-    writeln!(out, "    [1] Let the environment-aware LLM choose the optimal pipeline")?;
-    writeln!(out, "    [2] Pick manually from all 14 Reforge pipeline archetypes")?;
-    writeln!(out, "    [3] Keep heuristic default (`{}`)", cls.kind.blueprint().slug)?;
+    writeln!(
+        out,
+        "    [1] Let the environment-aware LLM choose the optimal pipeline"
+    )?;
+    writeln!(
+        out,
+        "    [2] Pick manually from all 14 Reforge pipeline archetypes"
+    )?;
+    writeln!(
+        out,
+        "    [3] Keep heuristic default (`{}`)",
+        cls.kind.blueprint().slug
+    )?;
     write!(out, "  Choice [1/2/3]: ")?;
     out.flush()?;
 
@@ -1863,7 +1968,10 @@ async fn resolve_ambiguous_pipeline_interactively(
     reader.read_line(&mut line)?;
     match line.trim() {
         "1" => {
-            writeln!(out, "  -> Asking environment-aware LLM to choose optimal pipeline...")?;
+            writeln!(
+                out,
+                "  -> Asking environment-aware LLM to choose optimal pipeline..."
+            )?;
             out.flush()?;
             match ask_llm_to_choose_pipeline(target, goal, cls, cfg, env, storage).await {
                 Ok((chosen, reason)) => {
@@ -1888,7 +1996,13 @@ async fn resolve_ambiguous_pipeline_interactively(
             writeln!(out, "\n  Available Pipelines:")?;
             for (idx, k) in PipelineKind::ALL.iter().enumerate() {
                 let bp = k.blueprint();
-                writeln!(out, "    {:>2}. {:<24} — {}", idx + 1, bp.slug, bp.display_name)?;
+                writeln!(
+                    out,
+                    "    {:>2}. {:<24} — {}",
+                    idx + 1,
+                    bp.slug,
+                    bp.display_name
+                )?;
             }
             write!(out, "  Enter number (1-{}): ", PipelineKind::ALL.len())?;
             out.flush()?;

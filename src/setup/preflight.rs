@@ -216,9 +216,7 @@ impl PreflightPlan {
 
     /// Live-refresh ALL mounted disks' free space right now (without closing the terminal!).
     pub fn refresh_disks_live(&mut self) {
-        let prev_mount = self
-            .selected_disk()
-            .map(|d| d.mount_point.clone());
+        let prev_mount = self.selected_disk().map(|d| d.mount_point.clone());
         self.storage = StorageSnapshot::scan_live();
         if let Some(m) = prev_mount
             && let Some(idx) = self.storage.volumes.iter().position(|v| v.mount_point == m)
@@ -359,9 +357,7 @@ pub fn run_interactive_preflight(
                             break true;
                         }
                         let needed = format_mb(plan.total_required_mb());
-                        let disk_name = plan
-                            .selected_disk()
-                            .map_or("none", |d| d.name.as_str());
+                        let disk_name = plan.selected_disk().map_or("none", |d| d.name.as_str());
                         let avail = plan.selected_disk().map_or(0, |d| d.available_mb);
                         plan.status_banner = Some(format!(
                             "BLOCKED: Need {needed}, but {disk_name} only has {} free! Clean disk space or select another disk (Tab), then press [r] to re-check live.",
@@ -396,7 +392,11 @@ pub fn run_interactive_preflight(
     let mut installed_tools = Vec::new();
     if !to_install.is_empty() {
         let mut out = io::stdout();
-        writeln!(out, "\n=== Reforge Preflight Installer ({} tool(s)) ===", to_install.len())?;
+        writeln!(
+            out,
+            "\n=== Reforge Preflight Installer ({} tool(s)) ===",
+            to_install.len()
+        )?;
         if let Some(vol) = plan.selected_disk() {
             writeln!(
                 out,
@@ -449,7 +449,10 @@ fn draw_preflight_ui(
 
     let header_lines = vec![
         Line::from(Span::styled(
-            format!(" Pipeline Preflight Gate — {} ({}) ", plan.blueprint_name, plan.blueprint_slug),
+            format!(
+                " Pipeline Preflight Gate — {} ({}) ",
+                plan.blueprint_name, plan.blueprint_slug
+            ),
             theme.title(),
         )),
         Line::from(vec![
@@ -457,7 +460,11 @@ fn draw_preflight_ui(
             Span::styled(
                 format_mb(needed_mb),
                 Style::default()
-                    .fg(if selected_fits { theme.success } else { theme.danger })
+                    .fg(if selected_fits {
+                        theme.success
+                    } else {
+                        theme.danger
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("  |  Selected Volume: ", theme.muted_style()),
@@ -466,7 +473,11 @@ fn draw_preflight_ui(
                     || "none".to_owned(),
                     |d| format!("{} ({})", d.name, d.display_space()),
                 ),
-                Style::default().fg(if selected_fits { theme.accent } else { theme.danger }),
+                Style::default().fg(if selected_fits {
+                    theme.accent
+                } else {
+                    theme.danger
+                }),
             ),
         ]),
     ];
@@ -506,10 +517,20 @@ fn draw_preflight_ui(
                 format_mb(item.needed_mb)
             };
             let line = Line::from(vec![
-                Span::styled(format!(" {box_txt:<8} "), Style::default().fg(box_color).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" {box_txt:<8} "),
+                    Style::default().fg(box_color).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!("{:<24} ", item.name), theme.text()),
                 Span::styled(format!("[{vis}] {:>8}  ", sz), theme.muted_style()),
-                Span::styled(item.status_label.clone(), Style::default().fg(if item.already_satisfied { theme.success } else { theme.info })),
+                Span::styled(
+                    item.status_label.clone(),
+                    Style::default().fg(if item.already_satisfied {
+                        theme.success
+                    } else {
+                        theme.info
+                    }),
+                ),
             ]);
             let mut li = ListItem::new(line);
             if !plan.focus_disks && idx == plan.cursor_tool_idx {
@@ -542,7 +563,11 @@ fn draw_preflight_ui(
         .map(|(idx, vol)| {
             let fits = vol.can_fit(needed_mb);
             let badge = if fits { "FITS" } else { "FULL" };
-            let marker = if idx == plan.selected_disk_idx { ">" } else { " " };
+            let marker = if idx == plan.selected_disk_idx {
+                ">"
+            } else {
+                " "
+            };
             let line = Line::from(vec![
                 Span::styled(format!(" {marker} "), Style::default().fg(theme.accent)),
                 Span::styled(
@@ -551,7 +576,10 @@ fn draw_preflight_ui(
                         .fg(if fits { theme.success } else { theme.danger })
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("{} — {}", vol.name, vol.display_space()), theme.text()),
+                Span::styled(
+                    format!("{} — {}", vol.name, vol.display_space()),
+                    theme.text(),
+                ),
             ]);
             let mut li = ListItem::new(line);
             if plan.focus_disks && idx == plan.selected_disk_idx {
@@ -582,7 +610,9 @@ fn draw_preflight_ui(
                 "BLOCKED: No mounted disk has {} free! Clean disk space now, then press [r] to verify LIVE without closing this terminal.",
                 format_mb(needed_mb)
             ),
-            Style::default().fg(theme.danger).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.danger)
+                .add_modifier(Modifier::BOLD),
         ))
     } else if !selected_fits {
         Line::from(Span::styled(
@@ -590,10 +620,15 @@ fn draw_preflight_ui(
                 "BLOCKED: Selected disk lacks {} free. Switch disk (Tab + Up/Down) OR free space and press [r] to refresh LIVE.",
                 format_mb(needed_mb)
             ),
-            Style::default().fg(theme.danger).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.danger)
+                .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref msg) = plan.status_banner {
-        Line::from(Span::styled(msg.clone(), Style::default().fg(theme.warning)))
+        Line::from(Span::styled(
+            msg.clone(),
+            Style::default().fg(theme.warning),
+        ))
     } else if let Some(item) = plan.items.get(plan.cursor_tool_idx) {
         Line::from(format!(
             "{} — {} | Fallback: {}",
@@ -650,12 +685,22 @@ fn install_confirmed_tools(
             )?;
             continue;
         };
-        writeln!(out, "\n-> Installing {} ({})...", item.name, format_mb(item.needed_mb))?;
+        writeln!(
+            out,
+            "\n-> Installing {} ({})...",
+            item.name,
+            format_mb(item.needed_mb)
+        )?;
         writeln!(out, "   Command: {cmd}")?;
         out.flush()?;
         match super::install_and_verify(cmd, &mut run, || reprobe(&item.id)) {
             InstallVerdict::Verified { path, .. } => {
-                writeln!(out, "   [OK] {} installed and verified at {}.", item.name, path.display())?;
+                writeln!(
+                    out,
+                    "   [OK] {} installed and verified at {}.",
+                    item.name,
+                    path.display()
+                )?;
                 installed_tools.push(item.id.clone());
             }
             InstallVerdict::BelowMinimum { path } => {
@@ -708,7 +753,10 @@ mod tests {
             plan.cursor_tool_idx = idx;
             let msg = plan.toggle_current_tool();
             assert!(msg.contains("LOCKED"));
-            assert!(plan.items[idx].selected, "required tool must stay locked selected");
+            assert!(
+                plan.items[idx].selected,
+                "required tool must stay locked selected"
+            );
         }
 
         // Simulate a disk with only 100 MB free -> MUST block installation!
@@ -808,11 +856,26 @@ mod tests {
         // Only tools whose command succeeded are looked for again.
         assert_eq!(reprobed, ["ok", "already", "vanished", "old"]);
         let text = String::from_utf8(out).expect("utf8");
-        assert!(text.contains("[OK] ok-name installed and verified at /opt/ok/bin/ok."), "{text}");
-        assert!(text.contains("vanished-name was not found afterwards (fallback: vanished-fallback)"), "{text}");
-        assert!(text.contains("old-name at /opt/old/bin/old is still below the minimum version"), "{text}");
-        assert!(text.contains("Installation command failed for broken-name (exited with code 2"), "{text}");
-        assert!(text.contains("[MANUAL] manual-name has no automatic package-manager recipe on linux"), "{text}");
+        assert!(
+            text.contains("[OK] ok-name installed and verified at /opt/ok/bin/ok."),
+            "{text}"
+        );
+        assert!(
+            text.contains("vanished-name was not found afterwards (fallback: vanished-fallback)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("old-name at /opt/old/bin/old is still below the minimum version"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Installation command failed for broken-name (exited with code 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[MANUAL] manual-name has no automatic package-manager recipe on linux"),
+            "{text}"
+        );
     }
 
     #[test]

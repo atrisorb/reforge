@@ -191,10 +191,7 @@ impl Connector {
     pub fn recompute_hash(&mut self) {
         let mut hasher = Sha256::new();
         if let Some(ref instr) = self.instructions {
-            let normalized: String = instr
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let normalized: String = instr.split_whitespace().collect::<Vec<_>>().join(" ");
             hasher.update(b"INSTR:");
             hasher.update(normalized.as_bytes());
         }
@@ -241,7 +238,11 @@ impl Connector {
     #[must_use]
     pub fn capability_badges(&self) -> Vec<&'static str> {
         let mut badges = Vec::new();
-        if self.instructions.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        if self
+            .instructions
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
             badges.push("PROMPT");
         }
         if !self.cli_tools.is_empty() {

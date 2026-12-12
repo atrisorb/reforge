@@ -6,8 +6,8 @@
 //! stage-by-stage deterministic commands, domain-specific pitfalls, Context7/Driftwatch
 //! enrichment procedures, artifact contracts, and strict evidence rules.
 
-use crate::pipeline::classifier::{PipelineBlueprint, PipelineKind};
 use crate::pipeline::PipelineRun;
+use crate::pipeline::classifier::{PipelineBlueprint, PipelineKind};
 use crate::re::{DiskVolume, EnvironmentProbe, format_mb};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -25,7 +25,10 @@ pub fn generate_pipeline_handbook(
 ) -> String {
     let mut out = String::with_capacity(8192);
 
-    let _ = writeln!(out, "# REFORGE_PIPELINE.md — Active Pipeline Instructions (Always-Loaded)");
+    let _ = writeln!(
+        out,
+        "# REFORGE_PIPELINE.md — Active Pipeline Instructions (Always-Loaded)"
+    );
     let _ = writeln!(
         out,
         "\n> **MANDATORY AGENT CONTRACT**: This file was generated deterministically by `reforge` after environment & storage preflight. Follow every rule, resolved binary path, fallback, and artifact contract below with strict precision.\n"
@@ -42,7 +45,11 @@ pub fn generate_pipeline_handbook(
         blueprint.slug, blueprint.display_name
     );
     let _ = writeln!(out, "- **Mode**: `{}`", run.mode.label());
-    let _ = writeln!(out, "- **Target**: `{}` ({:?})", run.target, run.target_kind);
+    let _ = writeln!(
+        out,
+        "- **Target**: `{}` ({:?})",
+        run.target, run.target_kind
+    );
     let _ = writeln!(out, "- **Goal**: {}", run.goal);
     let _ = writeln!(out, "- **Target Clean-Room Stack**: `{}`", run.target_stack);
     let _ = writeln!(out, "- **Pipeline Workspace**: `{}`", run.run_dir.display());
@@ -156,9 +163,15 @@ fn append_tool_row(
                 format!("Fallback: {}", t.fallback),
             )
         };
-        let _ = writeln!(out, "| **{role}** | `{id}` | {kind} | {status} | {detail} |");
+        let _ = writeln!(
+            out,
+            "| **{role}** | `{id}` | {kind} | {status} | {detail} |"
+        );
     } else {
-        let _ = writeln!(out, "| **{role}** | `{id}` | CLI | UNKNOWN | Use native Reforge tools |");
+        let _ = writeln!(
+            out,
+            "| **{role}** | `{id}` | CLI | UNKNOWN | Use native Reforge tools |"
+        );
     }
 }
 

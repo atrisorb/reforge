@@ -9,9 +9,7 @@ pub mod triage;
 
 pub use disk::{DiskVolume, StorageSnapshot, format_mb};
 pub use sandbox::{SandboxManager, StagedTarget};
-pub use tools::{
-    EnvironmentProbe, PackageManager, ToolCatalogEntry, ToolProbeStatus, semver_ge,
-};
+pub use tools::{EnvironmentProbe, PackageManager, ToolCatalogEntry, ToolProbeStatus, semver_ge};
 pub use triage::{
     SectionInfo, StringHit, TriageReport, extract_strings, hexdump_slice, triage_file,
 };

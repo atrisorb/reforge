@@ -120,7 +120,11 @@ pub const CRAFT_SUITE_APPS: &[CraftAppSpec] = &[
         cli_binaries: &["pdfcraft-cli"],
         role: "PDF reader, inspector & editor workbench",
         extensions: &["pdf"],
-        pipelines: &["craft-creative-format", "data-network-forensics", "web-application"],
+        pipelines: &[
+            "craft-creative-format",
+            "data-network-forensics",
+            "web-application",
+        ],
     },
     CraftAppSpec {
         slug: "effectcraft",
@@ -352,7 +356,8 @@ impl CraftSuiteBridge {
         let artcraft_core_path = find_craft_binary(&["artcraft", "ArtCraft"], &search_dirs);
 
         let extensions_store_dir = discover_craft_store_dir();
-        let catalog_toml_path = discover_catalog_toml(extensions_store_dir.as_deref(), &search_dirs);
+        let catalog_toml_path =
+            discover_catalog_toml(extensions_store_dir.as_deref(), &search_dirs);
         let discovered_themes = extensions_store_dir
             .as_deref()
             .map(discover_craft_themes)
@@ -529,10 +534,7 @@ impl CraftSuiteBridge {
         let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
             .map_err(|_| {
-                ReforgeError::ReEngine(format!(
-                    "`{}` timed out after 60s",
-                    spec.cli_binaries[0]
-                ))
+                ReforgeError::ReEngine(format!("`{}` timed out after 60s", spec.cli_binaries[0]))
             })??;
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -699,16 +701,18 @@ impl CraftSuiteBridge {
                 self.discovered_themes.len()
             );
         }
-        out.push_str("\n| App | Repo | Formats | GUI / CLI-MCP Status |\n| --- | --- | --- | --- |\n");
+        out.push_str(
+            "\n| App | Repo | Formats | GUI / CLI-MCP Status |\n| --- | --- | --- | --- |\n",
+        );
         for app in &self.apps {
-            let gui = app
-                .path
-                .as_ref()
-                .map_or_else(|| "gui:missing".to_owned(), |p| format!("gui:`{}`", p.display()));
-            let cli = app
-                .cli_path
-                .as_ref()
-                .map_or_else(|| "cli/mcp:missing".to_owned(), |p| format!("cli/mcp:`{}`", p.display()));
+            let gui = app.path.as_ref().map_or_else(
+                || "gui:missing".to_owned(),
+                |p| format!("gui:`{}`", p.display()),
+            );
+            let cli = app.cli_path.as_ref().map_or_else(
+                || "cli/mcp:missing".to_owned(),
+                |p| format!("cli/mcp:`{}`", p.display()),
+            );
             let status = if !app.installed {
                 "available via craft-launcher".to_owned()
             } else {
@@ -916,10 +920,19 @@ pub fn validate_and_inspect_craft_theme(path: &Path) -> Result<CraftThemeReport>
     let mut tokens: BTreeMap<String, String> = BTreeMap::new();
     collect_hex_tokens(&val, "", &mut tokens);
 
-    let fg_hex = find_token(&tokens, &["fg", "foreground", "text", "text_primary", "on_surface"]);
-    let bg_hex = find_token(&tokens, &["bg", "background", "surface", "canvas", "window"]);
+    let fg_hex = find_token(
+        &tokens,
+        &["fg", "foreground", "text", "text_primary", "on_surface"],
+    );
+    let bg_hex = find_token(
+        &tokens,
+        &["bg", "background", "surface", "canvas", "window"],
+    );
 
-    let contrast_ratio = match (fg_hex.as_deref().and_then(parse_hex_rgb), bg_hex.as_deref().and_then(parse_hex_rgb)) {
+    let contrast_ratio = match (
+        fg_hex.as_deref().and_then(parse_hex_rgb),
+        bg_hex.as_deref().and_then(parse_hex_rgb),
+    ) {
         (Some(fg), Some(bg)) => Some(wcag_contrast(fg, bg)),
         _ => None,
     };
@@ -989,9 +1002,10 @@ fn collect_hex_tokens(val: &Value, prefix: &str, out: &mut BTreeMap<String, Stri
 
 fn find_token(tokens: &BTreeMap<String, String>, candidates: &[&str]) -> Option<String> {
     for c in candidates {
-        if let Some((_, v)) = tokens.iter().find(|(k, _)| {
-            k.as_str() == *c || k.ends_with(&format!(".{c}"))
-        }) {
+        if let Some((_, v)) = tokens
+            .iter()
+            .find(|(k, _)| k.as_str() == *c || k.ends_with(&format!(".{c}")))
+        {
             return Some(v.clone());
         }
     }
@@ -1057,7 +1071,10 @@ fn craft_search_dirs() -> Vec<PathBuf> {
 }
 
 fn find_craft_binary(binaries: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(p) = binaries.iter().find_map(|b| crate::re::tools::find_on_path(b)) {
+    if let Some(p) = binaries
+        .iter()
+        .find_map(|b| crate::re::tools::find_on_path(b))
+    {
         return Some(p);
     }
     for dir in search_dirs {

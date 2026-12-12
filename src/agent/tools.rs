@@ -6,9 +6,8 @@ use crate::config::SecurityProfile;
 use crate::connectors::{ConnectorRegistry, mcp};
 use crate::error::{ReforgeError, Result};
 use crate::integrations::{
-    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
-    InddCliBridge, inspect_indd_native, validate_and_inspect_craft_theme,
-    validate_craft_extension_manifest,
+    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge, InddCliBridge,
+    inspect_indd_native, validate_and_inspect_craft_theme, validate_craft_extension_manifest,
 };
 use crate::llm::ToolDefinition;
 use crate::re::{
@@ -115,28 +114,37 @@ pub fn classify_tool_call(
     registry: &ConnectorRegistry,
 ) -> (ActionRisk, String) {
     match tool_name {
-        "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har"
-        | "list_dir" | "git_status" | "git_diff" | "git_log" | "git_blame" | "git_show"
-        | "diff_compare" => {
+        "env_inspect" | "re_triage" | "re_strings" | "re_hexdump" | "re_parse_har" | "list_dir"
+        | "git_status" | "git_diff" | "git_log" | "git_blame" | "git_show" | "diff_compare" => {
             (ActionRisk::ReadOnly, tool_name.to_owned())
         }
         "craft_suite_inspect" => match args["action"].as_str() {
-            Some("cli") => (ActionRisk::SandboxWrite, "craft_suite_inspect:cli".to_owned()),
-            Some("mcp_call") => {
-                (ActionRisk::SandboxWrite, "craft_suite_inspect:mcp_call".to_owned())
-            }
+            Some("cli") => (
+                ActionRisk::SandboxWrite,
+                "craft_suite_inspect:cli".to_owned(),
+            ),
+            Some("mcp_call") => (
+                ActionRisk::SandboxWrite,
+                "craft_suite_inspect:mcp_call".to_owned(),
+            ),
             _ => (ActionRisk::ReadOnly, "craft_suite_inspect".to_owned()),
         },
         "re_indd_inspect" => {
             if args["convert_idml"].as_bool().unwrap_or(false) {
-                (ActionRisk::SandboxWrite, "re_indd_inspect:convert".to_owned())
+                (
+                    ActionRisk::SandboxWrite,
+                    "re_indd_inspect:convert".to_owned(),
+                )
             } else {
                 (ActionRisk::ReadOnly, "re_indd_inspect".to_owned())
             }
         }
         "craft_anything_inspect" => {
             if args["action"].as_str() == Some("compare") {
-                (ActionRisk::SandboxWrite, "craft_anything_inspect:compare".to_owned())
+                (
+                    ActionRisk::SandboxWrite,
+                    "craft_anything_inspect:compare".to_owned(),
+                )
             } else {
                 (ActionRisk::ReadOnly, "craft_anything_inspect".to_owned())
             }
@@ -159,9 +167,10 @@ pub fn classify_tool_call(
         "re_sandbox_copy" | "re_unpack_sourcemap" => {
             (ActionRisk::SandboxWrite, tool_name.to_owned())
         }
-        "web_static_recon" | "web_playwright_capture" | "context7_lookup" | "drift_target_audit" => {
-            (ActionRisk::Network, tool_name.to_owned())
-        }
+        "web_static_recon"
+        | "web_playwright_capture"
+        | "context7_lookup"
+        | "drift_target_audit" => (ActionRisk::Network, tool_name.to_owned()),
         "write_file" => {
             let path = args["path"].as_str().unwrap_or("");
             let sandbox_str = ctx.sandbox.root().to_string_lossy();
@@ -685,8 +694,7 @@ async fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<Str
                 })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| vec!["--help".to_owned()]);
-            let slug = CraftSuiteBridge::find_spec(app)
-                .map_or(app, |s| s.slug);
+            let slug = CraftSuiteBridge::find_spec(app).map_or(app, |s| s.slug);
             let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
             bridge
                 .run_app_cli(app, &cli_args, &ctx.cwd, &write_root)
@@ -694,8 +702,7 @@ async fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<Str
         }
         "mcp_list" => {
             let app = required_str(args, "app", "craft_suite_inspect")?;
-            let slug = CraftSuiteBridge::find_spec(app)
-                .map_or(app, |s| s.slug);
+            let slug = CraftSuiteBridge::find_spec(app).map_or(app, |s| s.slug);
             let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
             let tools = bridge
                 .list_app_mcp_tools(app, &ctx.cwd, &write_root)
@@ -710,8 +717,7 @@ async fn tool_craft_suite_inspect(args: &Value, ctx: &ToolContext) -> Result<Str
                 .cloned()
                 .filter(|v| !v.is_null())
                 .unwrap_or_else(|| json!({}));
-            let slug = CraftSuiteBridge::find_spec(app)
-                .map_or(app, |s| s.slug);
+            let slug = CraftSuiteBridge::find_spec(app).map_or(app, |s| s.slug);
             let write_root = ctx.sandbox.root().join("craft-suite").join(slug);
             bridge
                 .call_app_mcp_tool(app, mcp_tool, mcp_args, &ctx.cwd, &write_root)
@@ -772,7 +778,9 @@ async fn tool_craft_anything_inspect(args: &Value, ctx: &ToolContext) -> Result<
                 &ctx.cwd,
             );
             let work_dir = ctx.sandbox.root().join("craft-anything-compare");
-            let rep = bridge.compare_web_pixels(&before, &after, &work_dir).await?;
+            let rep = bridge
+                .compare_web_pixels(&before, &after, &work_dir)
+                .await?;
             Ok(serde_json::to_string_pretty(&rep)?)
         }
         _ => Ok(bridge.to_markdown()),
@@ -804,7 +812,11 @@ fn tool_re_strings(args: &Value, ctx: &ToolContext) -> Result<String> {
     let include_utf16 = args["include_utf16"].as_bool().unwrap_or(false);
 
     let hits = extract_strings(&path, min_len, pattern, max_results, include_utf16)?;
-    let mut out = format!("Found {} string hit(s) in `{}`:\n", hits.len(), path.display());
+    let mut out = format!(
+        "Found {} string hit(s) in `{}`:\n",
+        hits.len(),
+        path.display()
+    );
     for h in hits {
         let _ = writeln!(out, "0x{:08x} [{}] {}", h.offset, h.encoding, h.value);
     }
@@ -994,9 +1006,14 @@ fn tool_search_files(args: &Value, ctx: &ToolContext) -> Result<String> {
     }
 
     if count == 0 {
-        Ok(format!("No matches for `{pat}` under `{}`.", path.display()))
+        Ok(format!(
+            "No matches for `{pat}` under `{}`.",
+            path.display()
+        ))
     } else {
-        Ok(format!("Found {count} match(es) (cap {max_matches}):\n{out}"))
+        Ok(format!(
+            "Found {count} match(es) (cap {max_matches}):\n{out}"
+        ))
     }
 }
 
@@ -1169,10 +1186,7 @@ fn sanitize_connector_cli_arg(val: &str, tool_name: &str) -> Result<String> {
 
 /// Live host & environment introspection tool for deep LLM-environment symbiosis.
 fn tool_env_inspect(args: &Value, ctx: &ToolContext) -> String {
-    let topic = args["topic"]
-        .as_str()
-        .unwrap_or("all")
-        .to_ascii_lowercase();
+    let topic = args["topic"].as_str().unwrap_or("all").to_ascii_lowercase();
     let filter = args["tool_filter"]
         .as_str()
         .map(str::to_ascii_lowercase)
@@ -1476,7 +1490,11 @@ fn cap_output(tool_name: &str, output: String, ctx: &ToolContext) -> String {
         ),
     };
 
-    format!("{}{saved_note}{}", &output[..head_end], &output[tail_start..])
+    format!(
+        "{}{saved_note}{}",
+        &output[..head_end],
+        &output[tail_start..]
+    )
 }
 
 fn floor_char_boundary_compat(s: &str, mut idx: usize) -> usize {

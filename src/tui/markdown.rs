@@ -14,7 +14,11 @@ use ratatui::text::{Line, Span};
 /// - Bullet (`- `, `* `) and numbered lists
 /// - Inline `` `code` ``, `**bold**`, and RE evidence pills (`[SEEN]`, `[INFERRED]`, `[UNKNOWN]`)
 #[must_use]
-pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) -> Vec<Line<'static>> {
+pub fn render_markdown_lines(
+    text: &str,
+    theme: ThemePalette,
+    glyphs: GlyphSet,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut in_code_block = false;
     let mut code_lang = String::new();
@@ -52,10 +56,7 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
                 code_lang.clear();
                 out.push(Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(
-                        format!("{} ───", glyphs.sep),
-                        theme.muted_style(),
-                    ),
+                    Span::styled(format!("{} ───", glyphs.sep), theme.muted_style()),
                 ]));
             }
             continue;
@@ -95,10 +96,7 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
         if let Some(h) = trimmed.strip_prefix("## ") {
             out.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(
-                    format!("{} {h}", glyphs.bullet),
-                    theme.title(),
-                ),
+                Span::styled(format!("{} {h}", glyphs.bullet), theme.title()),
             ]));
             continue;
         }
@@ -117,7 +115,10 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
         if let Some(q) = trimmed.strip_prefix("> ") {
             let mut spans = vec![
                 Span::raw("  "),
-                Span::styled(format!("{} ", glyphs.sep), Style::default().fg(theme.secondary)),
+                Span::styled(
+                    format!("{} ", glyphs.sep),
+                    Style::default().fg(theme.secondary),
+                ),
             ];
             spans.extend(parse_inline_spans(
                 q,
@@ -137,7 +138,10 @@ pub fn render_markdown_lines(text: &str, theme: ThemePalette, glyphs: GlyphSet) 
             let indent = " ".repeat(indent_len.min(8));
             let mut spans = vec![
                 Span::raw(format!("  {indent}")),
-                Span::styled(format!("{} ", glyphs.bullet), Style::default().fg(theme.accent)),
+                Span::styled(
+                    format!("{} ", glyphs.bullet),
+                    Style::default().fg(theme.accent),
+                ),
             ];
             spans.extend(parse_inline_spans(rest, theme.text(), theme));
             out.push(Line::from(spans));
@@ -196,12 +200,18 @@ fn render_diff_code_line(line: &str, theme: ThemePalette, glyphs: GlyphSet) -> L
                 .add_modifier(Modifier::ITALIC),
         )
     } else {
-        (theme.accent, Style::default().fg(theme.fg).bg(theme.surface))
+        (
+            theme.accent,
+            Style::default().fg(theme.fg).bg(theme.surface),
+        )
     };
 
     Line::from(vec![
         Span::raw("  "),
-        Span::styled(format!("{} ", glyphs.sep), Style::default().fg(gutter_color)),
+        Span::styled(
+            format!("{} ", glyphs.sep),
+            Style::default().fg(gutter_color),
+        ),
         Span::styled(format!(" {line} "), style),
     ])
 }
@@ -231,7 +241,10 @@ fn render_code_line(line: &str, theme: ThemePalette, glyphs: GlyphSet) -> Line<'
 
     Line::from(vec![
         Span::raw("  "),
-        Span::styled(format!("{} ", glyphs.sep), Style::default().fg(theme.accent)),
+        Span::styled(
+            format!("{} ", glyphs.sep),
+            Style::default().fg(theme.accent),
+        ),
         code_span,
     ])
 }
@@ -245,7 +258,10 @@ fn render_code_line_with_hex(line: &str, theme: ThemePalette, glyphs: GlyphSet) 
 
     let mut spans = vec![
         Span::raw("  "),
-        Span::styled(format!("{} ", glyphs.sep), Style::default().fg(theme.accent)),
+        Span::styled(
+            format!("{} ", glyphs.sep),
+            Style::default().fg(theme.accent),
+        ),
         Span::styled(" ", base),
     ];
 
@@ -255,10 +271,7 @@ fn render_code_line_with_hex(line: &str, theme: ThemePalette, glyphs: GlyphSet) 
             spans.push(Span::styled(rest[..pos].to_owned(), base));
         }
         let after = &rest[pos + 2..];
-        let hex_len = after
-            .bytes()
-            .take_while(u8::is_ascii_hexdigit)
-            .count();
+        let hex_len = after.bytes().take_while(u8::is_ascii_hexdigit).count();
         if hex_len > 0 {
             let token_end = pos + 2 + hex_len;
             spans.push(Span::styled(rest[pos..token_end].to_owned(), hex_style));
@@ -318,9 +331,7 @@ fn parse_inline_spans(text: &str, base: Style, theme: ThemePalette) -> Vec<Span<
             flush(&mut buf, &mut spans, base);
             spans.push(Span::styled(
                 "[UNKNOWN]".to_owned(),
-                Style::default()
-                    .fg(theme.info)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
             ));
             i += 9;
             continue;

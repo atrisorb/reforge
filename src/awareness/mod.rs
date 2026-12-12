@@ -36,7 +36,8 @@ impl PromptAssembly {
     /// Combine both tiers into a single system prompt string (for single-string protocols).
     #[must_use]
     pub fn combined(&self) -> String {
-        let mut full = String::with_capacity(self.static_prefix.len() + self.environment_block.len() + 2);
+        let mut full =
+            String::with_capacity(self.static_prefix.len() + self.environment_block.len() + 2);
         full.push_str(&self.static_prefix);
         full.push('\n');
         full.push_str(&self.environment_block);
@@ -78,15 +79,20 @@ impl EnvironmentFingerprint {
     pub fn capture(env: &EnvironmentProbe, session: &Session) -> Self {
         let pipeline_handbook = find_pipeline_handbook_meta(&env.cwd);
         let git_head = read_git_head_fast(&env.cwd);
-        let git_worktree = crate::git::quick_git_summary(&env.cwd).map(|(b, st, un, ut)| {
-            format!("{b} (staged:{st}, unstaged:{un}, untracked:{ut})")
-        });
+        let git_worktree = crate::git::quick_git_summary(&env.cwd)
+            .map(|(b, st, un, ut)| format!("{b} (staged:{st}, unstaged:{un}, untracked:{ut})"));
         let storage = StorageSnapshot::scan_live();
         let low_disk_warnings: Vec<String> = storage
             .volumes
             .iter()
             .filter(|v| v.available_mb < 2048)
-            .map(|v| format!("{} ({} free)", v.mount_point.display(), format_mb(v.available_mb)))
+            .map(|v| {
+                format!(
+                    "{} ({} free)",
+                    v.mount_point.display(),
+                    format_mb(v.available_mb)
+                )
+            })
             .collect();
 
         Self {
@@ -232,7 +238,11 @@ pub fn build_prompt_assembly(
         "- **Host**: `{}` (`{}`) | **Shell**: `{}`",
         env.os, env.arch, env.shell
     );
-    let _ = writeln!(env_block, "- **Working Directory (CWD)**: `{}`", env.cwd.display());
+    let _ = writeln!(
+        env_block,
+        "- **Working Directory (CWD)**: `{}`",
+        env.cwd.display()
+    );
     let _ = writeln!(
         env_block,
         "- **Isolated RE Sandbox Root**: `{}`",
@@ -360,7 +370,11 @@ pub fn build_prompt_assembly(
             if !conn.re_routes.is_empty() {
                 env_block.push_str("\n**Format Routing Table**:\n");
                 for r in &conn.re_routes {
-                    let _ = writeln!(env_block, "- **{}** ({}): {}", r.target, r.detect, r.fast_path);
+                    let _ = writeln!(
+                        env_block,
+                        "- **{}** ({}): {}",
+                        r.target, r.detect, r.fast_path
+                    );
                 }
             }
         }
@@ -394,7 +408,11 @@ pub fn format_awareness_summary(
     session: &Session,
 ) -> String {
     let mut out = String::with_capacity(1536);
-    let _ = writeln!(out, "Host        : {} ({}) | Shell: {}", env.os, env.arch, env.shell);
+    let _ = writeln!(
+        out,
+        "Host        : {} ({}) | Shell: {}",
+        env.os, env.arch, env.shell
+    );
     let _ = writeln!(out, "CWD         : {}", env.cwd.display());
     if let Some((branch, st, un, ut)) = crate::git::quick_git_summary(&env.cwd) {
         let _ = writeln!(
@@ -537,7 +555,8 @@ mod tests {
     #[test]
     fn system_prompt_is_byte_for_byte_stable_across_turns() {
         let cfg = AppConfig::default();
-        let env = EnvironmentProbe::scan(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let env =
+            EnvironmentProbe::scan(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let sandbox = SandboxManager::new(None);
         let cfg_mgr = crate::config::ConfigManager::discover(&env.cwd);
         let registry =

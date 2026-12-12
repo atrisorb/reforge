@@ -23,8 +23,7 @@ pub use hygiene::{
     resolve_effective_context_window,
 };
 pub use security::{
-    ActionRisk, PolicyDecision, classify_shell_command, evaluate_policy,
-    evaluate_policy_with_taint,
+    ActionRisk, PolicyDecision, classify_shell_command, evaluate_policy, evaluate_policy_with_taint,
 };
 pub use tools::{
     ToolContext, collect_tool_definitions, collect_tool_definitions_for_profile, execute_tool,

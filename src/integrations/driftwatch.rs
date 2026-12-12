@@ -124,7 +124,11 @@ impl DriftAuditReport {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "### Reforge x Driftwatch Target Audit: `{}`", self.target);
+        let _ = writeln!(
+            out,
+            "### Reforge x Driftwatch Target Audit: `{}`",
+            self.target
+        );
         let _ = writeln!(
             out,
             "- **Local `atrisorb/driftwatch` Bridge**: {}",
@@ -137,11 +141,15 @@ impl DriftAuditReport {
         let _ = writeln!(out, "- **Dependencies Audited**: {}\n", self.entries.len());
 
         if self.entries.is_empty() {
-            out.push_str("No recognizable package/crate manifests or embedded version markers found.\n");
+            out.push_str(
+                "No recognizable package/crate manifests or embedded version markers found.\n",
+            );
             return out;
         }
 
-        out.push_str("| Severity | Ecosystem | Package | Observed [SEEN] | Latest Upstream | Notes |\n");
+        out.push_str(
+            "| Severity | Ecosystem | Package | Observed [SEEN] | Latest Upstream | Notes |\n",
+        );
         out.push_str("|---|---|---|---|---|---|\n");
         for e in &self.entries {
             let _ = writeln!(
@@ -206,7 +214,12 @@ impl DriftwatchBridge {
         candidates.push(PathBuf::from(r"F:\tools\driftwatch\mcp\server.js"));
         if let Some(home) = dirs::home_dir() {
             candidates.push(home.join("driftwatch").join("mcp").join("server.js"));
-            candidates.push(home.join("tools").join("driftwatch").join("mcp").join("server.js"));
+            candidates.push(
+                home.join("tools")
+                    .join("driftwatch")
+                    .join("mcp")
+                    .join("server.js"),
+            );
             candidates.push(home.join(".driftwatch").join("mcp").join("server.js"));
         }
 
@@ -292,7 +305,11 @@ impl DriftwatchBridge {
     ///
     /// # Errors
     /// Returns an error if local `driftwatch` MCP is unavailable.
-    pub async fn sync_target_to_driftwatch(&self, target: &Path, max_deps: usize) -> Result<Vec<String>> {
+    pub async fn sync_target_to_driftwatch(
+        &self,
+        target: &Path,
+        max_deps: usize,
+    ) -> Result<Vec<String>> {
         let deps = extract_dependencies_from_path(target, max_deps.clamp(1, 20))?;
         let mut synced = Vec::new();
         for dep in deps {
@@ -303,10 +320,7 @@ impl DriftwatchBridge {
                     "url_watch",
                     format!("https://crates.io/crates/{}", dep.name),
                 ),
-                DepEcosystem::Go => (
-                    "url_watch",
-                    format!("https://pkg.go.dev/{}", dep.name),
-                ),
+                DepEcosystem::Go => ("url_watch", format!("https://pkg.go.dev/{}", dep.name)),
                 DepEcosystem::Github => ("feed", dep.name.clone()),
             };
             let res = self
@@ -417,10 +431,7 @@ impl DriftwatchBridge {
             return None;
         }
         let val: Value = resp.json().await.ok()?;
-        let ver = val["Version"]
-            .as_str()?
-            .trim_start_matches('v')
-            .to_owned();
+        let ver = val["Version"].as_str()?.trim_start_matches('v').to_owned();
         Some((ver, "proxy.golang.org latest".to_owned()))
     }
 
@@ -440,11 +451,12 @@ impl DriftwatchBridge {
         let tag = val["tag_name"].as_str()?.trim_start_matches('v').to_owned();
         let body = val["body"].as_str().unwrap_or("");
         let lower = body.to_ascii_lowercase();
-        let note = if lower.contains("security") || lower.contains("cve-") || lower.contains("breaking") {
-            "GitHub release mentions breaking/security changes".to_owned()
-        } else {
-            "GitHub latest release".to_owned()
-        };
+        let note =
+            if lower.contains("security") || lower.contains("cve-") || lower.contains("breaking") {
+                "GitHub release mentions breaking/security changes".to_owned()
+            } else {
+                "GitHub latest release".to_owned()
+            };
         Some((tag, note))
     }
 }
@@ -594,9 +606,8 @@ pub fn extract_dependencies_from_path(
                 300,
                 false,
             )?;
-            let crate_re =
-                Regex::new(r"([a-z][a-z0-9_-]{1,40})-([0-9]+\.[0-9]+\.[0-9]+)[/\\]src")
-                    .expect("valid static regex");
+            let crate_re = Regex::new(r"([a-z][a-z0-9_-]{1,40})-([0-9]+\.[0-9]+\.[0-9]+)[/\\]src")
+                .expect("valid static regex");
             for hit in hits {
                 for cap in crate_re.captures_iter(&hit.value) {
                     let name = cap[1].to_owned();
@@ -711,11 +722,17 @@ mod tests {
         )?;
         let deps = extract_dependencies_from_path(dir.path(), 20)?;
         assert_eq!(deps.len(), 2);
-        assert!(deps.iter().any(|d| d.name == "tokio" && d.version.as_deref() == Some("1.40")));
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "tokio" && d.version.as_deref() == Some("1.40"))
+        );
 
         // Binary with embedded rust crate path
         let bin = dir.path().join("sample.bin");
-        std::fs::write(&bin, b"\x00\x00/cargo/registry/src/reqwest-0.11.24/src/lib.rs\x00")?;
+        std::fs::write(
+            &bin,
+            b"\x00\x00/cargo/registry/src/reqwest-0.11.24/src/lib.rs\x00",
+        )?;
         let bin_deps = extract_dependencies_from_path(&bin, 20)?;
         assert_eq!(bin_deps.len(), 1);
         assert_eq!(bin_deps[0].name, "reqwest");
@@ -725,9 +742,18 @@ mod tests {
 
     #[test]
     fn semver_drift_classification_works() {
-        assert_eq!(compare_semver_drift("1.2.3", "1.2.3", "ok"), DriftSeverity::Current);
-        assert_eq!(compare_semver_drift("1.2.3", "1.4.0", "ok"), DriftSeverity::MinorDrift);
-        assert_eq!(compare_semver_drift("1.2.3", "2.0.0", "ok"), DriftSeverity::MajorDrift);
+        assert_eq!(
+            compare_semver_drift("1.2.3", "1.2.3", "ok"),
+            DriftSeverity::Current
+        );
+        assert_eq!(
+            compare_semver_drift("1.2.3", "1.4.0", "ok"),
+            DriftSeverity::MinorDrift
+        );
+        assert_eq!(
+            compare_semver_drift("1.2.3", "2.0.0", "ok"),
+            DriftSeverity::MajorDrift
+        );
         assert_eq!(
             compare_semver_drift("1.2.3", "1.2.4", "DEPRECATED: migrate"),
             DriftSeverity::SecurityOrBreaking
@@ -742,8 +768,14 @@ mod tests {
             "[project]\nname = \"demo\"\ndependencies = [\"httpx[http2]>=0.28.0\", \"pydantic==2.11.0; python_version >= '3.11'\"]\n",
         )?;
         let deps = extract_dependencies_from_path(dir.path(), 20)?;
-        assert!(deps.iter().any(|d| d.name == "httpx" && d.version.as_deref() == Some("0.28.0")));
-        assert!(deps.iter().any(|d| d.name == "pydantic" && d.version.as_deref() == Some("2.11.0")));
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "httpx" && d.version.as_deref() == Some("0.28.0"))
+        );
+        assert!(
+            deps.iter()
+                .any(|d| d.name == "pydantic" && d.version.as_deref() == Some("2.11.0"))
+        );
 
         assert_eq!(
             encode_go_module_path("github.com/Azure/azure-sdk-for-go"),

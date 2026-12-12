@@ -112,13 +112,14 @@ pub fn resolve_effective_context_window(model: &str, provider_window: usize) -> 
     } else {
         provider_window
     };
-    let hard_window = if provider_window > 0 && provider_window != 128_000 && provider_window != 256_000 {
-        // Respect explicit custom provider override (e.g. Ollama num_ctx or custom vLLM).
-        provider_window
-    } else {
-        inferred.max(provider_window)
-    }
-    .max(4_096);
+    let hard_window =
+        if provider_window > 0 && provider_window != 128_000 && provider_window != 256_000 {
+            // Respect explicit custom provider override (e.g. Ollama num_ctx or custom vLLM).
+            provider_window
+        } else {
+            inferred.max(provider_window)
+        }
+        .max(4_096);
 
     // Practical pre-clamp hygiene ceiling: never let proactive compaction wait past 240K tokens.
     let hygiene_ceiling = hard_window.min(240_000);
@@ -337,7 +338,11 @@ pub fn prune_stale_tool_outputs(
 
     for &idx in &tool_indices[..cutoff] {
         let orig_len = session.messages[idx].content.len();
-        if orig_len < min_bytes || session.messages[idx].content.starts_with("[PRUNED TOOL OUTPUT:") {
+        if orig_len < min_bytes
+            || session.messages[idx]
+                .content
+                .starts_with("[PRUNED TOOL OUTPUT:")
+        {
             continue;
         }
         let tool_name = session.messages[idx]
@@ -345,7 +350,10 @@ pub fn prune_stale_tool_outputs(
             .clone()
             .unwrap_or_else(|| "tool".to_owned());
 
-        let saved_note = match sandbox.save_overflow_output(&format!("pruned-{tool_name}"), &session.messages[idx].content) {
+        let saved_note = match sandbox.save_overflow_output(
+            &format!("pruned-{tool_name}"),
+            &session.messages[idx].content,
+        ) {
             Ok(p) => format!("saved to `{}`", p.display()),
             Err(_) => "sandbox archival unavailable".to_owned(),
         };
@@ -457,7 +465,10 @@ fn extract_checkpoint(messages: &[ChatMessage]) -> ExtractedCheckpoint {
                     ck.evidence_lines.push(clipped);
                 }
             }
-            if trimmed.contains("work_dir:") || trimmed.contains("copy_path:") || trimmed.contains("saved to `") {
+            if trimmed.contains("work_dir:")
+                || trimmed.contains("copy_path:")
+                || trimmed.contains("saved to `")
+            {
                 let clipped: String = trimmed.chars().take(180).collect();
                 if seen_artifacts.insert(clipped.clone()) {
                     ck.artifacts_mentioned.push(clipped);
@@ -603,17 +614,29 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
     let _ = writeln!(out, "- **Generated**: {}", Timestamp::now());
     let _ = writeln!(out, "- **Session ID**: `{}`", session.id);
     let _ = writeln!(out, "- **Working Directory**: `{}`", cwd.display());
-    let _ = writeln!(out, "- **Provider / Model**: `{}` / `{}`", session.provider_id, session.model);
+    let _ = writeln!(
+        out,
+        "- **Provider / Model**: `{}` / `{}`",
+        session.provider_id, session.model
+    );
     let _ = writeln!(
         out,
         "- **Security Profile / Shield**: `{}` / `{}`",
         session.security_profile.label(),
         session.taint.badge()
     );
-    let conns: Vec<&str> = session.enabled_connectors.iter().map(String::as_str).collect();
+    let conns: Vec<&str> = session
+        .enabled_connectors
+        .iter()
+        .map(String::as_str)
+        .collect();
     let _ = writeln!(out, "- **Active Connectors**: `{}`", conns.join(", "));
     if let Some((hb_path, _)) = crate::awareness::load_active_pipeline_handbook(cwd) {
-        let _ = writeln!(out, "- **Active Pipeline Handbook**: `{}`", hb_path.display());
+        let _ = writeln!(
+            out,
+            "- **Active Pipeline Handbook**: `{}`",
+            hb_path.display()
+        );
     }
     let _ = writeln!(
         out,
@@ -660,10 +683,7 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
         }
     }
 
-    let _ = writeln!(
-        out,
-        "## 3b. Active Git & Diff Context"
-    );
+    let _ = writeln!(out, "## 3b. Active Git & Diff Context");
     let git_snap = crate::git::inspect_repo(cwd);
     if git_snap.is_repo {
         let sha = git_snap.head_short.as_deref().unwrap_or("unborn");
@@ -688,7 +708,11 @@ pub fn generate_handoff_markdown(session: &Session, cwd: &Path) -> String {
             );
         }
         for c in git_snap.recent_commits.iter().take(3) {
-            let _ = writeln!(out, "  - commit `{}`: {} ({})", c.short_hash, c.subject, c.relative_date);
+            let _ = writeln!(
+                out,
+                "  - commit `{}`: {} ({})",
+                c.short_hash, c.subject, c.relative_date
+            );
         }
     } else {
         out.push_str("- (not inside a Git repository)\n");
@@ -874,7 +898,12 @@ mod tests {
     fn observation_masking_prunes_old_tool_outputs_preserving_recent() {
         let dir = tempdir().expect("tempdir");
         let sandbox = SandboxManager::new(Some(dir.path()));
-        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
+        let mut sess = Session::new(
+            "openai",
+            "gpt-6.2-sol",
+            SecurityProfile::Assisted,
+            BTreeSet::new(),
+        );
 
         for i in 0..5 {
             sess.push_message(ChatMessage::assistant(
@@ -888,7 +917,11 @@ mod tests {
                 }],
             ));
             let bulky = format!("Format [SEEN]: PE64\n{}\n", "A".repeat(1200));
-            sess.push_message(ChatMessage::tool_result(format!("c{i}"), "re_strings", bulky));
+            sess.push_message(ChatMessage::tool_result(
+                format!("c{i}"),
+                "re_strings",
+                bulky,
+            ));
         }
 
         let rep = prune_stale_tool_outputs(&mut sess, &sandbox, 2, 700);
@@ -903,7 +936,12 @@ mod tests {
 
     #[test]
     fn structured_compaction_preserves_negative_constraints_and_tool_boundaries() {
-        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
+        let mut sess = Session::new(
+            "openai",
+            "gpt-6.2-sol",
+            SecurityProfile::Assisted,
+            BTreeSet::new(),
+        );
         sess.push_message(ChatMessage::user(
             "Analyze target.bin.\nDO NOT touch production secrets or modify original binary.",
         ));
@@ -917,14 +955,22 @@ mod tests {
                 thought_signature: None,
             }],
         ));
-        sess.push_message(ChatMessage::tool_result("t1", "re_triage", "Format [SEEN]: PE64"));
+        sess.push_message(ChatMessage::tool_result(
+            "t1",
+            "re_triage",
+            "Format [SEEN]: PE64",
+        ));
         sess.push_message(ChatMessage::user("Now check strings."));
         sess.push_message(ChatMessage::assistant("Checked strings.", None, vec![]));
 
         let msg = compact_session_structured(&mut sess, 2);
         assert!(msg.contains("Compacted"));
         assert_eq!(sess.messages[0].role, MessageRole::System);
-        assert!(sess.messages[0].content.contains("DO NOT touch production secrets"));
+        assert!(
+            sess.messages[0]
+                .content
+                .contains("DO NOT touch production secrets")
+        );
         assert!(sess.messages[0].content.contains("SHA-256: abcd1234"));
         // Ensure no orphaned Tool message starts the kept suffix.
         assert_ne!(sess.messages[1].role, MessageRole::Tool);
@@ -978,7 +1024,12 @@ mod tests {
         assert_eq!(local_hard, 64_000);
         assert_eq!(local_ceil, 64_000);
 
-        let mut sess = Session::new("openai", "gpt-6.2-sol", SecurityProfile::Assisted, BTreeSet::new());
+        let mut sess = Session::new(
+            "openai",
+            "gpt-6.2-sol",
+            SecurityProfile::Assisted,
+            BTreeSet::new(),
+        );
         let mut cfg = AppConfig::default();
         cfg.agent.reasoning_effort = ReasoningEffort::XHigh;
         let rep = evaluate_context_budget(&sess, &cfg, 4000, 1000);
@@ -993,6 +1044,10 @@ mod tests {
         let msg = compact_session_structured_with_focus(&mut sess, 2, Some("Focus on ELF crypto"));
         assert!(msg.contains("Compacted"));
         assert!(sess.messages[0].content.contains("Focus on ELF crypto"));
-        assert!(sess.messages[0].content.contains("Never touch production secrets"));
+        assert!(
+            sess.messages[0]
+                .content
+                .contains("Never touch production secrets")
+        );
     }
 }

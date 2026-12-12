@@ -412,8 +412,7 @@ impl DiffSecurityAudit {
         let mut out = String::new();
         let status = if self.should_block_commit() {
             "BLOCKED"
-        } else if self.injection_risk >= InjectionRisk::Suspicious
-            || self.stealth_unicode_count > 0
+        } else if self.injection_risk >= InjectionRisk::Suspicious || self.stealth_unicode_count > 0
         {
             "WARNING"
         } else {
@@ -805,8 +804,22 @@ impl BinaryDiffReport {
     pub fn format_markdown(&self) -> String {
         let mut out = String::with_capacity(2048);
         let _ = writeln!(out, "## RE Structural Binary Diff");
-        let _ = writeln!(out, "- **Target A [SEEN]**: `{}` ({} B, `{}`, SHA-256 `{}`)", self.path_a, self.size_a, self.format_a, &self.sha256_a[..self.sha256_a.len().min(16)]);
-        let _ = writeln!(out, "- **Target B [SEEN]**: `{}` ({} B, `{}`, SHA-256 `{}`)", self.path_b, self.size_b, self.format_b, &self.sha256_b[..self.sha256_b.len().min(16)]);
+        let _ = writeln!(
+            out,
+            "- **Target A [SEEN]**: `{}` ({} B, `{}`, SHA-256 `{}`)",
+            self.path_a,
+            self.size_a,
+            self.format_a,
+            &self.sha256_a[..self.sha256_a.len().min(16)]
+        );
+        let _ = writeln!(
+            out,
+            "- **Target B [SEEN]**: `{}` ({} B, `{}`, SHA-256 `{}`)",
+            self.path_b,
+            self.size_b,
+            self.format_b,
+            &self.sha256_b[..self.sha256_b.len().min(16)]
+        );
         if self.identical {
             out.push_str("- **Verdict [SEEN]**: **BYTE-FOR-BYTE IDENTICAL** (matching SHA-256).\n");
             return out;
@@ -837,8 +850,10 @@ impl BinaryDiffReport {
                     s.status,
                     s.size_a,
                     s.size_b,
-                    s.entropy_a.map_or_else(|| "-".to_owned(), |e| format!("{e:.2}")),
-                    s.entropy_b.map_or_else(|| "-".to_owned(), |e| format!("{e:.2}")),
+                    s.entropy_a
+                        .map_or_else(|| "-".to_owned(), |e| format!("{e:.2}")),
+                    s.entropy_b
+                        .map_or_else(|| "-".to_owned(), |e| format!("{e:.2}")),
                 );
             }
         }
@@ -846,20 +861,40 @@ impl BinaryDiffReport {
         if !self.imports_added.is_empty() || !self.imports_removed.is_empty() {
             out.push_str("\n### Import Deltas\n");
             if !self.imports_added.is_empty() {
-                let _ = writeln!(out, "- **Added ({})**: {}", self.imports_added.len(), self.imports_added.join(", "));
+                let _ = writeln!(
+                    out,
+                    "- **Added ({})**: {}",
+                    self.imports_added.len(),
+                    self.imports_added.join(", ")
+                );
             }
             if !self.imports_removed.is_empty() {
-                let _ = writeln!(out, "- **Removed ({})**: {}", self.imports_removed.len(), self.imports_removed.join(", "));
+                let _ = writeln!(
+                    out,
+                    "- **Removed ({})**: {}",
+                    self.imports_removed.len(),
+                    self.imports_removed.join(", ")
+                );
             }
         }
 
         if !self.exports_added.is_empty() || !self.exports_removed.is_empty() {
             out.push_str("\n### Export Deltas\n");
             if !self.exports_added.is_empty() {
-                let _ = writeln!(out, "- **Added ({})**: {}", self.exports_added.len(), self.exports_added.join(", "));
+                let _ = writeln!(
+                    out,
+                    "- **Added ({})**: {}",
+                    self.exports_added.len(),
+                    self.exports_added.join(", ")
+                );
             }
             if !self.exports_removed.is_empty() {
-                let _ = writeln!(out, "- **Removed ({})**: {}", self.exports_removed.len(), self.exports_removed.join(", "));
+                let _ = writeln!(
+                    out,
+                    "- **Removed ({})**: {}",
+                    self.exports_removed.len(),
+                    self.exports_removed.join(", ")
+                );
             }
         }
 
@@ -922,13 +957,19 @@ pub fn diff_files_auto(
     if !path_a.is_file() {
         return Err(ReforgeError::ToolExecution {
             tool: "diff_compare".to_owned(),
-            message: format!("target A does not exist or is not a file: {}", path_a.display()),
+            message: format!(
+                "target A does not exist or is not a file: {}",
+                path_a.display()
+            ),
         });
     }
     if !path_b.is_file() {
         return Err(ReforgeError::ToolExecution {
             tool: "diff_compare".to_owned(),
-            message: format!("target B does not exist or is not a file: {}", path_b.display()),
+            message: format!(
+                "target B does not exist or is not a file: {}",
+                path_b.display()
+            ),
         });
     }
 
@@ -1017,8 +1058,16 @@ pub fn diff_binary_artifacts(path_a: &Path, path_b: &Path) -> Result<BinaryDiffR
     let set_diff = |a: &[String], b: &[String], cap: usize| -> (Vec<String>, Vec<String>) {
         let sa: BTreeSet<&str> = a.iter().map(String::as_str).collect();
         let sb: BTreeSet<&str> = b.iter().map(String::as_str).collect();
-        let added = sb.difference(&sa).take(cap).map(|s| (*s).to_owned()).collect();
-        let removed = sa.difference(&sb).take(cap).map(|s| (*s).to_owned()).collect();
+        let added = sb
+            .difference(&sa)
+            .take(cap)
+            .map(|s| (*s).to_owned())
+            .collect();
+        let removed = sa
+            .difference(&sb)
+            .take(cap)
+            .map(|s| (*s).to_owned())
+            .collect();
         (added, removed)
     };
 
@@ -1240,7 +1289,11 @@ mod tests {
         let distilled = distill_diff_for_llm(raw, 8192, true);
         assert_eq!(distilled.files_total, 2);
         assert_eq!(distilled.files_collapsed, vec!["Cargo.lock".to_owned()]);
-        assert!(distilled.rendered.contains("[collapsed lockfile/generated asset"));
+        assert!(
+            distilled
+                .rendered
+                .contains("[collapsed lockfile/generated asset")
+        );
         assert!(distilled.rendered.contains("+// important fix"));
     }
 
@@ -1258,8 +1311,16 @@ mod tests {
                 assert!(!rep.identical);
                 assert_eq!(rep.size_delta, 1);
                 assert!(!rep.byte_deltas.is_empty());
-                assert!(rep.strings_added.iter().any(|s| s.contains("NEW_API_ENDPOINT_V2")));
-                assert!(rep.strings_removed.iter().any(|s| s.contains("OLD_API_ENDPOINT_V1")));
+                assert!(
+                    rep.strings_added
+                        .iter()
+                        .any(|s| s.contains("NEW_API_ENDPOINT_V2"))
+                );
+                assert!(
+                    rep.strings_removed
+                        .iter()
+                        .any(|s| s.contains("OLD_API_ENDPOINT_V1"))
+                );
             }
             UniversalDiffOutput::Text { .. } => panic!("expected binary diff"),
         }

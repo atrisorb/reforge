@@ -19,8 +19,7 @@ use tokio::process::Command;
 
 /// Canonical 16-byte Adobe InDesign Master Page GUID magic header.
 pub const INDD_MAGIC: [u8; 16] = [
-    0x06, 0x06, 0xed, 0xf5, 0xd8, 0x1d, 0x46, 0xe5, 0xbd, 0x31, 0xef, 0xe7, 0xfe, 0x74, 0xb7,
-    0x1d,
+    0x06, 0x06, 0xed, 0xf5, 0xd8, 0x1d, 0x46, 0xe5, 0xbd, 0x31, 0xef, 0xe7, 0xfe, 0x74, 0xb7, 0x1d,
 ];
 
 /// Maximum bytes scanned in pure-Rust fallback for embedded `<x:xmpmeta>` packets (4 MiB).
@@ -248,7 +247,11 @@ impl InddNativeReport {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = String::with_capacity(512);
-        let _ = writeln!(out, "### InDesign Document Inspection (`{}`)", self.path.display());
+        let _ = writeln!(
+            out,
+            "### InDesign Document Inspection (`{}`)",
+            self.path.display()
+        );
         let _ = writeln!(
             out,
             "- **INDD Magic Valid**: {} | **Size**: {} bytes | **Tag**: `{}` | **Endianness**: `{}`",

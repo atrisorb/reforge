@@ -23,11 +23,7 @@ impl ConnectorRegistry {
     /// Load Built-in -> User -> Project connectors and optionally auto-convert
     /// any foreign skills/plugins/MCP files found in `connectors/inbox/`.
     #[must_use]
-    pub fn load(
-        cfg_mgr: &ConfigManager,
-        auto_import_inbox: bool,
-        dedup: DedupStrategy,
-    ) -> Self {
+    pub fn load(cfg_mgr: &ConfigManager, auto_import_inbox: bool, dedup: DedupStrategy) -> Self {
         let user_dir = cfg_mgr.connectors_dir(ConfigScope::User);
         let project_dir = cfg_mgr.connectors_dir(ConfigScope::Project);
 
@@ -76,10 +72,7 @@ impl ConnectorRegistry {
         let legacy_craft = enabled_ids.contains("artcraft-ecosystem");
         self.connectors
             .values()
-            .filter(|c| {
-                enabled_ids.contains(&c.id)
-                    || (legacy_craft && c.id == "craft-app-suite")
-            })
+            .filter(|c| enabled_ids.contains(&c.id) || (legacy_craft && c.id == "craft-app-suite"))
             .collect()
     }
 
@@ -119,7 +112,9 @@ impl ConnectorRegistry {
     /// Returns an error if the connector does not exist, is built-in, or cannot be removed.
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let Some(c) = self.connectors.get(id) else {
-            return Err(ReforgeError::Connector(format!("connector '{id}' not found")));
+            return Err(ReforgeError::Connector(format!(
+                "connector '{id}' not found"
+            )));
         };
         let root = match c.scope {
             ConnectorScope::Builtin => {

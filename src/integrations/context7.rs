@@ -5,8 +5,8 @@
 //! docs locally in `<sandbox>/context7-cache/` to save latency & tokens, and
 //! enforces single-concept RE-scoped queries.
 
-use crate::error::{ReforgeError, Result};
 use crate::connectors::mcp;
+use crate::error::{ReforgeError, Result};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,11 +77,7 @@ impl Context7Client {
     ///
     /// # Errors
     /// Returns `ReforgeError::Connector` if the Context7 endpoint fails or returns invalid data.
-    pub async fn resolve_library(
-        &self,
-        library_name: &str,
-        query: &str,
-    ) -> Result<String> {
+    pub async fn resolve_library(&self, library_name: &str, query: &str) -> Result<String> {
         let cache_key = cache_hash("resolve", library_name, query);
         if let Some(cached) = self.read_cache(&cache_key) {
             return Ok(cached);
@@ -191,14 +187,13 @@ impl Context7Client {
             .map_err(|e| ReforgeError::Connector(format!("Context7: {e}")))?;
 
         if let Some(arr) = result["content"].as_array() {
-            let texts: Vec<&str> = arr
-                .iter()
-                .filter_map(|blk| blk["text"].as_str())
-                .collect();
+            let texts: Vec<&str> = arr.iter().filter_map(|blk| blk["text"].as_str()).collect();
             if !texts.is_empty() {
-                return Ok(texts.join("
+                return Ok(texts.join(
+                    "
 
-"));
+",
+                ));
             }
         }
 
@@ -230,9 +225,10 @@ pub fn extract_first_library_id(text: &str) -> Option<String> {
                 .unwrap_or("");
             let segments: Vec<&str> = candidate.split('/').filter(|s| !s.is_empty()).collect();
             if segments.len() >= 2
-                && segments
-                    .iter()
-                    .all(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                && segments.iter().all(|s| {
+                    s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
             {
                 return Some(candidate.to_owned());
             }
@@ -277,7 +273,8 @@ mod tests {
 
     #[test]
     fn extracts_context7_library_id_from_resolution_output() {
-        let sample = "- Title: Tokio\n- Context7-compatible library ID: /tokio-rs/tokio\n- Score: 95";
+        let sample =
+            "- Title: Tokio\n- Context7-compatible library ID: /tokio-rs/tokio\n- Score: 95";
         assert_eq!(
             extract_first_library_id(sample),
             Some("/tokio-rs/tokio".to_owned())

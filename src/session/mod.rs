@@ -164,8 +164,12 @@ impl TokenUsage {
     pub fn add(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
-        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
         self.turns = self.turns.saturating_add(other.turns);
     }
 
@@ -323,7 +327,11 @@ impl Session {
         let _ = writeln!(out, "# Reforge RE Report: {}\n", self.title);
         let _ = writeln!(out, "- **Session ID**: `{}`", self.id);
         let _ = writeln!(out, "- **Created**: {}", self.created_at);
-        let _ = writeln!(out, "- **Provider / Model**: `{}` / `{}`", self.provider_id, self.model);
+        let _ = writeln!(
+            out,
+            "- **Provider / Model**: `{}` / `{}`",
+            self.provider_id, self.model
+        );
         let _ = writeln!(
             out,
             "- **Security Profile / Shield**: `{}` / `{}`",
@@ -361,12 +369,19 @@ impl Session {
             if let Some(ref thought) = msg.thinking
                 && !thought.trim().is_empty()
             {
-                let _ = writeln!(out, "<details><summary>Reasoning</summary>\n\n{thought}\n\n</details>\n");
+                let _ = writeln!(
+                    out,
+                    "<details><summary>Reasoning</summary>\n\n{thought}\n\n</details>\n"
+                );
             }
             if !msg.content.is_empty() {
                 if msg.role == MessageRole::Tool {
                     let tname = msg.tool_name.as_deref().unwrap_or("tool");
-                    let _ = writeln!(out, "**Tool**: `{tname}`\n\n```text\n{}\n```\n", msg.content);
+                    let _ = writeln!(
+                        out,
+                        "**Tool**: `{tname}`\n\n```text\n{}\n```\n",
+                        msg.content
+                    );
                 } else {
                     let _ = writeln!(out, "{}\n", msg.content);
                 }

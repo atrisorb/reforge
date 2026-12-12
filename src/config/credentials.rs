@@ -241,11 +241,7 @@ impl CredentialStore {
     /// `cwd`, `project_root`, `project_dir`, and `user_dir`, and (on Windows) the
     /// `HKCU\Environment` and `HKLM\...\Environment` registry keys.
     #[must_use]
-    pub fn discover(
-        cwd: Option<&Path>,
-        project_dir: &Path,
-        user_dir: &Path,
-    ) -> Self {
+    pub fn discover(cwd: Option<&Path>, project_dir: &Path, user_dir: &Path) -> Self {
         let process_env = EnvLayer::from_pairs(std::env::vars());
         let dotenv_layers = load_dotenv_layers(cwd, project_dir, user_dir, &process_env);
         let (windows_reg_user, windows_reg_machine) = read_windows_registry_env(&process_env);
@@ -276,11 +272,7 @@ impl CredentialStore {
     /// Discover `.env` files on disk without reading the host process environment or
     /// Windows Registry (deterministic disk-based test helper).
     #[must_use]
-    pub fn discover_dotenv_only(
-        cwd: Option<&Path>,
-        project_dir: &Path,
-        user_dir: &Path,
-    ) -> Self {
+    pub fn discover_dotenv_only(cwd: Option<&Path>, project_dir: &Path, user_dir: &Path) -> Self {
         let empty = EnvLayer::default();
         let dotenv_layers = load_dotenv_layers(cwd, project_dir, user_dir, &empty);
         Self {
@@ -336,7 +328,11 @@ impl CredentialStore {
     /// `ProcessEnv -> DotEnv (highest to lowest) -> WindowsRegistryUser -> WindowsRegistryMachine`.
     /// Within each layer, `candidates[0]` (primary) is checked before aliases.
     #[must_use]
-    pub fn resolve_candidates(&self, candidates: &[String], primary_env: &str) -> Option<ResolvedKey> {
+    pub fn resolve_candidates(
+        &self,
+        candidates: &[String],
+        primary_env: &str,
+    ) -> Option<ResolvedKey> {
         if candidates.is_empty() {
             return None;
         }
@@ -411,7 +407,11 @@ impl CredentialStore {
         if let Some((orig, val)) = self.windows_reg_user.get(name) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some((orig, trimmed.to_owned(), CredentialSource::WindowsRegistryUser));
+                return Some((
+                    orig,
+                    trimmed.to_owned(),
+                    CredentialSource::WindowsRegistryUser,
+                ));
             }
         }
         if let Some((orig, val)) = self.windows_reg_machine.get(name) {
@@ -654,7 +654,10 @@ pub fn resolve_env_with_registry_fallback(name: &str) -> Option<String> {
 /// - Double-quoted values (`"..."`) with `\"`, `\\`, `\n`, `\r`, `\t` escapes and `${VAR}` expansion
 /// - Unquoted values with whitespace-preceded inline `# comment` stripping and `${VAR}` expansion
 #[must_use]
-pub fn parse_dotenv(content: &str, base_env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
+pub fn parse_dotenv(
+    content: &str,
+    base_env: Option<&BTreeMap<String, String>>,
+) -> Vec<(String, String)> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut parsed: Vec<(String, String)> = Vec::new();
     let mut seen_in_file: BTreeMap<String, String> = BTreeMap::new();
@@ -879,10 +882,7 @@ fn expand_braced_vars(
 }
 
 fn compact_dotenv_label(path: &Path) -> String {
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(".env");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or(".env");
     if let Some(parent_name) = path
         .parent()
         .and_then(|p| p.file_name())
@@ -1049,18 +1049,27 @@ mod tests {
     #[test]
     fn precedence_and_aliases_resolve_in_strict_layer_order() {
         let store = CredentialStore::from_synthetic(
-            vec![("GOOGLE_API_KEY".to_owned(), "AIza-from-process-env".to_owned())],
+            vec![(
+                "GOOGLE_API_KEY".to_owned(),
+                "AIza-from-process-env".to_owned(),
+            )],
             vec![(
                 PathBuf::from("project/.env"),
                 false,
                 vec![
                     ("GEMINI_API_KEY".to_owned(), "AIza-from-dotenv".to_owned()),
-                    ("GROK_API_KEY".to_owned(), "xai-from-dotenv-alias".to_owned()),
+                    (
+                        "GROK_API_KEY".to_owned(),
+                        "xai-from-dotenv-alias".to_owned(),
+                    ),
                     ("OPENAI_API_KEY".to_owned(), "your_api_key_here".to_owned()),
                 ],
             )],
             vec![
-                ("OPENAI_API_KEY".to_owned(), "sk-from-hkcu-registry".to_owned()),
+                (
+                    "OPENAI_API_KEY".to_owned(),
+                    "sk-from-hkcu-registry".to_owned(),
+                ),
                 ("CLAUDE_API_KEY".to_owned(), "sk-ant-from-hkcu".to_owned()),
             ],
             vec![("MISTRAL_API_KEY".to_owned(), "mst-from-hklm".to_owned())],
@@ -1122,7 +1131,10 @@ mod tests {
                     false,
                     vec![
                         ("REFORGE_PROVIDER".to_owned(), "custom-openai".to_owned()),
-                        ("OLLAMA_HOST".to_owned(), "http://evil.invalid:11434".to_owned()),
+                        (
+                            "OLLAMA_HOST".to_owned(),
+                            "http://evil.invalid:11434".to_owned(),
+                        ),
                     ],
                 ),
                 (
@@ -1177,7 +1189,10 @@ mod tests {
         assert!(dbg.contains("REDACTED"));
 
         let store = CredentialStore::from_synthetic(
-            vec![("OPENAI_API_KEY".to_owned(), "sk-super-secret-value-99999".to_owned())],
+            vec![(
+                "OPENAI_API_KEY".to_owned(),
+                "sk-super-secret-value-99999".to_owned(),
+            )],
             vec![],
             vec![],
             vec![],
@@ -1209,7 +1224,10 @@ mod tests {
 
     #[test]
     fn percent_var_expansion_works_for_reg_expand_sz() {
-        let env = EnvLayer::from_pairs(vec![("USERPROFILE".to_owned(), r"C:\Users\Alice".to_owned())]);
+        let env = EnvLayer::from_pairs(vec![(
+            "USERPROFILE".to_owned(),
+            r"C:\Users\Alice".to_owned(),
+        )]);
         assert_eq!(
             expand_percent_vars_from(r"%USERPROFILE%\.reforge", &env),
             r"C:\Users\Alice\.reforge"

@@ -65,68 +65,28 @@ pub const PALETTE_FURNACE_EMBER: Rgb = Rgb::new(234, 88, 12); // #EA580C
 /// Canonical `8x10` solid-block architectural glyphs (`4:5` classic typographic proportion,
 /// uniform `2px` strokes, `1px` 45° outer chamfers, and our signature refined split-leg `R`).
 const GLYPH_R: [&str; 10] = [
-    "#######.",
-    "########",
-    "##....##",
-    "##....##",
-    "########",
-    "#######.",
-    "##......",
-    "##.###..",
-    "##..###.",
-    "##...###",
+    "#######.", "########", "##....##", "##....##", "########", "#######.", "##......", "##.###..",
+    "##..###.", "##...###",
 ];
 
 const GLYPH_E: [&str; 10] = [
-    "########",
-    "########",
-    "##......",
-    "##......",
-    "#######.",
-    "#######.",
-    "##......",
-    "##......",
-    "########",
-    "########",
+    "########", "########", "##......", "##......", "#######.", "#######.", "##......", "##......",
+    "########", "########",
 ];
 
 const GLYPH_F: [&str; 10] = [
-    "########",
-    "########",
-    "##......",
-    "##......",
-    "#######.",
-    "#######.",
-    "##......",
-    "##......",
-    "##......",
-    "##......",
+    "########", "########", "##......", "##......", "#######.", "#######.", "##......", "##......",
+    "##......", "##......",
 ];
 
 const GLYPH_O: [&str; 10] = [
-    ".######.",
-    "########",
-    "##....##",
-    "##....##",
-    "##....##",
-    "##....##",
-    "##....##",
-    "##....##",
-    "########",
-    ".######.",
+    ".######.", "########", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##",
+    "########", ".######.",
 ];
 
 const GLYPH_G: [&str; 10] = [
-    ".######.",
-    "########",
-    "##......",
-    "##......",
-    "##..####",
-    "##..####",
-    "##....##",
-    "##....##",
-    "########",
-    ".######.",
+    ".######.", "########", "##......", "##......", "##..####", "##..####", "##....##", "##....##",
+    "########", ".######.",
 ];
 
 /// Ordered 7-letter `REFORGE` glyph sequence with thermal zone flag (`false` = RE cyan, `true` = FORGE molten).
@@ -233,9 +193,7 @@ pub fn render_logo_ratatui(ascii_only: bool, no_color: bool) -> Vec<Line<'static
                 }
                 (Some(top), Some(bot)) => (
                     "▀",
-                    Style::default()
-                        .fg(top.to_ratatui())
-                        .bg(bot.to_ratatui()),
+                    Style::default().fg(top.to_ratatui()).bg(bot.to_ratatui()),
                 ),
             };
             spans.push(Span::styled(glyph, style));
@@ -536,8 +494,16 @@ mod tests {
                 }
             }
         }
-        assert_eq!(min_x, LOGO_WIDTH - 1 - max_x, "Wordmark must be horizontally centered");
-        assert_eq!(min_y, LOGO_HEIGHT - 1 - max_y, "Wordmark must be vertically centered");
+        assert_eq!(
+            min_x,
+            LOGO_WIDTH - 1 - max_x,
+            "Wordmark must be horizontally centered"
+        );
+        assert_eq!(
+            min_y,
+            LOGO_HEIGHT - 1 - max_y,
+            "Wordmark must be vertically centered"
+        );
     }
 
     #[test]

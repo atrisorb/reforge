@@ -204,8 +204,7 @@ pub fn triage_file(path: &Path, max_preview_items: usize) -> Result<TriageReport
     let sample_slice: &[u8] = full_bytes.as_deref().unwrap_or(&head_sample);
     let overall_entropy = shannon_entropy(sample_slice);
 
-    let (mut detected_format, mut recommended_next_steps) =
-        classify_magic(path, sample_slice);
+    let (mut detected_format, mut recommended_next_steps) = classify_magic(path, sample_slice);
     let mut architecture = None;
     let mut entry_point = None;
     let mut sections = Vec::new();
@@ -287,11 +286,7 @@ pub fn triage_file(path: &Path, max_preview_items: usize) -> Result<TriageReport
                 ));
                 entry_point = Some(format!("0x{:x}", elf.entry));
                 for sh in &elf.section_headers {
-                    let name = elf
-                        .shdr_strtab
-                        .get_at(sh.sh_name)
-                        .unwrap_or("")
-                        .to_owned();
+                    let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("").to_owned();
                     if name.is_empty() {
                         continue;
                     }
@@ -384,7 +379,8 @@ pub fn triage_file(path: &Path, max_preview_items: usize) -> Result<TriageReport
             },
             Object::Archive(ar) => {
                 detected_format = "Unix Static Archive (.a)".to_owned();
-                let members: Vec<String> = ar.members().into_iter().map(ToOwned::to_owned).collect();
+                let members: Vec<String> =
+                    ar.members().into_iter().map(ToOwned::to_owned).collect();
                 total_exports = members.len();
                 exports = members.into_iter().take(cap).collect();
             }
@@ -679,9 +675,7 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
     if bytes.len() >= 4
         && matches!(
             &bytes[..4],
-            [0xd4, 0xc3, 0xb2, 0xa1]
-                | [0xa1, 0xb2, 0xc3, 0xd4]
-                | [0x0a, 0x0d, 0x0d, 0x0a]
+            [0xd4, 0xc3, 0xb2, 0xa1] | [0xa1, 0xb2, 0xc3, 0xd4] | [0x0a, 0x0d, 0x0d, 0x0a]
         )
     {
         return (
@@ -707,7 +701,10 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
             ],
         );
     }
-    if bytes.starts_with(b"UnityFS") || bytes.starts_with(b"UnityWeb") || bytes.starts_with(b"UnityRaw") {
+    if bytes.starts_with(b"UnityFS")
+        || bytes.starts_with(b"UnityWeb")
+        || bytes.starts_with(b"UnityRaw")
+    {
         return (
             "Unity AssetBundle (UnityFS)".to_owned(),
             vec![
@@ -744,7 +741,8 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         return (
             "Adobe Flash / ActionScript Archive (.swf)".to_owned(),
             vec![
-                "Extract ActionScript & sprites with JPEXS (`ffdec`) or test runtime in `ruffle`.".to_owned(),
+                "Extract ActionScript & sprites with JPEXS (`ffdec`) or test runtime in `ruffle`."
+                    .to_owned(),
             ],
         );
     }
@@ -760,7 +758,8 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         return (
             "Android App Bundle (.aab)".to_owned(),
             vec![
-                "Unpack base/split APKs with `bundletool` or inspect DEX/manifest via `jadx`.".to_owned(),
+                "Unpack base/split APKs with `bundletool` or inspect DEX/manifest via `jadx`."
+                    .to_owned(),
             ],
         );
     }
@@ -802,8 +801,7 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
         return (
             "PDF Document".to_owned(),
             vec![
-                "Inspect structure and embedded streams with `re_strings` or `pdfinfo`."
-                    .to_owned(),
+                "Inspect structure and embedded streams with `re_strings` or `pdfinfo`.".to_owned(),
                 "Craft App Suite: inspect/edit visually with `PdfCraft` (`storytold/pdfcraft`)."
                     .to_owned(),
             ],
@@ -900,7 +898,10 @@ fn classify_magic(path: &Path, bytes: &[u8]) -> (String, Vec<String>) {
     }
 
     (
-        format!("Generic File (ext: {})", if ext.is_empty() { "none" } else { &ext }),
+        format!(
+            "Generic File (ext: {})",
+            if ext.is_empty() { "none" } else { &ext }
+        ),
         vec![
             "Check `re_hexdump` at offset 0 and run `re_strings` to identify embedded structures."
                 .to_owned(),

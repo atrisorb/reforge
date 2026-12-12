@@ -2,7 +2,9 @@
 
 pub mod preflight;
 
-pub use preflight::{PreflightOutcome, PreflightPlan, PreflightToolItem, run_interactive_preflight};
+pub use preflight::{
+    PreflightOutcome, PreflightPlan, PreflightToolItem, run_interactive_preflight,
+};
 
 use crate::config::{AppConfig, ConfigManager, ConfigScope, CredentialStore};
 use crate::error::Result;
@@ -48,7 +50,10 @@ pub fn run_interactive_setup(
         env!("CARGO_PKG_VERSION"),
         "Reverse Engineering Environment Setup Wizard",
         &[
-            format!("Host: {} ({}) | Shell: {}", probe.os, probe.arch, probe.shell),
+            format!(
+                "Host: {} ({}) | Shell: {}",
+                probe.os, probe.arch, probe.shell
+            ),
             format!(
                 "Tools Ready: {}/{} | Detected PMs: {}",
                 probe.installed_count(),
@@ -147,14 +152,23 @@ pub fn run_interactive_setup(
             writeln!(stdout, "  Fallback : {}", tool.fallback)?;
 
             let live_cmd = tool.install_command.clone().or_else(|| {
-                crate::re::tools::resolve_install_command(&tool.id, &probe.os, &probe.package_managers)
+                crate::re::tools::resolve_install_command(
+                    &tool.id,
+                    &probe.os,
+                    &probe.package_managers,
+                )
             });
 
             // Asking winget takes a second or two: say so instead of pausing silently.
             let ask_winget = tool.installed_path.is_none()
-                && live_cmd.as_deref().is_some_and(|c| winget_package_id(c).is_some());
+                && live_cmd
+                    .as_deref()
+                    .is_some_and(|c| winget_package_id(c).is_some());
             if ask_winget {
-                writeln!(stdout, "  Checking : whether winget already lists this package...")?;
+                writeln!(
+                    stdout,
+                    "  Checking : whether winget already lists this package..."
+                )?;
                 stdout.flush()?;
             }
             match live_cmd.as_deref() {
@@ -172,7 +186,8 @@ pub fn run_interactive_setup(
                 }
                 Some(cmd) => {
                     writeln!(stdout, "  Command  : {cmd}")?;
-                    let prompt = format!("  Install {}? [y] yes / [n] no / [q] quit setup: ", tool.id);
+                    let prompt =
+                        format!("  Install {}? [y] yes / [n] no / [q] quit setup: ", tool.id);
                     match ask_install_choice(&mut reader, &mut stdout, &prompt)? {
                         InstallChoice::Yes => {
                             writeln!(stdout, "  -> Running: {cmd}")?;
@@ -228,11 +243,27 @@ pub fn run_interactive_setup(
             stdout,
             "\n------------------------------------------------------------------"
         )?;
-        writeln!(stdout, "  Installed and verified : {}", list(&outcome.installed))?;
-        writeln!(stdout, "  Ran but not verified   : {}", list(&outcome.unverified))?;
-        writeln!(stdout, "  Listed but not located : {}", list(&outcome.unlocated))?;
+        writeln!(
+            stdout,
+            "  Installed and verified : {}",
+            list(&outcome.installed)
+        )?;
+        writeln!(
+            stdout,
+            "  Ran but not verified   : {}",
+            list(&outcome.unverified)
+        )?;
+        writeln!(
+            stdout,
+            "  Listed but not located : {}",
+            list(&outcome.unlocated)
+        )?;
         writeln!(stdout, "  Failed                 : {}", list(&failed))?;
-        writeln!(stdout, "  Skipped                : {}", outcome.skipped.len())?;
+        writeln!(
+            stdout,
+            "  Skipped                : {}",
+            outcome.skipped.len()
+        )?;
     }
 
     // Refresh credential discovery so keys/dotenv/Registry entries added right before
@@ -340,7 +371,14 @@ pub(crate) fn run_provider_setup_section(
     )?;
     for (idx, (id, model, status)) in detected_ids.iter().enumerate() {
         let marker = if *id == cfg.active_provider { "*" } else { " " };
-        writeln!(out, "   {marker}[{}] {:<12} ({}) — {}", idx + 1, id, model, status)?;
+        writeln!(
+            out,
+            "   {marker}[{}] {:<12} ({}) — {}",
+            idx + 1,
+            id,
+            model,
+            status
+        )?;
     }
 
     let active_missing = cfg
@@ -422,7 +460,10 @@ fn ask_provider_choice(
         {
             return Ok(Some(detected[num - 1].0.clone()));
         }
-        if let Some((id, _, _)) = detected.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(ans)) {
+        if let Some((id, _, _)) = detected
+            .iter()
+            .find(|(id, _, _)| id.eq_ignore_ascii_case(ans))
+        {
             return Ok(Some(id.clone()));
         }
         writeln!(
@@ -486,8 +527,17 @@ fn record_install_verdict(
 ) -> io::Result<()> {
     match verdict {
         InstallVerdict::Verified { path, already } => {
-            let how = if already { "was already installed" } else { "installed" };
-            writeln!(out, "  [OK] {} {how}; verified at {}", tool.name, path.display())?;
+            let how = if already {
+                "was already installed"
+            } else {
+                "installed"
+            };
+            writeln!(
+                out,
+                "  [OK] {} {how}; verified at {}",
+                tool.name,
+                path.display()
+            )?;
             outcome.installed.push(tool.id.clone());
         }
         InstallVerdict::BelowMinimum { path } => {
@@ -688,7 +738,10 @@ fn classify_install_exit(
         {
             Ok(InstallResult::AlreadyInstalled)
         }
-        Some(c) => Err(format!("exited with code {c} (0x{:08X})", c.cast_unsigned())),
+        Some(c) => Err(format!(
+            "exited with code {c} (0x{:08X})",
+            c.cast_unsigned()
+        )),
         None => Err("was terminated by a signal".to_owned()),
     }
 }
@@ -736,10 +789,19 @@ mod tests {
     #[test]
     fn exit_codes_are_classified() {
         let winget = "winget install --id X -e";
-        assert_eq!(classify_install_exit(winget, Some(0)), Ok(InstallResult::Installed));
-        assert_eq!(classify_install_exit("scoop install x", Some(0)), Ok(InstallResult::Installed));
+        assert_eq!(
+            classify_install_exit(winget, Some(0)),
+            Ok(InstallResult::Installed)
+        );
+        assert_eq!(
+            classify_install_exit("scoop install x", Some(0)),
+            Ok(InstallResult::Installed)
+        );
         for code in [UPDATE_NOT_APPLICABLE, PACKAGE_ALREADY_INSTALLED] {
-            assert_eq!(classify_install_exit(winget, Some(code)), Ok(InstallResult::AlreadyInstalled));
+            assert_eq!(
+                classify_install_exit(winget, Some(code)),
+                Ok(InstallResult::AlreadyInstalled)
+            );
             assert_eq!(
                 classify_install_exit(&format!("  {winget}"), Some(code)),
                 Ok(InstallResult::AlreadyInstalled)
@@ -750,7 +812,8 @@ mod tests {
         let err = classify_install_exit(winget, Some(1)).expect_err("plain failure");
         assert_eq!(err, "exited with code 1 (0x00000001)");
         // Any other winget error stays a failure.
-        let err = classify_install_exit(winget, Some(0x8A15_0014_u32.cast_signed())).expect_err("winget error");
+        let err = classify_install_exit(winget, Some(0x8A15_0014_u32.cast_signed()))
+            .expect_err("winget error");
         assert!(err.contains("0x8A150014"), "{err}");
         assert!(classify_install_exit(winget, None).is_err());
     }
@@ -764,19 +827,39 @@ mod tests {
         // Success and found with a good version.
         assert_eq!(
             install_and_verify("i", ok, || Some(probed("x", Some(r"C:\Tools\x.exe"), true))),
-            InstallVerdict::Verified { path: path.clone(), already: false }
+            InstallVerdict::Verified {
+                path: path.clone(),
+                already: false
+            }
         );
         // winget said "already installed" and the tool is there.
         assert_eq!(
-            install_and_verify("i", already, || Some(probed("x", Some(r"C:\Tools\x.exe"), true))),
-            InstallVerdict::Verified { path: path.clone(), already: true }
+            install_and_verify("i", already, || Some(probed(
+                "x",
+                Some(r"C:\Tools\x.exe"),
+                true
+            ))),
+            InstallVerdict::Verified {
+                path: path.clone(),
+                already: true
+            }
         );
         // Success, but nothing to be found afterwards: not installed.
-        assert_eq!(install_and_verify("i", ok, || Some(probed("x", None, true))), InstallVerdict::NotFound);
-        assert_eq!(install_and_verify("i", already, || None), InstallVerdict::NotFound);
+        assert_eq!(
+            install_and_verify("i", ok, || Some(probed("x", None, true))),
+            InstallVerdict::NotFound
+        );
+        assert_eq!(
+            install_and_verify("i", already, || None),
+            InstallVerdict::NotFound
+        );
         // Found, but still too old.
         assert_eq!(
-            install_and_verify("i", ok, || Some(probed("x", Some(r"C:\Tools\x.exe"), false))),
+            install_and_verify("i", ok, || Some(probed(
+                "x",
+                Some(r"C:\Tools\x.exe"),
+                false
+            ))),
             InstallVerdict::BelowMinimum { path }
         );
         // A failed command is reported as is, without probing.
@@ -789,7 +872,10 @@ mod tests {
                 None
             },
         );
-        assert_eq!(verdict, InstallVerdict::Failed("i: exited with code 1".to_owned()));
+        assert_eq!(
+            verdict,
+            InstallVerdict::Failed("i: exited with code 1".to_owned())
+        );
         assert!(!probed_after_failure);
     }
 
@@ -799,25 +885,50 @@ mod tests {
         let mut out = Vec::new();
         let p = PathBuf::from(r"C:\Tools\t.exe");
         let cases = [
-            ("a", InstallVerdict::Verified { path: p.clone(), already: false }),
-            ("b", InstallVerdict::Verified { path: p.clone(), already: true }),
+            (
+                "a",
+                InstallVerdict::Verified {
+                    path: p.clone(),
+                    already: false,
+                },
+            ),
+            (
+                "b",
+                InstallVerdict::Verified {
+                    path: p.clone(),
+                    already: true,
+                },
+            ),
             ("c", InstallVerdict::BelowMinimum { path: p }),
             ("d", InstallVerdict::NotFound),
-            ("e", InstallVerdict::Failed("exited with code 5 (0x00000005)".to_owned())),
+            (
+                "e",
+                InstallVerdict::Failed("exited with code 5 (0x00000005)".to_owned()),
+            ),
         ];
         for (id, verdict) in cases {
-            record_install_verdict(&mut out, &probed(id, None, false), verdict, &mut outcome).expect("io");
+            record_install_verdict(&mut out, &probed(id, None, false), verdict, &mut outcome)
+                .expect("io");
         }
         assert_eq!(outcome.installed, ["a", "b"]);
         assert_eq!(outcome.unverified, ["c", "d"]);
-        assert_eq!(outcome.failed, [("e".to_owned(), "exited with code 5 (0x00000005)".to_owned())]);
+        assert_eq!(
+            outcome.failed,
+            [("e".to_owned(), "exited with code 5 (0x00000005)".to_owned())]
+        );
         assert!(outcome.skipped.is_empty() && outcome.unlocated.is_empty());
         let text = String::from_utf8(out).expect("utf8");
-        assert!(text.contains(r"[OK] a tool installed; verified at C:\Tools\t.exe"), "{text}");
+        assert!(
+            text.contains(r"[OK] a tool installed; verified at C:\Tools\t.exe"),
+            "{text}"
+        );
         assert!(text.contains("[OK] b tool was already installed"), "{text}");
         assert!(text.contains("below the minimum version 2.0.0"), "{text}");
         assert!(text.contains("no d tool executable was found"), "{text}");
-        assert!(text.contains("[ERR] Failed to install e tool: exited with code 5"), "{text}");
+        assert!(
+            text.contains("[ERR] Failed to install e tool: exited with code 5"),
+            "{text}"
+        );
     }
 
     /// The PowerShells present on this host: `pwsh` (7.x) and Windows `powershell` (5.1).
@@ -832,12 +943,18 @@ mod tests {
     #[test]
     fn recipes_run_through_the_real_shells_report_the_real_exit_code() {
         if !cfg!(windows) {
-            assert_eq!(execute_install_command("exit 0", "sh"), Ok(InstallResult::Installed));
+            assert_eq!(
+                execute_install_command("exit 0", "sh"),
+                Ok(InstallResult::Installed)
+            );
             let err = execute_install_command("false || exit 7", "sh").expect_err("exit 7");
             assert!(err.contains("code 7"), "{err}");
             return;
         }
-        assert_eq!(execute_install_command("exit 0", "cmd"), Ok(InstallResult::Installed));
+        assert_eq!(
+            execute_install_command("exit 0", "cmd"),
+            Ok(InstallResult::Installed)
+        );
         let err = execute_install_command("exit 3", "cmd").expect_err("exit 3");
         assert_eq!(err, "exited with code 3 (0x00000003)");
 
@@ -858,12 +975,24 @@ mod tests {
             assert_eq!(code("cmd /c exit 0"), 0, "{shell}");
             assert_eq!(code("cmd /c exit 5"), 5, "{shell}");
             // A failing cmdlet (no native exit code) still fails.
-            assert_eq!(code(r"Get-Item C:\no\such\reforge-path-42 2>$null"), 1, "{shell}");
+            assert_eq!(
+                code(r"Get-Item C:\no\such\reforge-path-42 2>$null"),
+                1,
+                "{shell}"
+            );
             // Chains, as the recipes use them, evaluated left to right.
-            assert_eq!(code("cmd /c exit 3 || cmd /c exit 0 && cmd /c exit 7"), 7, "{shell}");
+            assert_eq!(
+                code("cmd /c exit 3 || cmd /c exit 0 && cmd /c exit 7"),
+                7,
+                "{shell}"
+            );
             assert_eq!(code("cmd /c exit 3 && cmd /c exit 0"), 3, "{shell}");
             assert_eq!(code("cmd /c exit 0 || cmd /c exit 9"), 0, "{shell}");
-            assert_eq!(code("cmd /c exit 0 && cmd /c exit 0 && cmd /c exit 4"), 4, "{shell}");
+            assert_eq!(
+                code("cmd /c exit 0 && cmd /c exit 0 && cmd /c exit 4"),
+                4,
+                "{shell}"
+            );
             // The `;` recipes (scoop bucket add ...; scoop install ...) end with the last step.
             assert_eq!(code("cmd /c exit 2; cmd /c exit 6"), 6, "{shell}");
         }
@@ -871,10 +1000,16 @@ mod tests {
 
     /// Run `cmd` like [`execute_install_command`] does, with `dir` first on `PATH` and as
     /// the working directory, so a fake `winget.cmd` there answers instead of winget.
-    fn run_with_fake_winget(cmd: &str, shell: &str, dir: &std::path::Path) -> std::result::Result<InstallResult, String> {
+    fn run_with_fake_winget(
+        cmd: &str,
+        shell: &str,
+        dir: &std::path::Path,
+    ) -> std::result::Result<InstallResult, String> {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let joined = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)))
-            .expect("join PATH");
+        let joined = std::env::join_paths(
+            std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .expect("join PATH");
         let status = install_process(cmd, shell)
             .env("PATH", joined)
             .current_dir(dir)
@@ -898,19 +1033,40 @@ mod tests {
         )
         .expect("write fake winget");
         let joined = std::env::join_paths([tmp.path().to_path_buf()]).expect("join");
-        let fake = which::which_in("winget", Some(joined), tmp.path()).expect("fake winget resolves");
+        let fake =
+            which::which_in("winget", Some(joined), tmp.path()).expect("fake winget resolves");
         assert!(fake.starts_with(tmp.path()), "{fake:?}");
 
         let mut shells = vec!["cmd".to_owned()];
         shells.extend(powershells());
         for shell in &shells {
             let run = |id: &str| {
-                run_with_fake_winget(&format!("winget install --id {id} -e --source winget"), shell, tmp.path())
+                run_with_fake_winget(
+                    &format!("winget install --id {id} -e --source winget"),
+                    shell,
+                    tmp.path(),
+                )
             };
-            assert_eq!(run("Reforge.Test.Already"), Ok(InstallResult::AlreadyInstalled), "{shell}");
-            assert_eq!(run("Reforge.Test.Present"), Ok(InstallResult::AlreadyInstalled), "{shell}");
-            assert_eq!(run("Reforge.Test.Fresh"), Ok(InstallResult::Installed), "{shell}");
-            assert_eq!(run("Reforge.Test.Broken"), Err("exited with code 1 (0x00000001)".to_owned()), "{shell}");
+            assert_eq!(
+                run("Reforge.Test.Already"),
+                Ok(InstallResult::AlreadyInstalled),
+                "{shell}"
+            );
+            assert_eq!(
+                run("Reforge.Test.Present"),
+                Ok(InstallResult::AlreadyInstalled),
+                "{shell}"
+            );
+            assert_eq!(
+                run("Reforge.Test.Fresh"),
+                Ok(InstallResult::Installed),
+                "{shell}"
+            );
+            assert_eq!(
+                run("Reforge.Test.Broken"),
+                Err("exited with code 1 (0x00000001)".to_owned()),
+                "{shell}"
+            );
         }
     }
 
@@ -939,7 +1095,12 @@ mod tests {
         let mut input = io::Cursor::new(b"s\n\nn\n".to_vec());
         let choice = ask_install_choice(&mut input, &mut out, "? ").expect("io");
         assert_eq!(choice, InstallChoice::No);
-        assert_eq!(String::from_utf8_lossy(&out).matches("Please answer").count(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&out)
+                .matches("Please answer")
+                .count(),
+            2
+        );
 
         let mut empty = io::Cursor::new(Vec::new());
         let choice = ask_install_choice(&mut empty, &mut Vec::new(), "? ").expect("io");
@@ -950,7 +1111,10 @@ mod tests {
     fn provider_setup_section_switches_on_enter_when_active_missing() {
         let mut cfg = AppConfig::default();
         let store = Arc::new(CredentialStore::from_synthetic(
-            vec![("GOOGLE_API_KEY".to_owned(), "AIzaSySetupTest123456".to_owned())],
+            vec![(
+                "GOOGLE_API_KEY".to_owned(),
+                "AIzaSySetupTest123456".to_owned(),
+            )],
             vec![],
             vec![],
             vec![],
@@ -974,8 +1138,14 @@ mod tests {
         let mut cfg = AppConfig::default();
         let store = Arc::new(CredentialStore::from_synthetic(
             vec![
-                ("OPENAI_API_KEY".to_owned(), "sk-openai-setup-123456".to_owned()),
-                ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-setup-123456".to_owned()),
+                (
+                    "OPENAI_API_KEY".to_owned(),
+                    "sk-openai-setup-123456".to_owned(),
+                ),
+                (
+                    "ANTHROPIC_API_KEY".to_owned(),
+                    "sk-ant-setup-123456".to_owned(),
+                ),
             ],
             vec![],
             vec![],
@@ -994,7 +1164,12 @@ mod tests {
     #[test]
     fn provider_setup_section_shows_guidance_when_no_keys_found() {
         let mut cfg = AppConfig::default();
-        let store = Arc::new(CredentialStore::from_synthetic(vec![], vec![], vec![], vec![]));
+        let store = Arc::new(CredentialStore::from_synthetic(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
         cfg.attach_credential_store(store);
 
         let mut input = io::Cursor::new(Vec::new());

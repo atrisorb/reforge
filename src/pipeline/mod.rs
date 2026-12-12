@@ -22,8 +22,8 @@ use crate::config::AppConfig;
 use crate::connectors::ConnectorRegistry;
 use crate::error::{ReforgeError, Result};
 use crate::integrations::{
-    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge,
-    InddCliBridge, extract_dependencies_from_path, inspect_indd_native,
+    Context7Client, CraftAnythingBridge, CraftSuiteBridge, DriftwatchBridge, InddCliBridge,
+    extract_dependencies_from_path, inspect_indd_native,
 };
 use crate::re::{DiskVolume, EnvironmentProbe, SandboxManager, extract_strings, triage_file};
 use crate::session::{ChatMessage, Session};
@@ -161,7 +161,13 @@ impl PipelineRun {
             .map_or(StageStatus::Pending, |s| s.status)
     }
 
-    fn mark_stage(&mut self, stage: PipelineStage, status: StageStatus, summary: String, artifacts: Vec<PathBuf>) {
+    fn mark_stage(
+        &mut self,
+        stage: PipelineStage,
+        status: StageStatus,
+        summary: String,
+        artifacts: Vec<PathBuf>,
+    ) {
         if let Some(slot) = self.stages.iter_mut().find(|s| s.stage == stage) {
             slot.status = status;
             slot.summary = summary;
@@ -372,11 +378,7 @@ pub async fn execute_pipeline(
     std::fs::create_dir_all(&run.run_dir)?;
     // Ensure deterministic REFORGE_PIPELINE.md always exists before executing stages
     if run.handbook_path.is_none() {
-        let project_reforge = store
-            .root
-            .parent()
-            .unwrap_or(&store.root)
-            .to_path_buf();
+        let project_reforge = store.root.parent().unwrap_or(&store.root).to_path_buf();
         let skipped = run.skipped_optional_tools.clone();
         let _ = write_pipeline_handbook(run, &project_reforge, env, None, &skipped);
     }
@@ -385,7 +387,9 @@ pub async fn execute_pipeline(
     // -------------------------------------------------------------------------
     // STAGE 1: Ingest & Sandbox (100% deterministic)
     // -------------------------------------------------------------------------
-    if through >= PipelineStage::Ingest && run.stage_status(PipelineStage::Ingest) != StageStatus::Completed {
+    if through >= PipelineStage::Ingest
+        && run.stage_status(PipelineStage::Ingest) != StageStatus::Completed
+    {
         match run.target_kind {
             TargetKind::File => {
                 let p = resolve_target_path(&run.target, &env.cwd);
@@ -394,7 +398,11 @@ pub async fn execute_pipeline(
                 run.mark_stage(
                     PipelineStage::Ingest,
                     StageStatus::Completed,
-                    format!("staged isolated copy -> {} (sha={})", staged.copy_path.display(), staged.short_hash),
+                    format!(
+                        "staged isolated copy -> {} (sha={})",
+                        staged.copy_path.display(),
+                        staged.short_hash
+                    ),
                     vec![staged.copy_path],
                 );
             }
@@ -431,7 +439,9 @@ pub async fn execute_pipeline(
     // -------------------------------------------------------------------------
     let extract_md_path = run.run_dir.join("01-extract.md");
     let extract_json_path = run.run_dir.join("01-extract.json");
-    if through >= PipelineStage::Extract && run.stage_status(PipelineStage::Extract) != StageStatus::Completed {
+    if through >= PipelineStage::Extract
+        && run.stage_status(PipelineStage::Extract) != StageStatus::Completed
+    {
         let mut extract_md = String::with_capacity(4096);
         let mut discovered_deps = Vec::new();
         let mut detected_frameworks: Vec<String> = Vec::new();
@@ -445,12 +455,21 @@ pub async fn execute_pipeline(
                     .unwrap_or_else(|| resolve_target_path(&run.target, &env.cwd));
                 let triage = triage_file(&target_path, cfg.re.max_preview_items)?;
                 let strings = extract_strings(&target_path, cfg.re.min_string_len, None, 80, true)?;
-                discovered_deps = extract_dependencies_from_path(&target_path, 25).unwrap_or_default();
+                discovered_deps =
+                    extract_dependencies_from_path(&target_path, 25).unwrap_or_default();
 
                 extract_md.push_str(&triage.to_compact_markdown());
-                let _ = writeln!(extract_md, "\n### Top Extracted Strings ({})", strings.len());
+                let _ = writeln!(
+                    extract_md,
+                    "\n### Top Extracted Strings ({})",
+                    strings.len()
+                );
                 for s in strings.iter().take(40) {
-                    let _ = writeln!(extract_md, "- `0x{:08x}` [{}] `{}`", s.offset, s.encoding, s.value);
+                    let _ = writeln!(
+                        extract_md,
+                        "- `0x{:08x}` [{}] `{}`",
+                        s.offset, s.encoding, s.value
+                    );
                 }
 
                 for marker in &triage.markers {
@@ -480,7 +499,8 @@ pub async fn execute_pipeline(
                     if let Ok(indd_rep) = inspect_indd_native(&target_path) {
                         extract_md.push('\n');
                         extract_md.push_str(&indd_rep.to_markdown());
-                        indd_json = serde_json::to_value(&indd_rep).unwrap_or(serde_json::Value::Null);
+                        indd_json =
+                            serde_json::to_value(&indd_rep).unwrap_or(serde_json::Value::Null);
                     }
                     let indd_cli = InddCliBridge::discover();
                     if indd_cli.binary_path.is_some()
@@ -505,7 +525,11 @@ pub async fn execute_pipeline(
                         route.app_slug,
                         route.repo,
                         route.role,
-                        if route.mcp_ready { "YES" } else { "not installed locally" },
+                        if route.mcp_ready {
+                            "YES"
+                        } else {
+                            "not installed locally"
+                        },
                         route.note
                     );
                 }
@@ -538,7 +562,10 @@ pub async fn execute_pipeline(
                     "craft_suite_route": craft_suite_route,
                     "craft_anything": craft_anything_json,
                 });
-                std::fs::write(&extract_json_path, serde_json::to_string_pretty(&json_payload)?)?;
+                std::fs::write(
+                    &extract_json_path,
+                    serde_json::to_string_pretty(&json_payload)?,
+                )?;
             }
             TargetKind::Directory => {
                 let dir_path = run
@@ -546,8 +573,16 @@ pub async fn execute_pipeline(
                     .clone()
                     .unwrap_or_else(|| resolve_target_path(&run.target, &env.cwd));
                 discovered_deps = extract_dependencies_from_path(&dir_path, 30).unwrap_or_default();
-                let _ = writeln!(extract_md, "### Directory Extraction Inventory: `{}`\n", dir_path.display());
-                let _ = writeln!(extract_md, "- **Discovered Dependencies [SEEN]**: {}", discovered_deps.len());
+                let _ = writeln!(
+                    extract_md,
+                    "### Directory Extraction Inventory: `{}`\n",
+                    dir_path.display()
+                );
+                let _ = writeln!(
+                    extract_md,
+                    "- **Discovered Dependencies [SEEN]**: {}",
+                    discovered_deps.len()
+                );
                 for d in &discovered_deps {
                     let _ = writeln!(
                         extract_md,
@@ -562,7 +597,10 @@ pub async fn execute_pipeline(
                     "directory": dir_path,
                     "dependencies": discovered_deps,
                 });
-                std::fs::write(&extract_json_path, serde_json::to_string_pretty(&json_payload)?)?;
+                std::fs::write(
+                    &extract_json_path,
+                    serde_json::to_string_pretty(&json_payload)?,
+                )?;
             }
             TargetKind::Url => {
                 let recon = web_static_recon(&run.target).await?;
@@ -594,7 +632,10 @@ pub async fn execute_pipeline(
                     "playwright": pw_json,
                     "frameworks": detected_frameworks,
                 });
-                std::fs::write(&extract_json_path, serde_json::to_string_pretty(&json_payload)?)?;
+                std::fs::write(
+                    &extract_json_path,
+                    serde_json::to_string_pretty(&json_payload)?,
+                )?;
             }
         }
 
@@ -616,12 +657,16 @@ pub async fn execute_pipeline(
     // STAGE 3: Enrich (Context7 Live Docs + atrisorb/driftwatch Target Audit)
     // -------------------------------------------------------------------------
     let enrich_md_path = run.run_dir.join("02-enrichment.md");
-    if through >= PipelineStage::Enrich && run.stage_status(PipelineStage::Enrich) != StageStatus::Completed {
+    if through >= PipelineStage::Enrich
+        && run.stage_status(PipelineStage::Enrich) != StageStatus::Completed
+    {
         let mut enrich_md = String::with_capacity(4096);
         enrich_md.push_str("# Stage 3: Docs & Drift Enrichment (Context7 + Driftwatch)\n\n");
 
         if !enable_network_enrichment {
-            enrich_md.push_str("Network enrichment disabled (`--offline`). Local deterministic mode active.\n");
+            enrich_md.push_str(
+                "Network enrichment disabled (`--offline`). Local deterministic mode active.\n",
+            );
             std::fs::write(&enrich_md_path, &enrich_md)?;
             run.mark_stage(
                 PipelineStage::Enrich,
@@ -677,9 +722,7 @@ pub async fn execute_pipeline(
             run.mark_stage(
                 PipelineStage::Enrich,
                 StageStatus::Completed,
-                format!(
-                    "Driftwatch audit + {c7_hits} Context7 doc lookup(s) -> 02-enrichment.md"
-                ),
+                format!("Driftwatch audit + {c7_hits} Context7 doc lookup(s) -> 02-enrichment.md"),
                 vec![enrich_md_path.clone()],
             );
         }
@@ -690,11 +733,19 @@ pub async fn execute_pipeline(
     // STAGE 4: Spec Synthesis (Agentic with Strict Evidence Discipline)
     // -------------------------------------------------------------------------
     let spec_md_path = run.run_dir.join("03-spec.md");
-    if through >= PipelineStage::Spec && run.stage_status(PipelineStage::Spec) != StageStatus::Completed {
+    if through >= PipelineStage::Spec
+        && run.stage_status(PipelineStage::Spec) != StageStatus::Completed
+    {
         let extract_text = std::fs::read_to_string(&extract_md_path).unwrap_or_default();
         let enrich_text = std::fs::read_to_string(&enrich_md_path).unwrap_or_default();
 
-        if offline_deterministic_only || cfg.current_provider().and_then(|p| p.resolve_api_key()).is_none() && !is_local_provider(cfg) {
+        if offline_deterministic_only
+            || cfg
+                .current_provider()
+                .and_then(|p| p.resolve_api_key())
+                .is_none()
+                && !is_local_provider(cfg)
+        {
             let skeleton = build_deterministic_spec_skeleton(run, &extract_text, &enrich_text);
             std::fs::write(&spec_md_path, &skeleton)?;
             run.mark_stage(
@@ -725,12 +776,16 @@ pub async fn execute_pipeline(
                 truncate_for_prompt(&extract_text, 12_000),
                 truncate_for_prompt(&enrich_text, 8_000),
             );
-            let spec_body = run_pipeline_agent_step(run, prompt, cfg, env, sandbox, registry).await?;
+            let spec_body =
+                run_pipeline_agent_step(run, prompt, cfg, env, sandbox, registry).await?;
             std::fs::write(&spec_md_path, &spec_body)?;
             run.mark_stage(
                 PipelineStage::Spec,
                 StageStatus::Completed,
-                format!("agent synthesized evidence-backed spec ({} B) -> 03-spec.md", spec_body.len()),
+                format!(
+                    "agent synthesized evidence-backed spec ({} B) -> 03-spec.md",
+                    spec_body.len()
+                ),
                 vec![spec_md_path.clone()],
             );
         }
@@ -742,11 +797,19 @@ pub async fn execute_pipeline(
     // -------------------------------------------------------------------------
     let build_dir = run.run_dir.join("build");
     let build_log_path = run.run_dir.join("04-build.md");
-    if through >= PipelineStage::Build && run.stage_status(PipelineStage::Build) != StageStatus::Completed {
+    if through >= PipelineStage::Build
+        && run.stage_status(PipelineStage::Build) != StageStatus::Completed
+    {
         std::fs::create_dir_all(&build_dir)?;
         let spec_text = std::fs::read_to_string(&spec_md_path).unwrap_or_default();
 
-        if offline_deterministic_only || cfg.current_provider().and_then(|p| p.resolve_api_key()).is_none() && !is_local_provider(cfg) {
+        if offline_deterministic_only
+            || cfg
+                .current_provider()
+                .and_then(|p| p.resolve_api_key())
+                .is_none()
+                && !is_local_provider(cfg)
+        {
             let note = format!(
                 "# Stage 5: Clean-Room Build Scaffold\n\n\
                  Offline/no-API-key mode: prepared build workspace `{}` targeting `{}`.\n\
@@ -759,7 +822,10 @@ pub async fn execute_pipeline(
             run.mark_stage(
                 PipelineStage::Build,
                 StageStatus::Skipped,
-                format!("scaffolded build dir {} (configure provider to synthesize code)", build_dir.display()),
+                format!(
+                    "scaffolded build dir {} (configure provider to synthesize code)",
+                    build_dir.display()
+                ),
                 vec![build_log_path.clone(), build_dir.clone()],
             );
         } else {
@@ -774,12 +840,17 @@ pub async fn execute_pipeline(
                 build_dir.display(),
                 truncate_for_prompt(&spec_text, 14_000),
             );
-            let build_summary = run_pipeline_agent_step(run, prompt, cfg, env, sandbox, registry).await?;
+            let build_summary =
+                run_pipeline_agent_step(run, prompt, cfg, env, sandbox, registry).await?;
             std::fs::write(&build_log_path, &build_summary)?;
             run.mark_stage(
                 PipelineStage::Build,
                 StageStatus::Completed,
-                format!("synthesized clean-room `{}` build -> {}", run.target_stack, build_dir.display()),
+                format!(
+                    "synthesized clean-room `{}` build -> {}",
+                    run.target_stack,
+                    build_dir.display()
+                ),
                 vec![build_log_path.clone(), build_dir.clone()],
             );
         }
@@ -791,7 +862,9 @@ pub async fn execute_pipeline(
     // -------------------------------------------------------------------------
     let verify_md_path = run.run_dir.join("05-verify.md");
     let verify_gate_path = run.run_dir.join("06-verify-gate.json");
-    if through >= PipelineStage::Verify && run.stage_status(PipelineStage::Verify) != StageStatus::Completed {
+    if through >= PipelineStage::Verify
+        && run.stage_status(PipelineStage::Verify) != StageStatus::Completed
+    {
         let mechanical_checks = run_mechanical_build_checks(&build_dir).await;
         let all_checks_passed = mechanical_checks.iter().all(|(_, ok, _)| *ok);
 
@@ -799,12 +872,19 @@ pub async fn execute_pipeline(
         let ref_png = run.run_dir.join("playwright").join("desktop.png");
         let cand_png = build_dir.join("screenshot.png");
         let mut pixel_parity_json = serde_json::Value::Null;
-        if ref_png.is_file() && cand_png.is_file() && !run.skipped_optional_tools.contains("craft-anything") {
+        if ref_png.is_file()
+            && cand_png.is_file()
+            && !run.skipped_optional_tools.contains("craft-anything")
+        {
             let ca = CraftAnythingBridge::discover();
             if ca.is_cli_installed() {
-                match ca.compare_web_pixels(&ref_png, &cand_png, &run.run_dir).await {
+                match ca
+                    .compare_web_pixels(&ref_png, &cand_png, &run.run_dir)
+                    .await
+                {
                     Ok(rep) => {
-                        pixel_parity_json = serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
+                        pixel_parity_json =
+                            serde_json::to_value(&rep).unwrap_or(serde_json::Value::Null);
                     }
                     Err(e) => {
                         pixel_parity_json = json!({ "error": e.to_string() });
@@ -814,8 +894,17 @@ pub async fn execute_pipeline(
         }
 
         let mut verify_md = String::with_capacity(2048);
-        let _ = writeln!(verify_md, "# Stage 6: Verification & Parity Gate (`{}`)\n", run.id);
-        let _ = writeln!(verify_md, "- **Target**: `{}` ({})", run.target, run.mode.label());
+        let _ = writeln!(
+            verify_md,
+            "# Stage 6: Verification & Parity Gate (`{}`)\n",
+            run.id
+        );
+        let _ = writeln!(
+            verify_md,
+            "- **Target**: `{}` ({})",
+            run.target,
+            run.mode.label()
+        );
         let _ = writeln!(verify_md, "- **Build Dir**: `{}`", build_dir.display());
         let _ = writeln!(
             verify_md,
@@ -881,7 +970,10 @@ pub async fn execute_pipeline(
             },
             "artifacts": artifacts_json
         });
-        std::fs::write(&verify_gate_path, serde_json::to_string_pretty(&verify_gate)?)?;
+        std::fs::write(
+            &verify_gate_path,
+            serde_json::to_string_pretty(&verify_gate)?,
+        )?;
 
         let stage_artifacts = vec![verify_md_path.clone(), verify_gate_path.clone()];
         let summary = format!(
@@ -960,18 +1052,17 @@ async fn run_pipeline_agent_step(
                 let _ = req.responder.send(decision);
             }
             AgentEvent::TurnComplete(sess) => {
-                if let Some(last) = sess
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == crate::session::MessageRole::Assistant && !m.content.is_empty())
-                {
+                if let Some(last) = sess.messages.iter().rev().find(|m| {
+                    m.role == crate::session::MessageRole::Assistant && !m.content.is_empty()
+                }) {
                     final_text = last.content.clone();
                 }
                 break;
             }
             AgentEvent::Error(e) => {
-                return Err(ReforgeError::ReEngine(format!("pipeline agent step error: {e}")));
+                return Err(ReforgeError::ReEngine(format!(
+                    "pipeline agent step error: {e}"
+                )));
             }
             _ => {}
         }
@@ -1039,7 +1130,14 @@ fn build_deterministic_spec_skeleton(run: &PipelineRun, extract: &str, enrich: &
          ## 3. Clean-Room Requirements (`[INFERRED]` / `[UNKNOWN]`)\n\n\
          - Reimplement observed behavior cleanly in `{}`.\n\
          - Verify parity in Stage 6 (`05-verify.md` + `06-verify-gate.json`).\n",
-        run.id, run.target, run.mode.label(), run.target_stack, run.goal, extract, enrich, run.target_stack
+        run.id,
+        run.target,
+        run.mode.label(),
+        run.target_stack,
+        run.goal,
+        extract,
+        enrich,
+        run.target_stack
     )
 }
 
@@ -1088,7 +1186,10 @@ mod tests {
     async fn deterministic_6_stage_pipeline_produces_verify_gate() -> Result<()> {
         let dir = tempdir()?;
         let sample = dir.path().join("demo.wasm");
-        std::fs::write(&sample, b"\x00asm\x01\x00\x00\x00reforge_pipeline_marker\x00")?;
+        std::fs::write(
+            &sample,
+            b"\x00asm\x01\x00\x00\x00reforge_pipeline_marker\x00",
+        )?;
 
         let store = PipelineStore::new(dir.path().join("pipelines"));
         let opts = PipelineOptions {
@@ -1127,10 +1228,22 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(run.stage_status(PipelineStage::Ingest), StageStatus::Completed);
-        assert_eq!(run.stage_status(PipelineStage::Extract), StageStatus::Completed);
-        assert_eq!(run.stage_status(PipelineStage::Spec), StageStatus::Completed);
-        assert_eq!(run.stage_status(PipelineStage::Verify), StageStatus::Completed);
+        assert_eq!(
+            run.stage_status(PipelineStage::Ingest),
+            StageStatus::Completed
+        );
+        assert_eq!(
+            run.stage_status(PipelineStage::Extract),
+            StageStatus::Completed
+        );
+        assert_eq!(
+            run.stage_status(PipelineStage::Spec),
+            StageStatus::Completed
+        );
+        assert_eq!(
+            run.stage_status(PipelineStage::Verify),
+            StageStatus::Completed
+        );
         assert!(run.run_dir.join("01-extract.md").is_file());
         assert!(run.run_dir.join("03-spec.md").is_file());
         assert!(run.run_dir.join("06-verify-gate.json").is_file());

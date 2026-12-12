@@ -249,9 +249,10 @@ async fn mcp_roundtrip(bridge: &McpBridgeConfig, method: &str, params: Value) ->
                 .map_err(|e| conn_err(e.to_string()))?;
             let mut headers = HeaderMap::new();
             for (k, v) in &bridge.headers {
-                if let (Ok(name), Ok(value)) =
-                    (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v))
-                {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                ) {
                     headers.insert(name, value);
                 }
             }
@@ -632,8 +633,7 @@ pub fn parse_mcp_json_or_sse(raw: &str) -> Option<Value> {
 // ---------------------------------------------------------------------------
 
 fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -959,7 +959,10 @@ mod tests {
             meta["io.modelcontextprotocol/protocolVersion"],
             MCP_PROTOCOL_VERSION
         );
-        assert_eq!(meta["io.modelcontextprotocol/clientInfo"]["name"], "reforge");
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"]["name"],
+            "reforge"
+        );
         assert!(meta["io.modelcontextprotocol/clientCapabilities"].is_object());
         assert_eq!(meta["progressToken"], "p");
         assert_eq!(req["params"]["name"], "t");
@@ -1189,7 +1192,9 @@ mod tests {
         .await;
         let bridge = http_bridge(url.clone());
 
-        let out = call_mcp_tool(&bridge, "echo", json!({})).await.expect("call");
+        let out = call_mcp_tool(&bridge, "echo", json!({}))
+            .await
+            .expect("call");
         assert_eq!(out, "legacy ok");
         assert_eq!(cached_era(&url), Some(Era::Legacy));
     }

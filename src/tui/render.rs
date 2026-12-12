@@ -1,6 +1,7 @@
 //! Accessible, high-contrast-ready `ratatui` renderer for all `reforge` views.
 
 use crate::config::ConfigScope;
+use crate::git::{DiffLineKind, parse_unified_diff};
 use crate::theme::logo::{
     LOGO_TERM_ROWS, LOGO_WIDTH, PALETTE_CYAN_HORIZON, PALETTE_DEEP_COBALT, PALETTE_FORGE_GOLD,
     PALETTE_FURNACE_EMBER, PALETTE_ICE_SPECULAR, PALETTE_MOLTEN_AMBER, PALETTE_MOLTEN_HORIZON,
@@ -11,7 +12,6 @@ use crate::theme::{
     AccessibilityMode, GlyphSet, ThemePalette, format_compact_count, resolve_theme,
     select_border_type, select_glyphs,
 };
-use crate::git::{DiffLineKind, parse_unified_diff};
 use crate::tui::markdown::render_markdown_lines;
 use crate::tui::state::{
     ActiveTab, CommandPalette, GitSubView, SLASH_COMMANDS, SettingsCategory, TuiApp,
@@ -503,37 +503,69 @@ fn render_welcome_hero(
         render_wordmark_line(version, app.cfg.ui.ascii_only, no_color),
         Line::from(Span::styled(
             "Universal Cross-Platform Reverse Engineering Agent Workbench",
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" Host ", Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Host ",
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!(" {} ({}) · {}   ", app.env.os, app.env.arch, app.env.shell),
                 theme.text(),
             ),
-            Span::styled(" Tools ", Style::default().fg(theme.bg).bg(theme.success).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!(" {}/{} ready", app.env.installed_count(), app.env.tools.len()),
+                " Tools ",
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " {}/{} ready",
+                    app.env.installed_count(),
+                    app.env.tools.len()
+                ),
                 theme.text(),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Model ", Style::default().fg(theme.bg).bg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Model ",
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!(" {}:{}   ", app.session.provider_id, app.session.model),
                 theme.text(),
             ),
-            Span::styled(" Theme ", Style::default().fg(theme.bg).bg(theme.info).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Theme ",
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.info)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!(" {} ({})", theme.name, theme.wcag_grade()),
                 theme.muted_style(),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Pipeline ", Style::default().fg(theme.bg).bg(theme.warning).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Pipeline ",
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 if hb_active {
                     " REFORGE_PIPELINE.md ACTIVE   "
@@ -541,7 +573,9 @@ fn render_welcome_hero(
                     " Ready (/pipeline <target>)   "
                 },
                 if hb_active {
-                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     theme.muted_style()
                 },
@@ -567,34 +601,95 @@ fn render_welcome_hero(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.success)),
-            Span::styled("/triage <file>      ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.success),
+            ),
+            Span::styled(
+                "/triage <file>      ",
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("Zero-token binary/APK/ASAR/WASM/PCAP triage", theme.text()),
         ]),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("/pipeline <target>  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Auto-classify (14 archetypes) + REFORGE_PIPELINE.md", theme.text()),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(
+                "/pipeline <target>  ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Auto-classify (14 archetypes) + REFORGE_PIPELINE.md",
+                theme.text(),
+            ),
         ]),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.info)),
-            Span::styled("/web <url> | /drift ", Style::default().fg(theme.info).add_modifier(Modifier::BOLD)),
-            Span::styled("Playwright/HTTP Web RE & Driftwatch dependency audit", theme.text()),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.info),
+            ),
+            Span::styled(
+                "/web <url> | /drift ",
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Playwright/HTTP Web RE & Driftwatch dependency audit",
+                theme.text(),
+            ),
         ]),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.secondary)),
-            Span::styled("F2 / Ctrl+K         ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::styled("Live Connectors Switchboard (toggle ON/OFF mid-session)", theme.text()),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.secondary),
+            ),
+            Span::styled(
+                "F2 / Ctrl+K         ",
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Live Connectors Switchboard (toggle ON/OFF mid-session)",
+                theme.text(),
+            ),
         ]),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.warning)),
-            Span::styled("F3 / Ctrl+O         ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
-            Span::styled("Settings Studio (10 themes, WCAG, User/Project scopes)", theme.text()),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.warning),
+            ),
+            Span::styled(
+                "F3 / Ctrl+O         ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Settings Studio (10 themes, WCAG, User/Project scopes)",
+                theme.text(),
+            ),
         ]),
         Line::from(vec![
-            Span::styled(format!(" {} ", glyphs.bullet), Style::default().fg(theme.accent)),
-            Span::styled("Ctrl+P | Ctrl+T     ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Command Palette | Instant Theme Cycle | /logo", theme.text()),
+            Span::styled(
+                format!(" {} ", glyphs.bullet),
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(
+                "Ctrl+P | Ctrl+T     ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Command Palette | Instant Theme Cycle | /logo",
+                theme.text(),
+            ),
         ]),
     ];
 
@@ -637,7 +732,10 @@ fn render_welcome_hero(
                         .borders(Borders::ALL)
                         .border_type(border_type)
                         .border_style(theme.border_inactive())
-                        .title(Span::styled(" Environment & Telemetry ", theme.muted_style())),
+                        .title(Span::styled(
+                            " Environment & Telemetry ",
+                            theme.muted_style(),
+                        )),
                 );
             frame.render_widget(info_para, bottom_cols[0]);
 
@@ -655,14 +753,12 @@ fn render_welcome_hero(
             let mut combined = hero_info_lines;
             combined.push(Line::from(""));
             combined.extend(quick_actions);
-            let card = Paragraph::new(combined)
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(border_type)
-                        .border_style(theme.border_inactive()),
-                );
+            let card = Paragraph::new(combined).wrap(Wrap { trim: false }).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(theme.border_inactive()),
+            );
             frame.render_widget(card, vert[1]);
         }
     } else {
@@ -752,9 +848,7 @@ fn render_chat_transcript(
                         ),
                         Span::styled(
                             format!(" {} ", tc.name),
-                            Style::default()
-                                .fg(theme.info)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(tc.arguments.to_string(), theme.muted_style()),
                     ]));
@@ -763,20 +857,13 @@ fn render_chat_transcript(
             }
             crate::session::MessageRole::Tool => {
                 let tname = msg.tool_name.as_deref().unwrap_or("tool");
-                let preview: String = msg
-                    .content
-                    .lines()
-                    .take(5)
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let preview: String = msg.content.lines().take(5).collect::<Vec<_>>().join("\n");
                 lines.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(format!("{} ", glyphs.sep), Style::default().fg(theme.info)),
                     Span::styled(
                         format!("{tname} ({} bytes)", msg.content.len()),
-                        Style::default()
-                            .fg(theme.info)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
                     ),
                 ]));
                 for l in preview.lines() {
@@ -935,8 +1022,11 @@ fn render_connectors_tab(
     if total > 0 && app.connector_idx >= total {
         app.connector_idx = total - 1;
     }
-    app.connector_list_state
-        .select(if total == 0 { None } else { Some(app.connector_idx) });
+    app.connector_list_state.select(if total == 0 {
+        None
+    } else {
+        Some(app.connector_idx)
+    });
 
     let (items, detail_lines): (Vec<ListItem<'static>>, Vec<Line<'static>>) = {
         let filtered = app.filtered_connectors();
@@ -1068,9 +1158,15 @@ fn render_connectors_tab(
 
     let scope_lbl = app.connector_import_scope.label();
     let filter_title = if app.connector_filter_active {
-        format!(" Filter: /{}_ (Enter: apply | Esc: clear) ", app.connector_filter)
+        format!(
+            " Filter: /{}_ (Enter: apply | Esc: clear) ",
+            app.connector_filter
+        )
     } else if !app.connector_filter.is_empty() {
-        format!(" Filter: '{}' (/: edit | Esc: clear) ", app.connector_filter)
+        format!(
+            " Filter: '{}' (/: edit | Esc: clear) ",
+            app.connector_filter
+        )
     } else {
         " /: search | Space/Click: toggle | i: import | s: scope ".to_owned()
     };
@@ -1133,7 +1229,11 @@ fn render_settings_tab(
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints(if show_swatch {
-            vec![Constraint::Length(3), Constraint::Length(4), Constraint::Min(6)]
+            vec![
+                Constraint::Length(3),
+                Constraint::Length(4),
+                Constraint::Min(6),
+            ]
         } else {
             vec![Constraint::Length(3), Constraint::Min(6)]
         })
@@ -1161,15 +1261,18 @@ fn render_settings_tab(
                 .borders(Borders::ALL)
                 .border_type(border_type)
                 .border_style(theme.border_inactive())
-                .title(" Universal Settings Studio (Tab: category | u: Save User | p: Save Project) "),
+                .title(
+                    " Universal Settings Studio (Tab: category | u: Save User | p: Save Project) ",
+                ),
         );
     frame.render_widget(cat_tabs, layout[0]);
 
     let list_area = if show_swatch {
         // Live Theme Swatch & WCAG 2.1 Preview Strip
-        let contrast_txt = theme
-            .contrast_ratio()
-            .map_or_else(|| "Terminal Native".to_owned(), |r| format!("{r:.1}:1 ({})", theme.wcag_grade()));
+        let contrast_txt = theme.contrast_ratio().map_or_else(
+            || "Terminal Native".to_owned(),
+            |r| format!("{r:.1}:1 ({})", theme.wcag_grade()),
+        );
         let swatch_lines = vec![
             Line::from(vec![
                 Span::styled(format!(" {} ", theme.name), theme.title()),
@@ -1184,17 +1287,53 @@ fn render_settings_tab(
             ]),
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(" ACCENT ", Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " ACCENT ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(" SECOND ", Style::default().fg(theme.bg).bg(theme.secondary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " SECOND ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(" [SEEN] ", Style::default().fg(theme.bg).bg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [SEEN] ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(" [INFERRED] ", Style::default().fg(theme.bg).bg(theme.warning).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [INFERRED] ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(" DANGER ", Style::default().fg(theme.bg).bg(theme.danger).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " DANGER ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.danger)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(" [UNKNOWN] ", Style::default().fg(theme.bg).bg(theme.info).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [UNKNOWN] ",
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.info)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
         ];
         let swatch = Paragraph::new(swatch_lines).block(
@@ -1215,8 +1354,11 @@ fn render_settings_tab(
     if total > 0 && app.settings_idx >= total {
         app.settings_idx = total - 1;
     }
-    app.settings_list_state
-        .select(if total == 0 { None } else { Some(app.settings_idx) });
+    app.settings_list_state.select(if total == 0 {
+        None
+    } else {
+        Some(app.settings_idx)
+    });
 
     let items: Vec<ListItem<'_>> = rows
         .iter()
@@ -1475,7 +1617,8 @@ pub fn build_settings_rows(app: &TuiApp, glyphs: GlyphSet) -> Vec<(String, Strin
             (
                 "Prompt-Injection Defense".to_owned(),
                 app.cfg.agent.prompt_injection_defense.label().to_owned(),
-                "Space: off / standard / paranoid (cryptographic spotlighting + taint interlock)".to_owned(),
+                "Space: off / standard / paranoid (cryptographic spotlighting + taint interlock)"
+                    .to_owned(),
             ),
             (
                 "Secret Egress DLP".to_owned(),
@@ -1546,7 +1689,12 @@ fn render_environment_tab(
         .constraints([Constraint::Length(7), Constraint::Min(6)])
         .split(area);
 
-    let pms: Vec<&str> = app.env.package_managers.iter().map(|p| p.binary()).collect();
+    let pms: Vec<&str> = app
+        .env
+        .package_managers
+        .iter()
+        .map(|p| p.binary())
+        .collect();
     let dw_detected = crate::integrations::DriftwatchBridge::discover()
         .server_js_path
         .is_some();
@@ -1601,8 +1749,11 @@ fn render_environment_tab(
     if total > 0 && app.env_tool_idx >= total {
         app.env_tool_idx = total - 1;
     }
-    app.env_table_state
-        .select(if total == 0 { None } else { Some(app.env_tool_idx) });
+    app.env_table_state.select(if total == 0 {
+        None
+    } else {
+        Some(app.env_tool_idx)
+    });
 
     let rows: Vec<Row<'static>> = app
         .filtered_env_tools()
@@ -1710,8 +1861,11 @@ fn render_sessions_tab(
     if total > 0 && app.session_list_idx >= total {
         app.session_list_idx = total - 1;
     }
-    app.session_list_state
-        .select(if total == 0 { None } else { Some(app.session_list_idx) });
+    app.session_list_state.select(if total == 0 {
+        None
+    } else {
+        Some(app.session_list_idx)
+    });
 
     let items: Vec<ListItem<'_>> = if total == 0 {
         vec![ListItem::new(Line::from(Span::styled(
@@ -1927,7 +2081,11 @@ fn render_git_tab(
                             ),
                             Span::styled(stats, theme.muted_style()),
                         ]))
-                        .style(if sel { theme.selected() } else { Style::default() })
+                        .style(if sel {
+                            theme.selected()
+                        } else {
+                            Style::default()
+                        })
                     })
                     .collect()
             };
@@ -1963,7 +2121,11 @@ fn render_git_tab(
                             ),
                             Span::styled(format!("  ({})", c.relative_date), theme.muted_style()),
                         ]))
-                        .style(if sel { theme.selected() } else { Style::default() })
+                        .style(if sel {
+                            theme.selected()
+                        } else {
+                            Style::default()
+                        })
                     })
                     .collect()
             };
@@ -2009,7 +2171,11 @@ fn render_git_tab(
                             theme.muted_style(),
                         ),
                     ]))
-                    .style(if sel { theme.selected() } else { Style::default() }),
+                    .style(if sel {
+                        theme.selected()
+                    } else {
+                        Style::default()
+                    }),
                 );
                 row_idx += 1;
             }
@@ -2028,7 +2194,11 @@ fn render_git_tab(
                             if sel { theme.selected() } else { theme.text() },
                         ),
                     ]))
-                    .style(if sel { theme.selected() } else { Style::default() }),
+                    .style(if sel {
+                        theme.selected()
+                    } else {
+                        Style::default()
+                    }),
                 );
                 row_idx += 1;
             }
@@ -2165,21 +2335,30 @@ fn render_colorized_diff_lines(
                         .add_modifier(Modifier::BOLD),
                 ))),
                 DiffLineKind::Added => out.push(Line::from(vec![
-                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(
+                        format!(" {old_s} {new_s} {} ", glyphs.sep),
+                        theme.muted_style(),
+                    ),
                     Span::styled(
                         dl.text.clone(),
                         Style::default().fg(theme.success).bg(theme.surface),
                     ),
                 ])),
                 DiffLineKind::Removed => out.push(Line::from(vec![
-                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(
+                        format!(" {old_s} {new_s} {} ", glyphs.sep),
+                        theme.muted_style(),
+                    ),
                     Span::styled(
                         dl.text.clone(),
                         Style::default().fg(theme.danger).bg(theme.surface),
                     ),
                 ])),
                 DiffLineKind::Context => out.push(Line::from(vec![
-                    Span::styled(format!(" {old_s} {new_s} {} ", glyphs.sep), theme.muted_style()),
+                    Span::styled(
+                        format!(" {old_s} {new_s} {} ", glyphs.sep),
+                        theme.muted_style(),
+                    ),
                     Span::styled(dl.text.clone(), theme.text()),
                 ])),
                 DiffLineKind::Meta => out.push(Line::from(Span::styled(
@@ -2293,12 +2472,13 @@ fn render_status_bar(
         } else {
             theme.warning
         };
-        spans.push(Span::styled(format!("{} ", glyphs.sep), theme.muted_style()));
+        spans.push(Span::styled(
+            format!("{} ", glyphs.sep),
+            theme.muted_style(),
+        ));
         spans.push(Span::styled(
             format!("{git_badge} "),
-            Style::default()
-                .fg(git_color)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(git_color).add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -2420,7 +2600,11 @@ fn render_command_palette(
             .enumerate()
             .map(|(idx, a)| {
                 let is_sel = idx == sel;
-                let base = if is_sel { theme.selected() } else { theme.text() };
+                let base = if is_sel {
+                    theme.selected()
+                } else {
+                    theme.text()
+                };
                 let title_str = truncate_display(a.title, title_budget, app.cfg.ui.ascii_only);
                 ListItem::new(Line::from(vec![
                     Span::styled(
@@ -2441,7 +2625,11 @@ fn render_command_palette(
                         },
                     ),
                 ]))
-                .style(if is_sel { theme.selected() } else { Style::default() })
+                .style(if is_sel {
+                    theme.selected()
+                } else {
+                    Style::default()
+                })
             })
             .collect()
     };
@@ -2548,7 +2736,10 @@ fn render_logo_overlay(
                 .borders(Borders::ALL)
                 .border_type(border_type)
                 .border_style(theme.border_active())
-                .title(Span::styled(" REFORGE Brand Emblem & Palette ", theme.title())),
+                .title(Span::styled(
+                    " REFORGE Brand Emblem & Palette ",
+                    theme.title(),
+                )),
         );
     frame.render_widget(card, area);
 }
@@ -2590,7 +2781,10 @@ fn render_approval_modal(
         Line::from(format!("Reason  : {}", approval.reason)),
         Line::from(format!("Pattern : {}", approval.pattern_key)),
         Line::from(""),
-        Line::from(Span::styled("Arguments:", Style::default().fg(theme.accent))),
+        Line::from(Span::styled(
+            "Arguments:",
+            Style::default().fg(theme.accent),
+        )),
         Line::from(approval.arguments_preview.clone()),
         Line::from(""),
     ];
@@ -2620,9 +2814,7 @@ fn render_approval_modal(
             ),
             Span::styled(
                 "[a] Allow Pattern in Session   ",
-                Style::default()
-                    .fg(theme.info)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "[n] Deny",
@@ -2726,12 +2918,16 @@ fn render_help_overlay(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  Ctrl+P            Open fuzzy Command Palette from any tab"),
-        Line::from("  F1..F6            Switch tabs (Chat, Connectors, Settings, RE Env, Sessions, Git & Diff)"),
+        Line::from(
+            "  F1..F6            Switch tabs (Chat, Connectors, Settings, RE Env, Sessions, Git & Diff)",
+        ),
         Line::from("  Ctrl+G            Jump directly to F6 Git & Diff Workbench (live refresh)"),
         Line::from("  Ctrl+K / Ctrl+O   Jump to Connectors Switchboard / Settings Studio"),
         Line::from("  Ctrl+S / Ctrl+T   Jump to Sessions / Cycle 10 Color & Accessibility Themes"),
         Line::from("  Ctrl+N / Ctrl+Q   New Session / Save & Quit"),
-        Line::from("  / (in F2 or F4)   Live filter Connectors or 42+ RE tools (incl. installed/missing)"),
+        Line::from(
+            "  / (in F2 or F4)   Live filter Connectors or 42+ RE tools (incl. installed/missing)",
+        ),
         Line::from("  Shift+Enter       Insert newline in chat prompt | Ctrl+A/E/W/U line editing"),
         Line::from("  Mouse             Click tabs, click rows/switches, wheel-scroll active view"),
         Line::from(""),
@@ -2782,13 +2978,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     centered_rect_clamped(percent_x, percent_y, 36, 10, r)
 }
 
-fn centered_rect_clamped(
-    percent_x: u16,
-    percent_y: u16,
-    min_w: u16,
-    min_h: u16,
-    r: Rect,
-) -> Rect {
+fn centered_rect_clamped(percent_x: u16, percent_y: u16, min_w: u16, min_h: u16, r: Rect) -> Rect {
     let w = ((u32::from(r.width) * u32::from(percent_x)) / 100) as u16;
     let h = ((u32::from(r.height) * u32::from(percent_y)) / 100) as u16;
     let final_w = w.max(min_w).min(r.width.saturating_sub(2).max(1));
@@ -2807,11 +2997,7 @@ fn compute_visual_line_count(lines: &[Line<'_>], inner_width: usize, wrap: bool)
         .iter()
         .map(|l| {
             let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_width)
-            }
+            if w == 0 { 1 } else { w.div_ceil(inner_width) }
         })
         .sum()
 }
